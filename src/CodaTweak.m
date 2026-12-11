@@ -2190,8 +2190,8 @@ static NSString *CodaShortClassName(Class cls) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.27" (v1.27: this build
-/// renames it from v1.26 so the installed version is visible), a segmented picker
+/// section exactly: title "CodaTweak v1.28" (v1.28: this build
+/// renames it from v1.27 so the installed version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
 /// The section header above the picker stays "底栏样式" — only the
@@ -2215,7 +2215,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.27";
+    self.title = @"CodaTweak v1.28";
     return self;
 }
 
