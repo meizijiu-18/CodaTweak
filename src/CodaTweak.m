@@ -2081,6 +2081,16 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
 @property (nonatomic, weak) UIButton *playPauseButton;
+// v1.27 optimistic play/pause: the tap flips the icon at once so it
+// feels instant; the 1s timer / 0.5s refresh is the source of truth
+// and reconciles on the next sync. playPauseShowsPlaying is what the
+// button currently displays (YES = pause icon = playing).
+// hasOptimisticPlayPause marks a flip not yet confirmed by a sync;
+// optimisticPlayPauseTime is when it happened (grace window — see
+// refreshNowPlaying).
+@property (nonatomic, assign) BOOL playPauseShowsPlaying;
+@property (nonatomic, assign) BOOL hasOptimisticPlayPause;
+@property (nonatomic, strong) NSDate *optimisticPlayPauseTime;
 @property (nonatomic, copy) NSString *lastTrackTitle;
 // v10: last known interface orientation (portrait-only rule).
 @property (nonatomic, assign) BOOL lastKnownPortrait;
@@ -5561,7 +5571,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)playPauseTapped:(id)sender {
+    // v1.27 optimistic play/pause: flip the icon SYNCHRONOUSLY on
+    // the main thread (UIControl actions are main-thread, and no
+    // dispatch_async here — deferring it would defeat "instant").
+    // The old code left the icon to the 1s timer / 0.5s refresh,
+    // and the rate-based sync lags the toggle, so the button visibly
+    // stayed on "play" after being pressed. The sync in
+    // refreshNowPlaying is the source of truth and reconciles on
+    // the next tick (see there).
+    BOOL nextPlaying = !self.playPauseShowsPlaying;
+    self.playPauseShowsPlaying = nextPlaying;
+    self.hasOptimisticPlayPause = YES;
+    self.optimisticPlayPauseTime = [NSDate date];
+    [self setPlayPauseButtonPlaying:nextPlaying];
     [self performPlayerAction:0]; // toggle play/pause
+}
+
+/// Set the play/pause button icon for the given state (YES = playing,
+/// pause icon). Synchronous, main thread only — called from the tap
+/// handler and from refreshNowPlaying, both main-thread.
+- (void)setPlayPauseButtonPlaying:(BOOL)playing {
+    if (!self.playPauseButton) return;
+    NSString *symbol = playing ? @"pause.fill" : @"play.fill";
+    [self.playPauseButton setImage:[UIImage systemImageNamed:symbol]
+                          forState:UIControlStateNormal];
 }
 
 /// action: 0 = toggle play/pause, 1 = previous, 2 = next.
@@ -7029,9 +7062,24 @@ static void collectAccessibleElementsInView(UIView *view,
         // the user presses play afterwards.
         gCodaLastRawTitle = [rawTitle copy];
     }
-    NSString *symbol = playing ? @"pause.fill" : @"play.fill";
-    [self.playPauseButton setImage:[UIImage systemImageNamed:symbol]
-                          forState:UIControlStateNormal];
+    // v1.27 optimistic play/pause: the tap already flipped the icon.
+    // The sync is the source of truth and always wins — except for a
+    // short grace window right after the tap, while the player state
+    // is still catching up (the info-center rate / elapsed lag the
+    // toggle by up to ~1s). Without it, a slow-starting track would
+    // flick the icon back to "play" on the first sync and then to
+    // "pause" again once playback actually starts. After the window
+    // the next sync applies the true state, so a failed toggle
+    // self-corrects within ~2s.
+    BOOL graceActive = self.hasOptimisticPlayPause && self.optimisticPlayPauseTime &&
+        [[NSDate date] timeIntervalSinceDate:self.optimisticPlayPauseTime] < 1.5;
+    if (!graceActive || playing == self.playPauseShowsPlaying) {
+        self.hasOptimisticPlayPause = NO;
+        self.playPauseShowsPlaying = playing;
+        [self setPlayPauseButtonPlaying:playing];
+    }
+    // else: inside the grace window and the sync disagrees — keep
+    // the optimistic icon for this tick.
     [self refreshTabButtons];
     [self refreshBarVisibility];
 }
