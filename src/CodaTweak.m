@@ -27,12 +27,23 @@
 //  v2.0 (2026-12-12): landscape album vinyl. When the "黑胶唱片"
 //  switch (new Settings section, default OFF) is on, a landscape
 //  ALBUM page (专辑页) shows a vinyl display instead of the Cover
-//  Flow carousel: album cover on the left, a vinyl disc slid out
-//  to the right (cover as centre label, grooves, rotates while
-//  playing), a tonearm at top-right (swings onto the record while
-//  playing, parks when paused), blurred-cover background. Tap the
+//  Flow carousel, styled after the Hyuna "Bad Dog" pink translucent
+//  vinyl reference: album cover on the left, tilted ~6° left
+//  (counter-clockwise); a translucent vinyl disc slid out to the
+//  right (cover as centre label, grooves, rotates slowly while
+//  playing, ~5s/rev); a slim silver tonearm at top-right with a
+//  black pivot and black headshell (swings onto the record while
+//  playing, parks when paused); the whole background is the album
+//  cover's dominant colour, including the bottom-bar area (a
+//  colour strip below the tab bar — the tab bar itself is never
+//  touched). A back button sits top-left of the overlay. Tap the
 //  disc = play/pause, swipe left/right = next/previous — all via
 //  the existing performPlayerAction: direct PlayerService route.
+//  The cover and the playing state come from THE ALBUM page
+//  (cover remembered from portrait; the disc spins / the tonearm
+//  is down only when the player is playing a song from this
+//  album, judged by comparing the album cover with the
+//  now-playing artwork), NOT from the player's current song.
 //  Playlist pages (歌单页), portrait, and other pages are never
 //  touched: detection is best-effort and FAILS CLOSED — when it
 //  cannot tell album from playlist it shows nothing and logs the
@@ -2068,7 +2079,6 @@ static NSString *CodaShortClassName(Class cls) {
 // of tearing it down for a missing CoverFlow.
 @property (nonatomic, assign) BOOL vinylEnabled;
 @property (nonatomic, strong) UIView *vinylHost;
-@property (nonatomic, weak) UIImageView *vinylBackgroundImageView;
 @property (nonatomic, weak) UIImageView *vinylCoverImageView;
 @property (nonatomic, weak) UIView *vinylDiscWrap;
 @property (nonatomic, weak) UIView *vinylDiscBase;
@@ -2098,6 +2108,29 @@ static NSString *CodaShortClassName(Class cls) {
 // for, so the dump (once per page) does not flood the 120-line
 // ring when detection retries every 5s on the same page.
 @property (nonatomic, weak) UIViewController *vinylLastDumpTopVC;
+// v2.0 (album cover + state): vinylRememberedAlbumCover is the
+// album page's own cover, remembered from portrait (the big cover
+// image view) so the vinyl shows THIS album's cover, not the
+// player's current song. vinylLastAppliedCoverKey tracks which
+// cover is currently displayed (album:<page> or np:<title>);
+// vinylAlbumCoverKnown says the displayed cover is the album
+// page's (not the now-playing fallback); vinylEffectivePlaying is
+// the album-scoped playing state (this album's song playing).
+// vinylCurrentDominantColor is the album cover's dominant colour
+// (the whole background + the bottom strip). vinylBackButton is
+// the overlay's top-left back button; vinylBottomColorStrip is
+// the colour strip below the tab bar; vinylTonearmNeedle is the
+// stylus tip at the end of the headshell.
+@property (nonatomic, strong) UIImage *vinylRememberedAlbumCover;
+@property (nonatomic, weak) UIViewController *vinylRememberedCoverTopVC;
+@property (nonatomic, copy) NSString *vinylLastAppliedCoverKey;
+@property (nonatomic, assign) BOOL vinylAlbumCoverKnown;
+@property (nonatomic, assign) BOOL vinylEffectivePlaying;
+@property (nonatomic, strong) UIColor *vinylCurrentDominantColor;
+@property (nonatomic, copy) NSString *vinylLastLoggedAlbumState;
+@property (nonatomic, weak) UIButton *vinylBackButton;
+@property (nonatomic, strong) UIView *vinylBottomColorStrip;
+@property (nonatomic, weak) UIView *vinylTonearmNeedle;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
@@ -2280,6 +2313,15 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)vinylLayoutScene;
 - (void)vinylApplyArtwork:(UIImage *)image animated:(BOOL)animated;
 - (void)vinylSetPlaying:(BOOL)playing animated:(BOOL)animated;
+- (void)vinylBackTapped;
+- (void)vinylEnsureBottomColorStripWithColor:(UIColor *)color;
+- (UIColor *)vinylDominantColorOfImage:(UIImage *)image;
+- (UIColor *)vinylLightenedColor:(UIColor *)color amount:(CGFloat)amount;
+- (NSString *)vinylHexStringOfColor:(UIColor *)color;
+- (BOOL)vinylImagesAreSimilar:(UIImage *)a other:(UIImage *)b diff:(CGFloat *)outDiff;
+- (void)vinylLargestCoverImageInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                           bestImage:(UIImage **)outImage bestArea:(CGFloat *)outArea;
+- (void)vinylRememberAlbumCoverFromPortrait;
 // TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
 // and run the report-only symbol scan once. Additive only.
 - (void)traceStart;
@@ -7564,8 +7606,11 @@ static void collectAccessibleElementsInView(UIView *view,
         // The vinyl only shows in landscape, but the search bar is
         // visible in portrait — read the page type here and remember
         // it for the rotation (the bar may be gone from the
-        // hierarchy in landscape).
+        // hierarchy in landscape). The album cover is remembered
+        // here too: the vinyl shows THIS album's cover, not the
+        // player's current song.
         [self vinylRememberPageTypeFromPortrait];
+        [self vinylRememberAlbumCoverFromPortrait];
         if (self.vinylHost) {
             [self diagLog:@"VINYL hide toggle=%d portrait=%d np=%d",
                 (int)self.vinylEnabled, (int)[self isPortraitInterface], (int)[self isNowPlayingOpen]];
@@ -7590,6 +7635,13 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.vinylHost && top == self.vinylLastTopVC) {
         [self vinylRepositionToCurrentCoverFlowInWindow:window];
         [self refreshVinyl];
+        // The bottom colour strip lives in the tab bar's own
+        // superview (UIKit owns that hierarchy) — re-assert it
+        // every tick so it stays below the tab bar even if the
+        // tab bar controller rearranged its views.
+        if (self.vinylCurrentDominantColor) {
+            [self vinylEnsureBottomColorStripWithColor:self.vinylCurrentDominantColor];
+        }
         return;
     }
     // Same page, overlay down: do not re-walk the hierarchy every
@@ -7635,6 +7687,16 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.vinylDiscWrap) [self.vinylDiscWrap.layer removeAnimationForKey:@"vinylSpin"];
     [self.vinylHost removeFromSuperview];
     self.vinylHost = nil;
+    // The bottom colour strip lives outside the host (in the tab
+    // bar's superview) — it must come down with the vinyl, or the
+    // tab-bar area would stay tinted after the vinyl hides.
+    [self.vinylBottomColorStrip removeFromSuperview];
+    self.vinylBottomColorStrip = nil;
+    self.vinylCurrentDominantColor = nil;
+    self.vinylLastAppliedCoverKey = nil;
+    self.vinylAlbumCoverKnown = NO;
+    self.vinylEffectivePlaying = NO;
+    self.vinylLastLoggedAlbumState = nil;
     self.vinylDiscSpinning = NO;
     self.vinylTonearmOnRecord = NO;
     self.vinylHasOptimisticPlaying = NO;
@@ -7946,6 +8008,61 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     // kind nil and no text: the page has no readable signal yet —
     // say nothing and retry after 2s.
+}
+
+/// Remember the album page's own cover from portrait (the big
+/// cover image at the top). The vinyl shows THIS album's cover —
+/// not the player's current song — so the cover is captured here,
+/// where it is laid out large, and carried into landscape. Only
+/// re-observes when the page changed or nothing was found yet.
+/// The largest UIImageView wins (the album cover is the big one;
+/// track thumbnails are ~56pt, so a 120pt-area floor filters
+/// them out). Best-effort: a banner could win on some page, so
+/// the picked size is logged.
+- (void)vinylRememberAlbumCoverFromPortrait {
+    UIViewController *top = [self vinylTopViewController];
+    if (!top || !top.view) return;
+    if (top != self.vinylRememberedCoverTopVC) {
+        self.vinylRememberedCoverTopVC = top;
+        self.vinylRememberedAlbumCover = nil;
+    }
+    if (self.vinylRememberedAlbumCover) return;
+    UIImage *best = nil; CGFloat bestArea = 0;
+    NSInteger remaining = 1500;
+    [self vinylLargestCoverImageInView:top.view depth:0 remaining:&remaining
+                             bestImage:&best bestArea:&bestArea];
+    if (best && bestArea >= 120 * 120) {
+        self.vinylRememberedAlbumCover = best;
+        [self diagLog:@"VINYL remember cover top=%@ area=%.0f size=%.0fx%.0f",
+            CodaShortClassName([top class]), bestArea, best.size.width, best.size.height];
+    }
+}
+
+/// Bounded walk for the largest UIImageView on a page (by
+/// on-screen area). Never descends into the plugin's own views.
+- (void)vinylLargestCoverImageInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                           bestImage:(UIImage **)outImage bestArea:(CGFloat *)outArea {
+    if (!view || depth > 20 || *remaining <= 0) return;
+    if (view == self.vinylHost || view == self.barHost) return;
+    if ((self.vinylHost && [view isDescendantOfView:self.vinylHost]) ||
+        (self.barHost && [view isDescendantOfView:self.barHost])) return;
+    (*remaining)--;
+    if ([view isKindOfClass:[UIImageView class]]) {
+        UIImageView *iv = (UIImageView *)view;
+        UIImage *img = iv.image;
+        if (img) {
+            CGFloat area = view.bounds.size.width * view.bounds.size.height;
+            if (area > *outArea) {
+                *outArea = area;
+                *outImage = img;
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        [self vinylLargestCoverImageInView:sub depth:depth + 1 remaining:remaining
+                                 bestImage:outImage bestArea:outArea];
+    }
 }
 
 /// One bounded walk that reads every piece of text on a page:
@@ -8306,6 +8423,108 @@ static void collectAccessibleElementsInView(UIView *view,
     return [UIColor colorWithRed:px[0] / 255.0 green:px[1] / 255.0 blue:px[2] / 255.0 alpha:1.0];
 }
 
+/// Dominant (main) colour of a cover: downscale to 8x8, quantize
+/// to 4 bits/channel, and take the most frequent colour among the
+/// colourful pixels (channel spread > 24/255); fall back to the
+/// most frequent bucket overall, then to the 1x1 average. This is
+/// the colour the whole vinyl background (and the bottom strip)
+/// is painted with — flat, not a blurred image — so it is stable
+/// per album and never flickers on a track change. Logged as hex.
+- (UIColor *)vinylDominantColorOfImage:(UIImage *)image {
+    if (!image || !image.CGImage) return [self vinylAverageColorOfImage:image];
+    uint8_t px[8 * 8 * 4];
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, 8, 8, 8, 8 * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return [self vinylAverageColorOfImage:image];
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 8, 8), image.CGImage);
+    CGContextRelease(ctx);
+    // Per-bucket (4 bits/channel -> 4096 buckets) colour sums.
+    int sumR[4096], sumG[4096], sumB[4096], counts[4096];
+    memset(sumR, 0, sizeof(sumR)); memset(sumG, 0, sizeof(sumG));
+    memset(sumB, 0, sizeof(sumB)); memset(counts, 0, sizeof(counts));
+    for (int i = 0; i < 64; i++) {
+        int idx = ((px[i * 4] >> 4) << 8) | ((px[i * 4 + 1] >> 4) << 4) | (px[i * 4 + 2] >> 4);
+        sumR[idx] += px[i * 4]; sumG[idx] += px[i * 4 + 1]; sumB[idx] += px[i * 4 + 2];
+        counts[idx]++;
+    }
+    int bestIdx = -1, bestCount = 0;
+    for (int i = 0; i < 4096; i++) {
+        if (!counts[i]) continue;
+        uint8_t r = sumR[i] / counts[i], g = sumG[i] / counts[i], b = sumB[i] / counts[i];
+        uint8_t mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
+        if (mx - mn < 24) continue; // near-grey, skip
+        if (counts[i] > bestCount) { bestCount = counts[i]; bestIdx = i; }
+    }
+    if (bestIdx < 0) {
+        for (int i = 0; i < 4096; i++) {
+            if (counts[i] > bestCount) { bestCount = counts[i]; bestIdx = i; }
+        }
+    }
+    if (bestIdx < 0) return [self vinylAverageColorOfImage:image];
+    return [UIColor colorWithRed:(sumR[bestIdx] / counts[bestIdx]) / 255.0
+                           green:(sumG[bestIdx] / counts[bestIdx]) / 255.0
+                            blue:(sumB[bestIdx] / counts[bestIdx]) / 255.0
+                           alpha:1.0];
+}
+
+/// Mix a colour toward white (amount 0 = unchanged, 1 = white).
+/// Used for the translucent disc: a lightened version of the
+/// dominant colour, like the pale pink vinyl in the reference.
+- (UIColor *)vinylLightenedColor:(UIColor *)color amount:(CGFloat)amount {
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    if (!color || ![color getRed:&r green:&g blue:&b alpha:&a]) return color;
+    return [UIColor colorWithRed:r + (1 - r) * amount
+                           green:g + (1 - g) * amount
+                            blue:b + (1 - b) * amount
+                           alpha:a];
+}
+
+/// "#RRGGBB" for the log.
+- (NSString *)vinylHexStringOfColor:(UIColor *)color {
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    if (!color || ![color getRed:&r green:&g blue:&b alpha:&a]) return @"-";
+    return [NSString stringWithFormat:@"#%02X%02X%02X",
+        (int)lround(r * 255), (int)lround(g * 255), (int)lround(b * 255)];
+}
+
+/// Are two images the same cover? Downscale both to 8x8 and
+/// compare the mean absolute per-channel difference; < 14/255
+/// counts as the same image (tolerant of resizing / re-encoding,
+/// strict enough to tell two different album covers apart). The
+/// mean difference is returned for the log. This is how the vinyl
+/// knows whether the player is playing a song from THIS album:
+/// the album page's cover vs the now-playing artwork.
+- (BOOL)vinylImagesAreSimilar:(UIImage *)a other:(UIImage *)b diff:(CGFloat *)outDiff {
+    if (outDiff) *outDiff = -1;
+    if (!a || !b || !a.CGImage || !b.CGImage) return NO;
+    if (a == b) { if (outDiff) *outDiff = 0; return YES; }
+    uint8_t pa[8 * 8 * 4], pb[8 * 8 * 4];
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ca = CGBitmapContextCreate(pa, 8, 8, 8, 8 * 4, cs,
+                                            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGContextRef cb = CGBitmapContextCreate(pb, 8, 8, 8, 8 * 4, cs,
+                                            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ca || !cb) {
+        if (ca) CGContextRelease(ca);
+        if (cb) CGContextRelease(cb);
+        return NO;
+    }
+    CGContextDrawImage(ca, CGRectMake(0, 0, 8, 8), a.CGImage);
+    CGContextDrawImage(cb, CGRectMake(0, 0, 8, 8), b.CGImage);
+    CGContextRelease(ca); CGContextRelease(cb);
+    double total = 0;
+    for (int i = 0; i < 64 * 4; i += 4) {
+        total += fabs((double)pa[i] - pb[i]) + fabs((double)pa[i + 1] - pb[i + 1]) +
+                 fabs((double)pa[i + 2] - pb[i + 2]);
+    }
+    CGFloat mean = total / (64.0 * 3.0);
+    if (outDiff) *outDiff = mean;
+    return mean < 14.0;
+}
+
 /// While the overlay is up, follow the Cover Flow frame (the page
 /// may scroll). If the carousel scrolled away or shrank too far,
 /// the overlay comes down until it comes back.
@@ -8366,38 +8585,40 @@ static void collectAccessibleElementsInView(UIView *view,
     }
 }
 
-/// Build the overlay in the host window: blurred-cover background,
-/// square cover on the left, vinyl disc slid out to the right,
-/// tonearm at top-right. The host is a CodaPassthroughView, so
-/// touches outside the disc (and other interactive subviews) fall
-/// through to the app underneath; the background/blur/dim layers
-/// have interaction off. The disc owns the tap + swipe gestures.
+/// Build the overlay in the host window: flat dominant-colour
+/// background (the album cover's main colour), square cover on
+/// the left (tilted ~6° left), translucent vinyl disc slid out
+/// to the right, slim silver tonearm at top-right (reference
+/// look), back button top-left. The host is a CodaPassthroughView,
+/// so touches outside the disc, the back button and other
+/// interactive subviews fall through to the app underneath. The
+/// disc owns the tap + swipe gestures; the back button owns its
+/// tap. The background colour extends under the bottom bar via a
+/// separate strip (see vinylEnsureBottomColorStripWithColor:) —
+/// the host itself still ends above the tab bar.
 - (void)vinylBuildHostInWindow:(UIWindow *)window frame:(CGRect)frame {
     CodaPassthroughView *host = [[CodaPassthroughView alloc] initWithFrame:frame];
     host.clipsToBounds = YES;
     host.layer.cornerRadius = 14;
+    // Default dark; vinylApplyArtwork: paints the album cover's
+    // dominant colour over it as soon as the cover is known.
     host.backgroundColor = [UIColor colorWithWhite:0.11 alpha:1.0];
 
-    UIImageView *bg = [[UIImageView alloc] initWithFrame:host.bounds];
-    bg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    bg.contentMode = UIViewContentModeScaleAspectFill;
-    bg.clipsToBounds = YES;
-    bg.userInteractionEnabled = NO;
-    [host addSubview:bg];
-    self.vinylBackgroundImageView = bg;
-
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
-        initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
-    blur.frame = host.bounds;
-    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    blur.userInteractionEnabled = NO;
-    [host addSubview:blur];
-
-    UIView *dim = [[UIView alloc] initWithFrame:host.bounds];
-    dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
-    dim.userInteractionEnabled = NO;
-    [host addSubview:dim];
+    // Back button, top-left: a dark translucent pill with a
+    // chevron + 返回. The overlay covers the page, so the page's
+    // own back button is hidden behind it — this one pops the
+    // album page (see vinylBackTapped). A UIButton is interactive,
+    // so the passthrough container delivers touches to it.
+    UIButton *back = [UIButton buttonWithType:UIButtonTypeCustom];
+    [back setTitle:@"‹ 返回" forState:UIControlStateNormal];
+    back.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    [back setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    back.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.38];
+    back.layer.cornerRadius = 17;
+    back.clipsToBounds = YES;
+    [back addTarget:self action:@selector(vinylBackTapped) forControlEvents:UIControlEventTouchUpInside];
+    [host addSubview:back];
+    self.vinylBackButton = back;
 
     // Cover (shadow wrapper + image, like the reference: square,
     // rounded corners, soft shadow, slightly in front of the disc).
@@ -8416,9 +8637,10 @@ static void collectAccessibleElementsInView(UIView *view,
     [coverWrap addSubview:cover];
     self.vinylCoverImageView = cover;
 
-    // Disc: black vinyl base + cover-tinted overlay + grooves +
-    // cover centre label + spindle hole. The whole wrap rotates
-    // while playing (the label is part of the record).
+    // Disc: translucent vinyl (lightened dominant colour) +
+    // cover-tinted overlay + grooves + cover centre label +
+    // spindle hole. The whole wrap rotates while playing (the
+    // label is part of the record).
     UIView *discWrap = [[UIView alloc] init];
     discWrap.layer.shadowColor = [UIColor blackColor].CGColor;
     discWrap.layer.shadowOpacity = 0.45;
@@ -8454,36 +8676,61 @@ static void collectAccessibleElementsInView(UIView *view,
     [discWrap addSubview:spindle];
     self.vinylDiscSpindle = spindle;
 
-    // Tonearm: pivot base (top-right) + arm container rotating
-    // about the pivot (anchorPoint top-centre). The arm itself is
-    // a silver bar with a black headshell; both have interaction
-    // off so only the disc claims touches.
+    // Tonearm, imitating the reference (Hyuna "Bad Dog" pink
+    // vinyl): a black circular pivot base at top-right, a slim
+    // silver rod running diagonally down-left to the record, and
+    // a black headshell/cartridge with a tiny stylus tip at its
+    // end. The arm container rotates about the pivot (anchorPoint
+    // top-centre). All tonearm views have interaction off so only
+    // the disc (and the back button) claim touches.
     UIView *pivot = [[UIView alloc] init];
-    pivot.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1.0];
-    pivot.layer.borderColor = [UIColor colorWithWhite:0.6 alpha:0.8].CGColor;
-    pivot.layer.borderWidth = 1.5;
+    pivot.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1.0];
+    pivot.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+    pivot.layer.borderWidth = 1.0;
     pivot.userInteractionEnabled = NO;
     [host addSubview:pivot];
     self.vinylTonearmPivot = pivot;
+    // Pivot centre dot (the spindle screw), kept centred in the
+    // 40x40 pivot by flexible margins.
+    UIView *pivotDot = [[UIView alloc] initWithFrame:CGRectMake(16, 16, 8, 8)];
+    pivotDot.backgroundColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+    pivotDot.layer.cornerRadius = 4;
+    pivotDot.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+        UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    pivotDot.userInteractionEnabled = NO;
+    [pivot addSubview:pivotDot];
 
     UIView *armContainer = [[UIView alloc] init];
     armContainer.userInteractionEnabled = NO;
     [host addSubview:armContainer];
     self.vinylTonearmContainer = armContainer;
 
+    // Slim silver rod, 4pt wide (the reference arm is a thin
+    // metallic rod, not a chunky bar).
     UIView *armBar = [[UIView alloc] init];
-    armBar.backgroundColor = [UIColor colorWithWhite:0.82 alpha:1.0];
-    armBar.layer.cornerRadius = 3;
+    armBar.backgroundColor = [UIColor colorWithWhite:0.88 alpha:1.0];
+    armBar.layer.cornerRadius = 2;
     armBar.userInteractionEnabled = NO;
     [armContainer addSubview:armBar];
     self.vinylTonearmBar = armBar;
 
+    // Black cartridge/headshell, 12x24, at the end of the rod.
     UIView *headshell = [[UIView alloc] init];
     headshell.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1.0];
     headshell.layer.cornerRadius = 3;
     headshell.userInteractionEnabled = NO;
     [armContainer addSubview:headshell];
     self.vinylTonearmHeadshell = headshell;
+    // Stylus tip: a tiny 2x6 point at the bottom of the
+    // headshell, reaching 4pt below it so the tip — not the
+    // cartridge — touches the disc surface. Positioned in the
+    // headshell's coordinates (12x24), so it follows the arm.
+    UIView *needle = [[UIView alloc] initWithFrame:CGRectMake(5, 22, 2, 6)];
+    needle.backgroundColor = [UIColor colorWithWhite:0.7 alpha:1.0];
+    needle.layer.cornerRadius = 1;
+    needle.userInteractionEnabled = NO;
+    [headshell addSubview:needle];
+    self.vinylTonearmNeedle = needle;
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(vinylDiscTapped:)];
@@ -8512,11 +8759,17 @@ static void collectAccessibleElementsInView(UIView *view,
         frame.size.width, frame.size.height, frame.origin.x, frame.origin.y];
 }
 
-/// Lay out the scene inside the host bounds: cover left, disc
-/// slid out to the right overlapping the cover by ~28%, tonearm
-/// pivot just right of the disc. The group is centred in the
-/// frame. Also (re)builds the groove circles and computes the
-/// tonearm's play/park angles from the real geometry.
+/// Lay out the scene inside the host bounds: cover left (tilted
+/// ~6° counter-clockwise, like the reference), disc slid out to
+/// the right overlapping the cover by ~28%, tonearm pivot just
+/// right of the disc, back button top-left. The group is centred
+/// in the frame. Also (re)builds the groove circles and computes
+/// the tonearm's play/park angles from the real geometry. The arm
+/// transform is re-applied here from the effective playing state
+/// (vinylEffectivePlaying) after every re-layout, so a reposition
+/// can never leave the arm parked while the music is playing (or
+/// on the record while paused) — vinylSetPlaying: owns the
+/// animation, this owns the geometry.
 - (void)vinylLayoutScene {
     UIView *host = self.vinylHost;
     if (!host) return;
@@ -8533,10 +8786,22 @@ static void collectAccessibleElementsInView(UIView *view,
     CGFloat coverX = ox + 8;
     CGFloat coverY = (H - S) / 2;
 
+    // Back button, top-left (fixed offset from the host corner;
+    // clear of the cover, which starts at coverX).
+    if (self.vinylBackButton) {
+        self.vinylBackButton.frame = CGRectMake(16, 14, 78, 34);
+    }
+
     UIView *coverWrap = self.vinylCoverImageView.superview;
+    // Reset the tilt before setting the frame (frame is derived
+    // from bounds + transform, so setting it while tilted would
+    // land the cover in the wrong place), then tilt ~6°
+    // counter-clockwise, like the reference cover.
+    coverWrap.transform = CGAffineTransformIdentity;
     coverWrap.frame = CGRectMake(coverX, coverY, S, S);
     coverWrap.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:coverWrap.bounds cornerRadius:10].CGPath;
     self.vinylCoverImageView.frame = coverWrap.bounds;
+    coverWrap.transform = CGAffineTransformMakeRotation(-0.105);
 
     CGFloat discCX = coverX + 0.72 * S + D / 2;
     CGFloat discCY = H / 2;
@@ -8573,71 +8838,170 @@ static void collectAccessibleElementsInView(UIView *view,
     // Tonearm: pivot just right of the disc, near the top.
     CGFloat pivotX = discCX + R + 30;
     CGFloat pivotY = 30;
-    self.vinylTonearmPivot.frame = CGRectMake(pivotX - 22, pivotY - 22, 44, 44);
-    self.vinylTonearmPivot.layer.cornerRadius = 22;
+    self.vinylTonearmPivot.frame = CGRectMake(pivotX - 20, pivotY - 20, 40, 40);
+    self.vinylTonearmPivot.layer.cornerRadius = 20;
     // Arm: from the pivot down to the stylus target on the disc
-    // (outer groove, right side). Rest direction is straight down;
+    // (outer groove, right side, like the reference needle
+    // landing at ~3 o'clock). Rest direction is straight down;
     // the play angle is the atan2 of pivot->target, the park angle
-    // swings ~46° further clockwise, off the record.
-    CGPoint target = CGPointMake(discCX + R * 0.55, discCY - R * 0.10);
+    // swings ~46° further clockwise, off the record. The needle
+    // tip is at the bottom of the arm container (distance armLen
+    // from the pivot), so armLen = pivot->target + 2pt of press —
+    // the tip lands exactly on the target, not 24pt past it (the
+    // old +26 overshot toward the label).
+    CGPoint target = CGPointMake(discCX + R * 0.72, discCY - R * 0.12);
     CGFloat vx = target.x - pivotX, vy = target.y - pivotY;
     CGFloat playAngle = atan2(vx, vy);
     playAngle = MAX(-1.2, MIN(1.2, playAngle));
     CGFloat parkAngle = MIN(1.2, playAngle + 0.8);
     self.vinylTonearmPlayAngle = playAngle;
     self.vinylTonearmParkAngle = parkAngle;
-    CGFloat armLen = hypot(vx, vy) + 26;
+    CGFloat armLen = hypot(vx, vy) + 2;
     UIView *armContainer = self.vinylTonearmContainer;
     armContainer.bounds = CGRectMake(0, 0, 16, armLen);
     armContainer.layer.anchorPoint = CGPointMake(0.5, 0);
     armContainer.center = CGPointMake(pivotX, pivotY);
-    armContainer.transform = CGAffineTransformMakeRotation(
-        self.vinylTonearmOnRecord ? playAngle : parkAngle);
-    self.vinylTonearmBar.frame = CGRectMake(5, 6, 6, armLen - 32);
-    self.vinylTonearmHeadshell.frame = CGRectMake(0, armLen - 28, 16, 26);
+    // Re-apply the arm for the effective playing state (not just
+    // the last animated state): a re-layout must not leave the
+    // arm parked while playing. vinylSetPlaying: still owns the
+    // animated flips; this only corrects the geometry.
+    BOOL onRecord = self.vinylEffectivePlaying;
+    self.vinylTonearmOnRecord = onRecord;
+    armContainer.transform = CGAffineTransformMakeRotation(onRecord ? playAngle : parkAngle);
+    self.vinylTonearmBar.frame = CGRectMake(6, 6, 4, armLen - 34);
+    self.vinylTonearmHeadshell.frame = CGRectMake(2, armLen - 28, 12, 24);
+    // Needle tip (for the log): pivot + armLen along the play
+    // direction. It must sit on the disc surface (within R of
+    // the disc centre) — the log proves it.
+    CGFloat hyp = hypot(vx, vy);
+    CGFloat ux = hyp > 0 ? vx / hyp : 0, uy = hyp > 0 ? vy / hyp : 1;
+    CGPoint needleTip = CGPointMake(pivotX + ux * armLen, pivotY + uy * armLen);
+    [self diagLog:@"VINYL tonearm pivot=(%.0f,%.0f) target=(%.0f,%.0f) needle=(%.0f,%.0f) discC=(%.0f,%.0f) R=%.0f play=%.2f park=%.2f onRecord=%d",
+        pivotX, pivotY, target.x, target.y, needleTip.x, needleTip.y,
+        discCX, discCY, R, playAngle, parkAngle, (int)onRecord];
+    // The bottom colour strip follows the tab bar's position
+    // (rotation moves it) — re-assert it on every layout.
+    if (self.vinylCurrentDominantColor) {
+        [self vinylEnsureBottomColorStripWithColor:self.vinylCurrentDominantColor];
+    }
 }
 
-/// Refresh artwork + spin/tonearm from the Now Playing info
-/// centre. Artwork updates only when the track title changed;
-/// play state uses the same rate + stale-rate guard as
-/// refreshNowPlaying, plus the same 1.5s optimistic grace after
-/// a disc tap.
+/// Refresh the cover + spin/tonearm. The cover is THE ALBUM
+/// page's cover (remembered from portrait, or a large image view
+/// on the current page); only when the page cover cannot be found
+/// does it fall back to the now-playing artwork (logged). The
+/// playing state is scoped to THIS album: the disc spins and the
+/// tonearm drops only when the player is playing a song from this
+/// album — judged by comparing the album cover with the
+/// now-playing artwork. A different album's song -> paused, even
+/// if the player is playing. When the album identity cannot be
+/// determined (no page cover), the state fails closed (paused,
+/// no spin). The 1.5s optimistic grace after a disc tap still
+/// applies, but only when the player is playing this album.
 - (void)refreshVinyl {
     if (!self.vinylHost) return;
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
     NSString *title = info[MPMediaItemPropertyTitle] ?: @"";
-    BOOL trackChanged = ![title isEqualToString:self.vinylLastTrackTitle ?: @""];
-    if (trackChanged) {
+    MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
+    UIImage *npImage = artwork ? [artwork imageWithSize:CGSizeMake(600, 600)] : nil;
+    UIViewController *top = [self vinylTopViewController];
+    // The album page's own cover: remembered from portrait, but
+    // only when it was remembered for THIS page (a stale cover
+    // from a previous album page must never be shown). Else a
+    // large image view on the current page. Fall back to the
+    // now-playing artwork.
+    UIImage *albumCover = nil;
+    if (self.vinylRememberedAlbumCover && top && self.vinylRememberedCoverTopVC == top) {
+        albumCover = self.vinylRememberedAlbumCover;
+    }
+    NSString *coverSrc = @"album";
+    if (!albumCover && top && top.view) {
+        UIImage *best = nil; CGFloat bestArea = 0;
+        NSInteger rem = 1500;
+        [self vinylLargestCoverImageInView:top.view depth:0 remaining:&rem
+                                 bestImage:&best bestArea:&bestArea];
+        if (best && bestArea >= 120 * 120) albumCover = best;
+    }
+    BOOL albumKnown = (albumCover != nil);
+    if (!albumCover) {
+        albumCover = npImage;
+        coverSrc = @"nowplaying-fallback";
+        albumKnown = NO;
+    }
+    // Apply the cover when it changed. Key: the page for the
+    // remembered cover (stable per album), the track title for
+    // the now-playing fallback.
+    NSString *coverKey = nil;
+    if (albumKnown) {
+        coverKey = [NSString stringWithFormat:@"album:%p", self.vinylRememberedCoverTopVC];
+    } else {
+        coverKey = [NSString stringWithFormat:@"np:%@", title];
+    }
+    if (![coverKey isEqualToString:self.vinylLastAppliedCoverKey ?: @""]) {
+        self.vinylLastAppliedCoverKey = [coverKey copy];
+        self.vinylAlbumCoverKnown = albumKnown;
+        [self vinylApplyArtwork:albumCover animated:YES];
+        [self diagLog:@"VINYL cover src=%@ albumKnown=%d title=%@", coverSrc, (int)albumKnown, title];
+    }
+    if (![title isEqualToString:self.vinylLastTrackTitle ?: @""]) {
         self.vinylLastTrackTitle = [title copy];
-        MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
-        UIImage *image = artwork ? [artwork imageWithSize:CGSizeMake(600, 600)] : nil;
-        [self vinylApplyArtwork:image animated:YES];
         [self diagLog:@"VINYL track -> %@", title];
     }
-    BOOL playing = [self vinylCurrentPlayingState];
+    // Album-scoped playing state: the album cover must match the
+    // now-playing artwork (the player is playing this album) AND
+    // the player must actually be playing.
+    BOOL albumMatch = NO;
+    CGFloat coverDiff = -1;
+    if (albumKnown && albumCover && npImage) {
+        albumMatch = [self vinylImagesAreSimilar:albumCover other:npImage diff:&coverDiff];
+    }
+    BOOL playerPlaying = [self vinylCurrentPlayingState];
+    BOOL playing = (albumKnown && albumMatch && playerPlaying);
     BOOL graceActive = self.vinylHasOptimisticPlaying && self.vinylOptimisticPlayingTime &&
         [[NSDate date] timeIntervalSinceDate:self.vinylOptimisticPlayingTime] < 1.5;
-    if (graceActive && playing != self.vinylOptimisticPlaying) {
+    if (graceActive && albumKnown && albumMatch && playing != self.vinylOptimisticPlaying) {
         playing = self.vinylOptimisticPlaying;
-    } else {
+    } else if (!graceActive) {
         self.vinylHasOptimisticPlaying = NO;
+    }
+    self.vinylEffectivePlaying = playing;
+    NSString *stateKey = [NSString stringWithFormat:@"match=%d(diff=%.0f) player=%d -> %d",
+        (int)albumMatch, coverDiff, (int)playerPlaying, (int)playing];
+    if (![stateKey isEqualToString:self.vinylLastLoggedAlbumState ?: @""]) {
+        self.vinylLastLoggedAlbumState = [stateKey copy];
+        [self diagLog:@"VINYL album state %@", stateKey];
     }
     [self vinylSetPlaying:playing animated:YES];
 }
 
-/// Apply a new cover to the cover view, the disc centre label and
-/// the blurred background, and re-tint the disc from the cover's
-/// average colour. Nil artwork clears to the dark fallback.
+/// Apply a new cover: the cover view + the disc centre label get
+/// the album cover; the whole background becomes the cover's
+/// dominant colour (flat — no blurred image, no dim), extended
+/// under the bottom bar by the colour strip; the disc is tinted
+/// translucent (a lightened dominant colour, like the pale pink
+/// vinyl in the reference). Nil artwork clears to the dark
+/// fallback. The dominant colour is logged as hex.
 - (void)vinylApplyArtwork:(UIImage *)image animated:(BOOL)animated {
     if (!self.vinylHost) return;
+    UIColor *dominant = [self vinylDominantColorOfImage:image];
+    if (!dominant) dominant = [UIColor colorWithWhite:0.11 alpha:1.0];
+    self.vinylCurrentDominantColor = dominant;
+    NSString *hex = [self vinylHexStringOfColor:dominant];
     void (^apply)(void) = ^{
         self.vinylCoverImageView.image = image;
         self.vinylDiscLabelImageView.image = image;
-        self.vinylBackgroundImageView.image = image;
-        UIColor *tint = [self vinylAverageColorOfImage:image];
-        self.vinylDiscTintView.backgroundColor =
-            tint ? [tint colorWithAlphaComponent:0.25] : [UIColor clearColor];
+        // Flat dominant-colour background (the whole screen,
+        // including the bottom-bar area via the strip).
+        self.vinylHost.backgroundColor = dominant;
+        // Translucent disc: a lightened dominant colour (the pale
+        // vinyl in the reference lets the background show through
+        // faintly), plus a low-alpha tint of the dominant colour.
+        UIColor *discColour = [self vinylLightenedColor:dominant amount:0.45];
+        self.vinylDiscBase.backgroundColor = [discColour colorWithAlphaComponent:0.75];
+        self.vinylDiscTintView.backgroundColor = [dominant colorWithAlphaComponent:0.22];
+        [self vinylEnsureBottomColorStripWithColor:dominant];
     };
+    [self diagLog:@"VINYL bg colour %@ (dominant of cover)", hex];
     if (!animated) {
         apply();
         return;
@@ -8647,12 +9011,62 @@ static void collectAccessibleElementsInView(UIView *view,
     NSMutableArray<UIView *> *fading = [NSMutableArray array];
     if (self.vinylCoverImageView) [fading addObject:self.vinylCoverImageView];
     if (self.vinylDiscLabelImageView) [fading addObject:self.vinylDiscLabelImageView];
-    if (self.vinylBackgroundImageView) [fading addObject:self.vinylBackgroundImageView];
     for (UIView *v in fading) v.alpha = 0;
     apply();
     [UIView animateWithDuration:0.25 animations:^{
         for (UIView *v in fading) v.alpha = 1;
     }];
+}
+
+/// The overlay's top-left back button: pop the album page off
+/// the selected tab's navigation stack. The vinyl hides itself
+/// when the top page changes (maintainVinyl), so popping also
+/// tears the overlay down. Nothing to pop (already at the root)
+/// just logs — the tab bar is still there to navigate with.
+- (void)vinylBackTapped {
+    [self diagLog:@"VINYL back tapped"];
+    UITabBarController *tabs = self.tabBarController;
+    UIViewController *selected = tabs.selectedViewController;
+    if ([selected isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)selected;
+        if (nav.viewControllers.count > 1) {
+            [nav popViewControllerAnimated:YES];
+            return;
+        }
+    }
+    [self diagLog:@"VINYL back: nothing to pop"];
+}
+
+/// The bottom colour strip: a plain view in the tab bar's own
+/// superview, directly below the tab bar, painted the album's
+/// dominant colour. It extends the vinyl background under the
+/// bottom bar (the host itself ends above the tab bar and never
+/// covers it), so the whole screen — including the bottom-bar
+/// area — is the album colour while the tab bar's buttons stay
+/// visible and tappable on top of it. The tab bar itself is
+/// never modified (no frame/alpha/background change). Removed
+/// with the vinyl (removeVinylView). Re-asserted every tick
+/// (maintainVinyl) and on every layout, so it survives UIKit
+/// rearranging the tab bar controller's views.
+- (void)vinylEnsureBottomColorStripWithColor:(UIColor *)color {
+    if (!color) return;
+    UITabBar *tabBar = self.tabBarController.tabBar;
+    if (!tabBar || !tabBar.superview) return;
+    UIView *strip = self.vinylBottomColorStrip;
+    if (!strip || strip.superview != tabBar.superview) {
+        [strip removeFromSuperview];
+        strip = [[UIView alloc] init];
+        strip.userInteractionEnabled = NO;
+        self.vinylBottomColorStrip = strip;
+        [tabBar.superview insertSubview:strip belowSubview:tabBar];
+    }
+    // Frame: from the tab bar's top edge to the bottom of the
+    // superview, full width (in the superview's coordinates).
+    CGRect tbFrame = [tabBar convertRect:tabBar.bounds toView:tabBar.superview];
+    CGRect superBounds = tabBar.superview.bounds;
+    strip.frame = CGRectMake(0, tbFrame.origin.y, superBounds.size.width,
+                             MAX(0, superBounds.size.height - tbFrame.origin.y));
+    strip.backgroundColor = color;
 }
 
 /// Playing state from the info centre, mirroring refreshNowPlaying
@@ -8683,16 +9097,17 @@ static void collectAccessibleElementsInView(UIView *view,
     return playing;
 }
 
-/// Spin the disc while playing (2.8s per turn) and swing the
-/// tonearm onto the record; stop the spin and park the arm when
-/// paused. The swing animates ~0.8s ease-in-out.
+/// Spin the disc slowly while playing (5.0s per turn — the lazy
+/// feel of the reference) and swing the tonearm onto the record;
+/// stop the spin and park the arm when paused. The swing animates
+/// ~0.8s ease-in-out.
 - (void)vinylSetPlaying:(BOOL)playing animated:(BOOL)animated {
     if (!self.vinylHost || !self.vinylDiscWrap) return;
     if (playing && !self.vinylDiscSpinning) {
         CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
         spin.fromValue = @(0);
         spin.toValue = @(M_PI * 2);
-        spin.duration = 2.8;
+        spin.duration = 5.0;
         spin.repeatCount = HUGE_VALF;
         spin.removedOnCompletion = NO;
         [self.vinylDiscWrap.layer addAnimation:spin forKey:@"vinylSpin"];
@@ -8704,6 +9119,9 @@ static void collectAccessibleElementsInView(UIView *view,
     if (playing != self.vinylTonearmOnRecord) {
         self.vinylTonearmOnRecord = playing;
         CGFloat angle = playing ? self.vinylTonearmPlayAngle : self.vinylTonearmParkAngle;
+        [self diagLog:@"VINYL tonearm %@ angle=%.2f (play=%.2f park=%.2f)",
+            playing ? @"on-record" : @"parked", angle,
+            self.vinylTonearmPlayAngle, self.vinylTonearmParkAngle];
         if (animated) {
             [UIView animateWithDuration:0.8 delay:0
                                 options:UIViewAnimationOptionCurveEaseInOut
