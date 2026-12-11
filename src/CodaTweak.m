@@ -1762,18 +1762,14 @@ static NSString *CodaShortClassName(Class cls) {
 /// sits max(safeArea.bottom − 6, 8)pt above the physical screen bottom,
 /// i.e. 28pt above the bottom on Face ID iPhones, like Apple Music's
 /// collapsed bar. Touches outside the row pass through to the app.
-@class CodaTweakManager;
-/// v1.27 fix #16 (passthrough): forward declaration so the host's
-/// hitTest can ask the manager for the forwarding target. The
-/// method is implemented in CodaTweakManager's main @implementation.
-@interface CodaTweakManager (Passthrough)
-- (UIView *)passthroughTargetForHit:(UIView *)hit point:(CGPoint)point;
-@end
-
 @interface CodaBarHostView : CodaPassthroughView
 @property (nonatomic, weak) UIView *barRow;
 @property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
-@property (nonatomic, weak) CodaTweakManager *manager;
+/// v1.27 fix #16 (passthrough): the manager installs this block
+/// (in showBarRow) so the host's hitTest can ask where a capsule
+/// touch should really go, without the host knowing the manager's
+/// class at all. Nil = no forwarding.
+@property (nonatomic, copy) UIView *(^passthroughHandler)(UIView *hit, CGPoint point);
 @end
 
 @implementation CodaBarHostView
@@ -1787,8 +1783,11 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
     if (!hit) return nil;
-    UIView *forwarded = [self.manager passthroughTargetForHit:hit point:point];
-    return forwarded ?: hit;
+    if (self.passthroughHandler) {
+        UIView *forwarded = self.passthroughHandler(hit, point);
+        if (forwarded) return forwarded;
+    }
+    return hit;
 }
 
 - (void)layoutSubviews {
@@ -3716,9 +3715,14 @@ static NSString *CodaShortClassName(Class cls) {
         CodaBarHostView *host = [[CodaBarHostView alloc] init];
         host.translatesAutoresizingMaskIntoConstraints = NO;
         self.barHost = host;
-        // v1.27 fix #16 (passthrough): the host's hitTest asks the
-        // manager where a capsule touch should really go.
-        host.manager = self;
+        // v1.27 fix #16 (passthrough): the host's hitTest asks this
+        // block where a capsule touch should really go. weakSelf —
+        // the host strongly holds the block, the manager strongly
+        // holds the host, so a strong capture would be a cycle.
+        __weak typeof(self) weakSelf = self;
+        host.passthroughHandler = ^UIView *(UIView *hit, CGPoint point) {
+            return [weakSelf passthroughTargetForHit:hit point:point];
+        };
 
         UIView *row = [[CodaPassthroughView alloc] init];
         row.translatesAutoresizingMaskIntoConstraints = NO;
