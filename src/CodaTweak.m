@@ -178,6 +178,23 @@
 //  条路还用严格判断，关掉中的弹窗不会被兜底重新打开）。
 //  点按不开始播放、不切歌。
 //
+//  OVERLAP 试版（v1.27，2026-12-11，底子是 TRACE 版 d334d00c）：
+//  #17 的移动死了——主人那台的 TRACE 日志证明，点穿把触摸
+//  送到了移过去的 _UIGraphicsView 上，SwiftUI 还是不认
+//  （nowPlaying=0）。它的手势区域跟的是 SwiftUI 的布局
+//  坐标，不是 UIKit 的 transform。所以反过来：真的那个
+//  不动（不 transform、不移位，alpha 1，只用 layer mask
+//  裁到胶囊矩形），整行（胶囊 + 左右按钮）挪上去盖住它
+//  真实的位置——胶囊中心 = 真的那个中心，运行时按
+//  frame-tier 定位到的 accessory frame 算（主人那台
+//  378x48 @y=773，15 Pro 那台 351x48 @y=713）。点按落在
+//  真的那个的真实坐标上，SwiftUI 应该认。下面会空出一块
+//  （原来 tab 栏的位置）——接受的外观代价。TRACE 日志和
+//  点按的无障碍保险继续关着（kTraceDisableTapAccessibility
+//  = YES），所以这次点进去就是重叠/点穿本身通了，不是保险。
+//  要是通了，再另外决定发版前要不要把无障碍加回来当兜底。
+//  点按不开始播放、不切歌。
+//
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
 //      followed presented/nav/tab view controllers, so it never reached
@@ -1884,6 +1901,12 @@ static NSString *CodaShortClassName(Class cls) {
 @interface CodaBarHostView : CodaPassthroughView
 @property (nonatomic, weak) UIView *barRow;
 @property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
+/// OVERLAP variant (v1.27): the Safari row is positioned over the
+/// native accessory instead of at the screen bottom. The manager
+/// sets this to the row's bottom gap (window bottom minus row
+/// bottom) computed from the accessory's real frame; 0 = use the
+/// default bottom gap (no accessory found yet).
+@property (nonatomic, assign) CGFloat overlapBottomGap;
 /// v1.27 fix #16 (passthrough): the manager installs this block
 /// (in showBarRow) so the host's hitTest can ask where a capsule
 /// touch should really go, without the host knowing the manager's
@@ -1915,6 +1938,10 @@ static NSString *CodaShortClassName(Class cls) {
     if (!window || !self.barRowBottomConstraint) return;
     CGFloat safeBottom = window.safeAreaInsets.bottom;
     CGFloat gap = MAX(safeBottom + kBarBottomGap, kBarBottomMin);
+    // OVERLAP variant (v1.27): when the manager has positioned
+    // the row over the accessory, use its gap instead of the
+    // default bottom gap.
+    if (self.overlapBottomGap > 0) gap = self.overlapBottomGap;
     self.barRowBottomConstraint.constant = -gap;
 }
 
@@ -1940,6 +1967,11 @@ static NSString *CodaShortClassName(Class cls) {
 // (3s cooldown so a persistent locate failure cannot re-apply
 // every heartbeat tick).
 @property (nonatomic, strong) NSDate *lastSafariOverlapReapplyTime;
+// OVERLAP variant (v1.27): last bottom gap applied to the Safari
+// row by updateSafariRowOverlap (0 = default bottom position).
+// Used to apply/log only on change; reset in removePluginBar so
+// a rebuilt host re-applies instead of seeing "no change".
+@property (nonatomic, assign) CGFloat lastOverlapGap;
 // v17: every bottom-chrome view the frame sweep hid (strong refs
 // so a SwiftUI rebuild cannot drop a hidden view from the list
 // before it is restored). Only views the sweep actually changed
@@ -2076,8 +2108,13 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)findGraphicsViewInView:(UIView *)view inWindow:(UIWindow *)window;
 // v1.27 fix #17: move the accessory to the capsule + window-wide
 // graphics-view search + the positioned-accessory test.
+// OVERLAP variant (v1.27): the move is dead (SwiftUI ignores a
+// touch on a transformed view), so the accessory is no longer
+// moved — it is clipped to the capsule rect at its real position
+// and the ROW moves up to overlap it (updateSafariRowOverlap).
 - (UIView *)findGraphicsViewInWindow:(UIWindow *)window;
-- (BOOL)positionAccessoryAtCapsule;
+- (BOOL)clipAccessoryToCapsule;
+- (void)updateSafariRowOverlap;
 - (BOOL)isPositionedAccessoryView:(UIView *)view;
 - (void)ensureCapsuleWindowRecognizers;
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap;
@@ -3272,6 +3309,11 @@ static NSString *CodaShortClassName(Class cls) {
     [self.barHost removeFromSuperview];
     self.barHost = nil;
     self.barRow = nil;
+    // OVERLAP variant: a later rebuild gets a fresh host (gap 0),
+    // so forget the applied gap — otherwise the next
+    // updateSafariRowOverlap would see "no change" and never set
+    // the new host's gap.
+    self.lastOverlapGap = 0;
     [self stopNowPlayingTimer];
 }
 
@@ -3300,18 +3342,28 @@ static NSString *CodaShortClassName(Class cls) {
     // the bar stayed visible under the capsules. Setting hidden on
     // an already-hidden bar is a visual no-op.
     CodaSetTabBarHidden(tabs, YES);
+    // OVERLAP variant (v1.27): the row must exist before the
+    // accessory is clipped — the clip's mask is computed from the
+    // capsule's frame, and the capsule must already be at the
+    // overlap position for the mask to cover the accessory.
+    if (!self.barHost) [self showBarRow];
+    // OVERLAP variant: position the row over the accessory at
+    // its real position (idempotent, logs only on change). The
+    // fix-#17 move is dead, so the accessory is never moved —
+    // the row moves to it instead.
+    [self updateSafariRowOverlap];
     // v11/v15: retry the accessory hide when it was never located
     // or when the cached view is DETACHED from the window
     // (SwiftUI can rebuild the accessory and keep the old view
-    // alive but off-window). v1.27 fix #17: the "hide" is now the
-    // MOVE to the capsule (alpha 1, masked) — re-apply it every
-    // tick (idempotent) so a SwiftUI rebuild or a reset transform
-    // is corrected within 1s; hideAccessory re-locates when the
-    // cached view is gone.
+    // alive but off-window). OVERLAP variant: the "hide" is now
+    // the CLIP to the capsule rect at the accessory's REAL
+    // position (alpha 1, no transform) — re-applied every tick
+    // (idempotent) so a SwiftUI rebuild is corrected within 1s;
+    // hideAccessory re-locates when the cached view is gone.
     if (!self.accessoryView || !self.accessoryView.window) {
         [self hideAccessory];
     } else {
-        [self positionAccessoryAtCapsule];
+        [self clipAccessoryToCapsule];
     }
     // v1.27 fix #17 (swipe recovery): re-ensure the capsule's
     // window recognizers every tick (idempotent) — if a window
@@ -3319,7 +3371,6 @@ static NSString *CodaShortClassName(Class cls) {
     // Now Playing would be dead until the next install, and the
     // owner reported exactly that dead window.
     [self ensureCapsuleWindowRecognizers];
-    if (!self.barHost) [self showBarRow];
     [self refreshBarVisibility];
     // v16: cold-start overlap — the steps above are piecemeal and
     // cannot recover when the cached accessoryView points at a
@@ -3417,18 +3468,19 @@ static NSString *CodaShortClassName(Class cls) {
     // 1. Hide the native tab bar (iOS 26 public API, runtime lookup).
     if (!CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, YES);
 
-    // 2. Position the mini-player bottom accessory at the
-    // capsule (fix #17; on cold start the capsule does not exist
-    // yet, so hideAccessory above could only alpha-0 it).
+    // 2. Locate the mini-player bottom accessory (on cold start
+    // the capsule does not exist yet, so hideAccessory above
+    // could only alpha-0 it).
     [self hideAccessory];
 
     // 3. Show our three elements.
     [self showBarRow];
 
-    // v1.27 fix #17: now that the capsule exists, position the
-    // accessory at its frame (idempotent — a no-op when the
-    // hide above already positioned it).
-    [self positionAccessoryAtCapsule];
+    // OVERLAP variant: now that the capsule exists, clip the
+    // accessory to its rect at its real position (idempotent —
+    // a no-op when the hide above already clipped it). The clip
+    // positions the row over the accessory first.
+    [self clipAccessoryToCapsule];
 
     // 4. Keep the Now Playing display fresh.
     [self startNowPlayingTimer];
@@ -3438,14 +3490,17 @@ static NSString *CodaShortClassName(Class cls) {
 /// Locate the mini-player bottom accessory inside tabBarController.view
 /// and get it out of sight in Safari mode. v7–v16 hid it IN PLACE
 /// with alpha 0 (never translate it off-screen). v1.27 fix #17
-/// moves it instead: positionAccessoryAtCapsule translates it
-/// down to the capsule's frame (alpha 1, masked to the capsule
-/// rect) so the passthrough can hand SwiftUI a real touch inside
-/// its bounds. If the capsule does not exist yet (cold start,
-/// bar row not built), fall back to alpha 0 until the next tick
-/// positions it. There is deliberately NO frosted mask (v3): the
-/// plugin hides the tab bar and the accessory; if the accessory
-/// cannot be located we do nothing and rely on the tab-bar hiding.
+/// moved it to the capsule (transform) — dead: SwiftUI ignored a
+/// touch on the transformed view. OVERLAP variant: the accessory
+/// stays at its REAL position (alpha 1, masked to the capsule
+/// rect) and the ROW moves up to overlap it (clipAccessoryToCapsule
+/// positions the row first), so the passthrough hands SwiftUI a
+/// real touch at the accessory's real coordinates. If the capsule
+/// does not exist yet (cold start, bar row not built), fall back
+/// to alpha 0 until the next tick clips it. There is deliberately
+/// NO frosted mask (v3): the plugin hides the tab bar and the
+/// accessory; if the accessory cannot be located we do nothing
+/// and rely on the tab-bar hiding.
 - (void)hideAccessory {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
@@ -3457,7 +3512,7 @@ static NSString *CodaShortClassName(Class cls) {
     // window-visible notification).
     UIView *already = self.accessoryView;
     if (already && already.window) {
-        if (![self positionAccessoryAtCapsule]) {
+        if (![self clipAccessoryToCapsule]) {
             already.alpha = 0;
         }
         return;
@@ -3467,7 +3522,7 @@ static NSString *CodaShortClassName(Class cls) {
     UIView *found = [self locateAccessoryInView:container];
     if (found) {
         self.accessoryView = found;
-        if (![self positionAccessoryAtCapsule]) {
+        if (![self clipAccessoryToCapsule]) {
             found.alpha = 0;
         }
     }
@@ -5191,19 +5246,19 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return nil;
 }
 
-/// Is this view the accessory we deliberately positioned at the
-/// capsule (fix #17) — the located container, the passthrough
-/// graphics view, or anything inside either? The v17 bottom
-/// sweep and the v16 overlap detector must skip it: it is
-/// alpha 1 BY DESIGN (moved + masked, covered by the capsule),
-/// so treating it as "visible chrome to hide" or "overlap to
-/// re-apply" would undo the move every heartbeat. A stale twin
-/// (a different accessory view) is NOT skipped — it is still
-/// detected and re-hidden. The last clause covers a graphics
-/// view that is a sibling of the container (fix #16 "no
-/// target"): it counts as positioned when it passes the
-/// mini-player frame check and its centre is inside the
-/// capsule's frame (the move put it there).
+/// Is this view the accessory the OVERLAP variant leaves at its
+/// real position, covered by the row that moved up to it — the
+/// located container, the passthrough graphics view, or anything
+/// inside either? The v17 bottom sweep and the v16 overlap
+/// detector must skip it: it is alpha 1 BY DESIGN (clipped to
+/// the capsule rect, covered by the capsule), so treating it as
+/// "visible chrome to hide" or "overlap to re-apply" would undo
+/// the clip every heartbeat. A stale twin (a different accessory
+/// view) is NOT skipped — it is still detected and re-hidden.
+/// The last clause covers a graphics view that is a sibling of
+/// the container (fix #16 "no target"): it counts as positioned
+/// when it passes the mini-player frame check and its centre is
+/// inside the capsule's frame (the row moved up to overlap it).
 - (BOOL)isPositionedAccessoryView:(UIView *)view {
     if (!view) return NO;
     if (view == self.accessoryView || view == self.passthroughTargetView) return YES;
@@ -5221,40 +5276,42 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return NO;
 }
 
-/// v1.27 fix #17: move the native mini-player accessory DOWN to
-/// the capsule's frame, so a real finger tap on the capsule lands
-/// inside the accessory and the passthrough forwarding hands
-/// SwiftUI a touch it accepts. Fix #16 failed on the 15 Pro
-/// (iOS 26.4): the accessory sits at y=711–763 while the capsule
-/// (and the tap) is at y≈775–824 — ~37pt apart, no overlap — so
-/// a forwarded touch fell outside the graphics view's bounds and
-/// SwiftUI ignored it. The move is a transform (never a frame
-/// change — SwiftUI owns layout; a transform does not fight it),
-/// centre-aligned on the capsule: the accessory keeps its own
-/// width (it is wider than the capsule) and only its centre
-/// moves. Which view moves depends on the structure, decided at
-/// runtime: if the graphics view lives INSIDE the container, the
-/// container moves (the graphics view follows, and its effective
-/// alpha follows the container's); if it is a SIBLING, the
-/// graphics view moves on its own (the container stays put at
-/// alpha 0, invisible). Alpha is 1 — an alpha-0 touch is
-/// unproven (the owner's fix-#16 tap went slow: passthrough
-/// missed, 0.4s verify + accessibility fallback), and alpha 1
-/// removes that unknown. The parts sticking out sideways past
-/// the capsule are clipped by a layer mask to the capsule rect
-/// (a mask affects rendering only, never touch delivery), so
-/// nothing of the native bar shows beside the capsule.
-/// Idempotent: if the transform / alpha / mask already match,
-/// it is a no-op (the 1s heartbeat calls it every tick).
-/// SwiftUI may rebuild the accessory or reset the transform;
-/// the heartbeat re-applies the move within one tick. Never
+/// OVERLAP variant (v1.27): clip the native mini-player
+/// accessory to the capsule rect WITHOUT moving it. Fix #17
+/// moved the accessory DOWN to the capsule with a transform —
+/// dead: the touch was delivered to the moved view but SwiftUI
+/// ignored it (its gesture area follows SwiftUI layout
+/// coordinates, not the UIKit transform; the owner's trace
+/// build proved the same on her own phone — passthrough found
+/// the graphics view at the tap point and the touch was
+/// delivered, verify still nowPlaying=0). So the accessory
+/// stays at its REAL layout position (identity transform,
+/// alpha 1) and the ROW moves up to overlap it
+/// (updateSafariRowOverlap, called first below so the mask is
+/// computed from the capsule at its overlap position); the
+/// passthrough then hands SwiftUI a real touch at the
+/// accessory's real coordinates. Which view is clipped depends
+/// on the structure, decided at runtime: if the graphics view
+/// lives INSIDE the container, the container is clipped (the
+/// graphics view follows, and its effective alpha follows the
+/// container's); if it is a SIBLING, the graphics view is
+/// clipped on its own (the container stays put at alpha 0,
+/// invisible). Alpha is 1 — an alpha-0 touch is unproven, and
+/// alpha 1 removes that unknown. The parts sticking out
+/// sideways past the narrower capsule are clipped by a layer
+/// mask to the capsule rect (a mask affects rendering only,
+/// never touch delivery), so nothing of the native bar shows
+/// beside the capsule. Idempotent: if the transform / alpha /
+/// mask already match, it is a no-op (the 1s heartbeat calls
+/// it every tick). SwiftUI may rebuild the accessory; the
+/// heartbeat re-applies the clip within one tick. Never
 /// touches the tab bar itself — the accessory and the tab bar
-/// are siblings. Returns YES when the accessory is positioned.
+/// are siblings. Returns YES when the accessory is clipped.
 /// When the capsule does not exist yet (cold start, bar row not
 /// built), returns NO and the caller falls back to alpha 0.
-- (BOOL)positionAccessoryAtCapsule {
+- (BOOL)clipAccessoryToCapsule {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self positionAccessoryAtCapsule]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self clipAccessoryToCapsule]; });
         return NO;
     }
     if (!self.enabled || !self.tabBarController) return NO;
@@ -5285,32 +5342,39 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (now - lastNoGraphicsLog > 5.0) {
             lastNoGraphicsLog = now;
-            [self diagLog:@"TAP move no graphics view (acc=%@)", NSStringFromClass([acc class])];
+            [self diagLog:@"TAP clip no graphics view (acc=%@)", NSStringFromClass([acc class])];
         }
         return NO;
     }
+    // OVERLAP variant: position the row over the accessory FIRST,
+    // so the mask below is computed from the capsule at its
+    // overlap position (not the default bottom position, which
+    // would give an empty mask rect and leave the accessory
+    // unclipped). Idempotent — a no-op once the row is placed.
+    [self updateSafariRowOverlap];
     BOOL insideContainer = [graphics isDescendantOfView:acc];
     UIView *mover = insideContainer ? acc : graphics;
-    // The mover's ORIGINAL frame (transform-independent — its
-    // centre never moves under a transform), so the offset is
-    // computed from where SwiftUI laid it out, not from where a
-    // previous move left it.
+    // OVERLAP variant: NO transform. The accessory stays at its
+    // REAL layout position — fix #17 proved SwiftUI ignores a
+    // touch on a transformed view (its gesture area follows
+    // SwiftUI layout coordinates, not the UIKit transform). The
+    // row moved up to overlap it instead (updateSafariRowOverlap
+    // above), so the passthrough hands SwiftUI a real touch at
+    // the accessory's real coordinates. Clear any stale
+    // transform (e.g. from the fix-#17 build, if the dylib was
+    // swapped without a relaunch — never expected, but a stale
+    // transform would silently break the tap).
     CGRect capsuleFrame = [capsule convertRect:capsule.bounds toView:window];
     if (capsuleFrame.size.width <= 0 || capsuleFrame.size.height <= 0) return NO;
-    CGRect origFrame = [self untransformedFrameOfView:mover inContainer:window];
-    CGFloat dx = CGRectGetMidX(capsuleFrame) - CGRectGetMidX(origFrame);
-    CGFloat dy = CGRectGetMidY(capsuleFrame) - CGRectGetMidY(origFrame);
-    CGAffineTransform expected = CGAffineTransformMakeTranslation(dx, dy);
-    CGAffineTransform current = mover.transform;
-    BOOL transformOK = (fabs(current.a - 1.0) < 0.01 && fabs(current.d - 1.0) < 0.01 &&
-                        fabs(current.b) < 0.01 && fabs(current.c) < 0.01 &&
-                        fabs(current.tx - dx) < 0.5 && fabs(current.ty - dy) < 0.5);
     BOOL changed = NO;
-    if (!transformOK) { mover.transform = expected; changed = YES; }
+    if (!CGAffineTransformIsIdentity(mover.transform)) {
+        mover.transform = CGAffineTransformIdentity;
+        changed = YES;
+    }
     if (mover.alpha != 1.0) { mover.alpha = 1.0; changed = YES; }
     // Mask rect: the capsule's frame in the mover's local
-    // coordinates (the transform is already applied, so the
-    // conversion accounts for it), clamped to the mover's bounds.
+    // coordinates (no transform, so the conversion is direct),
+    // clamped to the mover's bounds.
     CGRect maskRect = [capsule convertRect:capsule.bounds toView:mover];
     maskRect = CGRectIntersection(maskRect, mover.bounds);
     BOOL maskOK = NO;
@@ -5333,7 +5397,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (insideContainer) {
         // The graphics view follows the container — make sure it
         // carries no stale transform of its own (a previous
-        // sibling-case move) and no mask of its own.
+        // sibling-case clip) and no mask of its own.
         if (!CGAffineTransformIsIdentity(graphics.transform)) {
             graphics.transform = CGAffineTransformIdentity;
             changed = YES;
@@ -5353,11 +5417,71 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (acc.layer.mask) { acc.layer.mask = nil; changed = YES; }
     }
     if (!changed) return YES;
-    [self diagLog:@"TAP accessory moved %@ %@ dx=%.0f dy=%.0f alpha=1 mask=(%.0f,%.0f,%.0fx%.0f)",
+    [self diagLog:@"TAP accessory clipped %@ %@ alpha=1 mask=(%.0f,%.0f,%.0fx%.0f) (no move)",
         NSStringFromClass([mover class]),
         insideContainer ? @"(container, graphics inside)" : @"(graphics sibling)",
-        dx, dy, maskRect.origin.x, maskRect.origin.y, maskRect.size.width, maskRect.size.height];
+        maskRect.origin.x, maskRect.origin.y, maskRect.size.width, maskRect.size.height];
     return YES;
+}
+
+/// OVERLAP variant (v1.27): position the Safari row over the
+/// native accessory at its REAL position, so a capsule tap is
+/// forwarded to the accessory at its real coordinates and
+/// SwiftUI accepts it. Fix #17 moved the ACCESSORY down to the
+/// capsule with a transform — dead: the touch was delivered
+/// but SwiftUI ignored it (its gesture area follows SwiftUI
+/// layout coordinates, not the UIKit transform). This does the
+/// opposite: the accessory is never moved (clipAccessoryToCapsule
+/// only clips it), and the ROW moves up to it. Capsule centre =
+/// accessory centre, from the accessory's frame found at
+/// runtime (the cached accessoryView; the frame rules are the
+/// same as the locator's, so it works on all phones — the
+/// owner's is 378x48 @y=773, the 15 Pro's 351x48 @y=713). The
+/// bottom area (where the tab bar was) stays empty — the
+/// accepted look tradeoff. Called from the 1s heartbeat and
+/// from clipAccessoryToCapsule (before its mask); idempotent,
+/// logs only on change. Falls back to the default bottom
+/// position (gap 0) when the accessory cannot be found, so the
+/// row is still usable on cold start.
+- (void)updateSafariRowOverlap {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateSafariRowOverlap]; });
+        return;
+    }
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    if (![self isPortraitInterface]) return;
+    CodaBarHostView *host = self.barHost;
+    UIView *capsule = self.middleCapsule;
+    if (!host || !capsule || !capsule.window) return;
+    UIWindow *window = capsule.window;
+    CGFloat gap = 0;
+    CGRect accFrame = CGRectZero;
+    UIView *acc = self.accessoryView;
+    if (acc && acc.window == window) {
+        accFrame = [self untransformedFrameOfView:acc inContainer:window];
+        if (accFrame.size.height >= 30.0 && accFrame.size.height <= 80.0 &&
+            accFrame.size.width >= window.bounds.size.width * 0.5) {
+            CGFloat rowBottom = CGRectGetMidY(accFrame) + kBarHeight / 2.0;
+            gap = window.bounds.size.height - rowBottom;
+            gap = MAX(gap, kBarBottomMin);
+            gap = MIN(gap, window.bounds.size.height - kBarHeight - 1.0);
+        } else {
+            accFrame = CGRectZero;
+        }
+    }
+    if (fabs(gap - self.lastOverlapGap) < 0.5) return;
+    self.lastOverlapGap = gap;
+    host.overlapBottomGap = gap;
+    [host setNeedsLayout];
+    [host layoutIfNeeded];
+    if (gap > 0) {
+        [self diagLog:@"ROW overlap acc %.0fx%.0f @y=%.0f gap=%.0f",
+            accFrame.size.width, accFrame.size.height,
+            accFrame.origin.y, gap];
+    } else {
+        [self diagLog:@"ROW overlap off (no accessory), default bottom"];
+    }
 }
 
 /// Install the capsule's pan + tap on the window (one pair per live
@@ -5790,11 +5914,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (tabBarTop <= 0) tabBarTop = window.bounds.size.height - 83.0;
     CGFloat bottomGap = tabBarTop - CGRectGetMaxY(frame);
     if (bottomGap >= -1.0 && bottomGap <= 24.0) return YES;
-    // v1.27 fix #17: the accessory may have been MOVED down to
-    // the capsule frame (positionAccessoryAtCapsule) — its
-    // transformed frame then sits ~37–63pt below the tab-bar top,
-    // so the original-position check above fails. A moved
-    // accessory is centred on the capsule: accept it when its
+    // OVERLAP variant (v1.27): the capsule now overlaps the
+    // accessory at its real position (the row moved up to it),
+    // so a graphics view centred on the capsule is the native
+    // mini player at its real coordinates — accept it when its
     // centre lies inside the capsule's frame. (The capsule is
     // plugin-owned and excluded above, and song rows live in
     // scroll views, so no other _UIGraphicsView of this size can
