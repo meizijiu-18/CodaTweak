@@ -1004,6 +1004,25 @@ static const char * const kPlayerServiceMetadataSymbol = "_$s8CodaCore13PlayerSe
 /// build only ever READS it, never writes.
 static const char * const kPlayerServiceShowNowPlayingSymbol = "_$s8CodaCore13PlayerServiceC14showNowPlayingSbvg";
 
+/// PUBLISHER-SEND TEST BUILD (v1.27, option 4): the native mini
+/// player's tap closure — the app's own Button action that sets
+/// PlayerService.showNowPlaying = true. It sets the @Published flag
+/// via the key-path setter, which updates the value AND emits via
+/// the CurrentValueSubject, so SwiftUI presents Now Playing. There
+/// is no setter symbol and no CurrentValueSubject.send symbol in
+/// the binary (verified by full LC_SYMTAB parse of beta1 and beta3:
+/// `send` lives in the Combine framework, not the app), so the
+/// closure itself is called instead of resolving `send` by name.
+/// The closure is a () -> Void Swift closure; its context (x0) is a
+/// box whose first slot is the PlayerService singleton. Calling it
+/// runs exactly the code path the native tap runs, so it emits the
+/// same way. HIGH RISK test build: if the calling convention or the
+/// context layout is wrong, it crashes — the .ips will show the
+/// closure as the frame. Only ever called from the Safari tap chain
+/// as a last resort, never on launch, never for other taps.
+static const char * const kMiniPlayerSetClosurePrefix = "_$s8CodaCore16IOSMiniPlayerBarV14showNowPlaying";
+static const char * const kMiniPlayerSetClosureSuffix = "LLyyFyyXEfU_";
+
 /// TRACE BUILD: the Safari tap chain's accessibility-activation step
 /// is DISABLED on purpose. It is the "tap insurance" that makes the
 /// Safari tap work on the owner's phone (iOS 27.3 beta1, title-match,
@@ -1647,6 +1666,41 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
     }
     if (addr && CodaAddressIsInTextSegment(addr)) gPlayerShowNowPlayingAddr = addr;
     return gPlayerShowNowPlayingAddr;
+}
+
+/// PUBLISHER-SEND TEST BUILD: resolve the mini-player tap closure's
+/// runtime address, once. Shape-match (like advanceToNext): the
+/// file hash in the mangled name may change between builds, so match
+/// by prefix + suffix. The suffix pins the base closure, not the
+/// _TA thunk variants (they end in _TA / _TA.76). 0 = could not
+/// resolve (the publisher-send route is then skipped and the tap
+/// fails exactly as before). Build-independent: works on beta1,
+/// beta3, and beta4 (build 19) as long as the closure symbol is
+/// present — no hard-coded address.
+static uintptr_t gMiniPlayerSetClosureAddr = 0;
+static BOOL gMiniPlayerSetClosureResolved = NO;
+static uintptr_t CodaResolveMiniPlayerSetClosureAddress(void) {
+    if (gMiniPlayerSetClosureResolved) return gMiniPlayerSetClosureAddr;
+    gMiniPlayerSetClosureResolved = YES;
+    const struct nlist_64 *symbols = NULL;
+    const char *strings = NULL;
+    uint32_t count = 0, strsize = 0;
+    uintptr_t slide = 0;
+    if (!CodaMainBinarySymtab(&symbols, &strings, &count, &strsize, &slide)) return 0;
+    size_t prefixLen = strlen(kMiniPlayerSetClosurePrefix);
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &symbols[i];
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue;
+        const char *symName = strings + nl->n_un.n_strx;
+        if (strncmp(symName, kMiniPlayerSetClosurePrefix, prefixLen) != 0) continue;
+        if (!CodaStringEndsWith(symName, kMiniPlayerSetClosureSuffix)) continue;
+        uintptr_t addr = (uintptr_t)nl->n_value + slide;
+        if (!CodaAddressIsInTextSegment(addr)) continue;
+        gMiniPlayerSetClosureAddr = addr;
+        return addr;
+    }
+    return 0;
 }
 
 #pragma mark - iOS 26 tab-bar hiding (runtime, no compile-time reference)
@@ -5636,6 +5690,65 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 ///  UIKit's real hitTest — the real front-to-back order — instead
 ///  of hit-testing the accessory's own subtree. The older routes
 ///  remain as fallbacks.
+/// PUBLISHER-SEND TEST BUILD (v1.27, option 4 — LAST resort in the
+/// Safari tap chain): set PlayerService.showNowPlaying = true by
+/// calling the native mini player's own tap closure. The closure is
+/// the app's Button action for the mini player; calling it runs the
+/// exact code path the native tap runs (key-path set -> value update
+/// + CurrentValueSubject emit -> SwiftUI presents Now Playing).
+/// Only runs when the getter currently reads false (if already true,
+/// there is nothing to do). Returns YES if the closure was called;
+/// the caller then verifies via scheduleNowPlayingVerify whether Now
+/// Playing actually opened. Returns NO (and logs why) if the direct
+/// path is unavailable, the singleton is unverified, the getter
+/// cannot be resolved, the flag is already true, or the closure
+/// cannot be resolved. Main thread only (PlayerService is
+/// @MainActor); the tap chain is main-thread only. The closure is
+/// called as a plain C function: it is a () -> Void Swift closure
+/// whose context arrives in x0 (the C first-argument register),
+/// and it reads the PlayerService from [x0] — so a C call passing
+/// the context box in x0 is exactly what it expects. Do NOT use
+/// the Swift trampolines here: they force x0=0 / self into x20,
+/// which would hand the closure a null context and crash on [x0].
+/// The context box is a stack buffer [PlayerService, 0]; the
+/// closure only reads [x0] synchronously and never passes the box
+/// onward, so it cannot be retained past the call. A wrong calling
+/// convention here crashes — that is the known risk of this test
+/// build; the .ips will show the closure as the frame.
+- (BOOL)openNowPlayingViaPublisherSend {
+    if (!CodaResolvePlayerAddresses()) {
+        [self diagLog:@"TAP publisher send skipped (no direct path)"];
+        return NO;
+    }
+    id svc = CodaPlayerServiceInstance();
+    if (!svc || !CodaIsValidPlayerService(svc)) {
+        [self diagLog:@"TAP publisher send skipped (bad singleton)"];
+        return NO;
+    }
+    uintptr_t getterAddr = CodaResolveShowNowPlayingAddress();
+    if (getterAddr == 0) {
+        [self diagLog:@"TAP publisher send skipped (no getter)"];
+        return NO;
+    }
+    if (CodaPlayerShowNowPlaying(getterAddr, svc)) {
+        [self diagLog:@"TAP publisher send skipped (already open)"];
+        return NO;
+    }
+    uintptr_t closureAddr = CodaResolveMiniPlayerSetClosureAddress();
+    if (closureAddr == 0) {
+        [self diagLog:@"TAP publisher send skipped (no closure)"];
+        return NO;
+    }
+    void *box[2];
+    box[0] = (__bridge void *)svc;
+    box[1] = NULL;
+    [self diagLog:@"TAP publisher send showNowPlaying=true closure=%p", (void *)closureAddr];
+    typedef void (*MiniPlayerSetClosureFn)(void *);
+    MiniPlayerSetClosureFn fn = (MiniPlayerSetClosureFn)closureAddr;
+    fn((void *)box);
+    return YES;
+}
+
 - (void)openNowPlayingAtPoint:(CGPoint)pointInWindow {
     // v1.26 (eighth pass, diagnostic only): the routes and their
     // order are v1.25 exactly — only the outcome is logged (which
@@ -5654,6 +5767,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     else if ([self openNowPlayingViaHitTest]) route = @"route1";
     else if ([self openNowPlayingViaTapGesture]) route = @"route2";
     else if ([self openNowPlayingViaWidestAccessoryButton]) route = @"route3";
+    else if ([self openNowPlayingViaPublisherSend]) route = @"publisher-send";
     else {
         // TRACE BUILD: the tap chain's accessibility step is disabled
         // (kTraceDisableTapAccessibility) — do not find/activate the
