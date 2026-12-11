@@ -144,6 +144,40 @@
 //  试）。主人那台靠无障碍标题匹配能进，兜底保证它不退
 //  步。竖屏限定。点按不开始播放、不切歌。
 //
+//  v1.27 点按修法 #17（2026-12-11，底子是 #16 / fede49b8）：
+//  #16 在他那台（15 Pro，26.4）上失败：点按三次都报
+//  "TAP passthrough no target"。两个原因：
+//  （1）几何：真的那个在 y=711–763，胶囊（和点按）在
+//  y≈775–824，差约 37pt，根本不重叠——就算转发过去，
+//  触摸也落在 _UIGraphicsView 的 bounds 外面，SwiftUI
+//  不认。所以把真的那个移到胶囊的 frame（只移中心，
+//  transform，不动 layout；tab 栏本身不动），让点按落
+//  进它的 bounds 里。
+//  （2）查找：点穿的目标查找只在已定位的配件容器“里面”
+//  找 _UIGraphicsView，但它可能根本不在容器里面（是
+//  平级的兄弟），所以查不到。加一层全窗口搜索。
+//  移动哪个：_UIGraphicsView 在容器里面就移容器（它跟
+//  着走），是平级兄弟就移 _UIGraphicsView 自己（容器留
+//  在原位 alpha 0）。alpha 用 1——alpha 0 的触摸 SwiftUI
+//  认不认没证明过（主人那台 #16 点按变慢就是点穿没生效、
+//  走了 0.4s 验 + 兜底），alpha 1 去掉这个未知变量；
+//  移过去后超出胶囊左右的部分用 layer mask 裁到胶囊
+//  矩形（mask 只影响渲染，不影响触摸），所以旁边不会
+//  露出原生小播放器的边。移动是幂等的，1s 心跳每 tick
+//  都会重新对齐（SwiftUI 重建或顶回原位时自动纠正）。
+//  配套：isNativeMiniPlayerGraphicsView 认“移过去的”
+//  位置（中心落在胶囊里也算）；v17 扫荡和 v16 重叠检测
+//  跳过被移过去的那个（它是故意 alpha 1 的，不是重叠）；
+//  离开 Safari 时清掉 mask、复位 transform。
+//  另修 #16 的两个退步（主人那台）：（a）点按变慢——点
+//  穿生效后立即进播放页，不再走 0.4s 兜底；（b）点进播
+//  放页回来后、马上上划没反应、等一会才好——原因是
+//  isNowPlayingOpen 在播放页关掉的动画期间还是 YES，
+//  识别器的 delegate 把那段时间的触摸全拒了；关掉中
+//  的弹窗现在算“没打开”，上划马上就能进探索（验的那
+//  条路还用严格判断，关掉中的弹窗不会被兜底重新打开）。
+//  点按不开始播放、不切歌。
+//
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
 //      followed presented/nav/tab view controllers, so it never reached
@@ -1947,6 +1981,11 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)passthroughTargetForHit:(UIView *)hit point:(CGPoint)point;
 - (UIView *)passthroughTargetViewInWindow:(UIWindow *)window;
 - (UIView *)findGraphicsViewInView:(UIView *)view inWindow:(UIWindow *)window;
+// v1.27 fix #17: move the accessory to the capsule + window-wide
+// graphics-view search + the positioned-accessory test.
+- (UIView *)findGraphicsViewInWindow:(UIWindow *)window;
+- (BOOL)positionAccessoryAtCapsule;
+- (BOOL)isPositionedAccessoryView:(UIView *)view;
 - (void)ensureCapsuleWindowRecognizers;
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap;
 - (BOOL)isNowPlayingOpen;
@@ -3157,27 +3196,25 @@ static NSString *CodaShortClassName(Class cls) {
     // the bar stayed visible under the capsules. Setting hidden on
     // an already-hidden bar is a visual no-op.
     CodaSetTabBarHidden(tabs, YES);
-    // v11: retry the accessory hide when it was never located.
-    // On cold start hideAccessory runs before SwiftUI has rendered
-    // the accessory, so accessoryView is nil — and the old guard
-    // (accessoryView && alpha != 0) skipped the hide forever after
-    // that. The accessory then appeared at alpha 1 right behind
-    // the frosted capsule, and its title bled through as the ghost
-    // "Re...scences" in the v10 screenshot. Retrying here (1s
-    // heartbeat + every page appearance) hides it the moment it
-    // renders.
-    // v15: the guard also re-hides when the cached view is
-    // DETACHED from the window. SwiftUI can rebuild the accessory
-    // and keep the old view alive (the weak ref stays non-nil)
-    // but off-window; the old `!accessoryView` test then skipped
-    // the re-search forever and the new accessory sat at alpha 1
-    // behind the capsules — that is the v10→v14 overlap. The
-    // .window test is the same one hideAccessory already uses.
+    // v11/v15: retry the accessory hide when it was never located
+    // or when the cached view is DETACHED from the window
+    // (SwiftUI can rebuild the accessory and keep the old view
+    // alive but off-window). v1.27 fix #17: the "hide" is now the
+    // MOVE to the capsule (alpha 1, masked) — re-apply it every
+    // tick (idempotent) so a SwiftUI rebuild or a reset transform
+    // is corrected within 1s; hideAccessory re-locates when the
+    // cached view is gone.
     if (!self.accessoryView || !self.accessoryView.window) {
         [self hideAccessory];
-    } else if (self.accessoryView.alpha != 0) {
-        self.accessoryView.alpha = 0;
+    } else {
+        [self positionAccessoryAtCapsule];
     }
+    // v1.27 fix #17 (swipe recovery): re-ensure the capsule's
+    // window recognizers every tick (idempotent) — if a window
+    // change ever dropped them, a swipe-up after returning from
+    // Now Playing would be dead until the next install, and the
+    // owner reported exactly that dead window.
+    [self ensureCapsuleWindowRecognizers];
     if (!self.barHost) [self showBarRow];
     [self refreshBarVisibility];
     // v16: cold-start overlap — the steps above are piecemeal and
@@ -3241,10 +3278,23 @@ static NSString *CodaShortClassName(Class cls) {
     CodaSetTabBarHidden(tabs, NO);
     // Move the accessory back on-screen AND visible again (Safari
     // sets alpha 0; the transform is identity since v7).
+    // v1.27 fix #17: Safari now moves the accessory to the capsule
+    // (transform + alpha 1 + layer mask), so the restore must also
+    // clear the mask — otherwise the accessory stays clipped to
+    // the capsule rect in original / scrollCollapse mode. The
+    // passthrough graphics view gets the same reset (it may have
+    // been moved on its own in the sibling case).
     if (self.accessoryView) {
         self.accessoryView.transform = CGAffineTransformIdentity;
         self.accessoryView.alpha = 1.0;
+        self.accessoryView.layer.mask = nil;
         self.accessoryView = nil;
+    }
+    if (self.passthroughTargetView) {
+        self.passthroughTargetView.transform = CGAffineTransformIdentity;
+        self.passthroughTargetView.alpha = 1.0;
+        self.passthroughTargetView.layer.mask = nil;
+        self.passthroughTargetView = nil;
     }
     // v17: restore everything the bottom-region sweep hid.
     [self restoreHiddenBottomViews];
@@ -3263,11 +3313,18 @@ static NSString *CodaShortClassName(Class cls) {
     // 1. Hide the native tab bar (iOS 26 public API, runtime lookup).
     if (!CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, YES);
 
-    // 2. Hide the mini-player bottom accessory.
+    // 2. Position the mini-player bottom accessory at the
+    // capsule (fix #17; on cold start the capsule does not exist
+    // yet, so hideAccessory above could only alpha-0 it).
     [self hideAccessory];
 
     // 3. Show our three elements.
     [self showBarRow];
+
+    // v1.27 fix #17: now that the capsule exists, position the
+    // accessory at its frame (idempotent — a no-op when the
+    // hide above already positioned it).
+    [self positionAccessoryAtCapsule];
 
     // 4. Keep the Now Playing display fresh.
     [self startNowPlayingTimer];
@@ -3275,18 +3332,16 @@ static NSString *CodaShortClassName(Class cls) {
 }
 
 /// Locate the mini-player bottom accessory inside tabBarController.view
-/// and hide it IN PLACE with alpha 0 (v7 — never translate it
-/// off-screen). The accessory stays exactly where it is: invisible,
-/// but its frame and subviews are untouched, so its track-name
-/// button is still on screen and can be hit-tested (the plugin's
-/// own frame walk in openNowPlayingViaHitTest ignores alpha;
-/// UIKit's hitTest would not). There is deliberately NO frosted
-/// mask any more (v3): the fork hides the tab bar and simply does
-/// not render the accessory, and the plugin mirrors that — hide
-/// the tab bar + alpha 0 the accessory. A mask would only ever
-/// show up as a grey strip under the capsules (the v2 bug), so if
-/// the accessory cannot be located we do nothing and rely on the
-/// tab-bar hiding.
+/// and get it out of sight in Safari mode. v7–v16 hid it IN PLACE
+/// with alpha 0 (never translate it off-screen). v1.27 fix #17
+/// moves it instead: positionAccessoryAtCapsule translates it
+/// down to the capsule's frame (alpha 1, masked to the capsule
+/// rect) so the passthrough can hand SwiftUI a real touch inside
+/// its bounds. If the capsule does not exist yet (cold start,
+/// bar row not built), fall back to alpha 0 until the next tick
+/// positions it. There is deliberately NO frosted mask (v3): the
+/// plugin hides the tab bar and the accessory; if the accessory
+/// cannot be located we do nothing and rely on the tab-bar hiding.
 - (void)hideAccessory {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
@@ -3298,7 +3353,9 @@ static NSString *CodaShortClassName(Class cls) {
     // window-visible notification).
     UIView *already = self.accessoryView;
     if (already && already.window) {
-        already.alpha = 0;
+        if (![self positionAccessoryAtCapsule]) {
+            already.alpha = 0;
+        }
         return;
     }
     self.accessoryView = nil;
@@ -3306,7 +3363,9 @@ static NSString *CodaShortClassName(Class cls) {
     UIView *found = [self locateAccessoryInView:container];
     if (found) {
         self.accessoryView = found;
-        found.alpha = 0;
+        if (![self positionAccessoryAtCapsule]) {
+            found.alpha = 0;
+        }
     }
     // If it cannot be located, do nothing: no mask. The tab bar is
     // already hidden above, and the accessory's chrome goes with it.
@@ -3555,6 +3614,12 @@ static NSString *CodaShortClassName(Class cls) {
     for (UIView *sub in view.subviews) {
         if (sub.hidden) continue;
         if ([sub isKindOfClass:[UITabBar class]]) continue;
+        // v1.27 fix #17: the accessory positioned at the capsule
+        // is alpha 1 BY DESIGN (moved + masked, covered by the
+        // capsule) — it is not overlap. Skip it (and do not
+        // descend into it) so the re-apply does not loop; a stale
+        // twin is a different view and is still detected.
+        if ([self isPositionedAccessoryView:sub]) continue;
         if (sub.window && sub.alpha > 0 &&
             [self viewLooksLikeAccessory:sub inContainer:topContainer]) {
             BOOL effectivelyVisible = YES;
@@ -3640,6 +3705,12 @@ static NSString *CodaShortClassName(Class cls) {
         // Never touch the plugin's own host (it lives in the
         // host window, not tabs.view — guard by pointer anyway).
         if (sub == self.barHost) continue;
+        // v1.27 fix #17: never hide the accessory we deliberately
+        // positioned at the capsule (alpha 1, masked) — it is not
+        // chrome to hide, and hiding it would undo the move every
+        // heartbeat. Do not descend into it either (its subtree
+        // is the positioned accessory).
+        if ([self isPositionedAccessoryView:sub]) continue;
         // Never descend into scroll views: page content.
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
         if ([self isBottomChrome:sub inContainer:topContainer]) {
@@ -4633,7 +4704,19 @@ static NSString *CodaShortClassName(Class cls) {
         [self.capsuleWindowTaps containsObject:gestureRecognizer]) {
         if (![[self readStyle] isEqualToString:kStyleSafari]) return NO;
         if (![self isPortraitInterface]) return NO;
-        if ([self isNowPlayingOpen]) return NO;
+        // v1.27 fix #17 (swipe recovery): a sheet that is already
+        // dismissing no longer covers the capsule — but
+        // presentedViewController stays non-nil for the whole
+        // dismissal animation (~0.4s), and that window is exactly
+        // when the owner's first swipe-up after coming back from
+        // Now Playing was eaten. Treat "dismissing" as "not open"
+        // for gestures only (a downward dismiss drag does nothing
+        // in handleCapsulePan, so no swipe can leak from it). The
+        // passthrough verify keeps the strict isNowPlayingOpen
+        // test — a dismissing sheet must never be re-opened by
+        // the fallback.
+        UIViewController *presented = self.tabBarController.presentedViewController;
+        if (presented && !presented.isBeingDismissed) return NO;
         UIView *capsule = self.middleCapsule;
         UIWindow *window = touch.window ?: [self hostWindow];
         if (!capsule || !window) return NO;
@@ -4826,6 +4909,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         UIView *g = [self findGraphicsViewInView:found inWindow:window];
         if (g) { self.passthroughTargetView = g; return g; }
     }
+    // v1.27 fix #17: the graphics view may be a sibling of the
+    // located container, not a child — search the whole window.
+    UIView *wide = [self findGraphicsViewInWindow:window];
+    if (wide) { self.passthroughTargetView = wide; return wide; }
     return nil;
 }
 
@@ -4842,6 +4929,198 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (deeper) return deeper;
     }
     return nil;
+}
+
+/// Window-wide search for the native mini-player graphics view
+/// (fix #17). The container-based tiers assume the graphics view
+/// lives INSIDE the located accessory container — on the 15 Pro
+/// it does not (fix #16: the container is found at 351x48 @y=713
+/// but the target lookup still reports "no target"), so the
+/// graphics view is a sibling under the floating-bar container,
+/// not a child. This tier searches the whole window with the
+/// same frame-only check, so it is found either way. Same skips
+/// as every other locator: scroll-view subtrees (song rows),
+/// platters, plugin-owned views.
+- (UIView *)findGraphicsViewInWindow:(UIWindow *)window {
+    if (!window) return nil;
+    for (UIView *sub in window.subviews) {
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self isPlatterView:sub]) continue;
+        if ([self isPluginOwnedView:sub]) continue;
+        if ([self isNativeMiniPlayerGraphicsView:sub inWindow:window]) return sub;
+        UIView *deeper = [self findGraphicsViewInView:sub inWindow:window];
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
+/// Is this view the accessory we deliberately positioned at the
+/// capsule (fix #17) — the located container, the passthrough
+/// graphics view, or anything inside either? The v17 bottom
+/// sweep and the v16 overlap detector must skip it: it is
+/// alpha 1 BY DESIGN (moved + masked, covered by the capsule),
+/// so treating it as "visible chrome to hide" or "overlap to
+/// re-apply" would undo the move every heartbeat. A stale twin
+/// (a different accessory view) is NOT skipped — it is still
+/// detected and re-hidden. The last clause covers a graphics
+/// view that is a sibling of the container (fix #16 "no
+/// target"): it counts as positioned when it passes the
+/// mini-player frame check and its centre is inside the
+/// capsule's frame (the move put it there).
+- (BOOL)isPositionedAccessoryView:(UIView *)view {
+    if (!view) return NO;
+    if (view == self.accessoryView || view == self.passthroughTargetView) return YES;
+    if (self.accessoryView && [view isDescendantOfView:self.accessoryView]) return YES;
+    if (self.passthroughTargetView && [view isDescendantOfView:self.passthroughTargetView]) return YES;
+    UIWindow *window = view.window;
+    UIView *capsule = self.middleCapsule;
+    if (window && capsule && capsule.window == window &&
+        [self isNativeMiniPlayerGraphicsView:view inWindow:window]) {
+        CGRect frame = [view convertRect:view.bounds toView:window];
+        CGRect capsuleFrame = [capsule convertRect:capsule.bounds toView:window];
+        CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+        if (CGRectContainsPoint(capsuleFrame, center)) return YES;
+    }
+    return NO;
+}
+
+/// v1.27 fix #17: move the native mini-player accessory DOWN to
+/// the capsule's frame, so a real finger tap on the capsule lands
+/// inside the accessory and the passthrough forwarding hands
+/// SwiftUI a touch it accepts. Fix #16 failed on the 15 Pro
+/// (iOS 26.4): the accessory sits at y=711–763 while the capsule
+/// (and the tap) is at y≈775–824 — ~37pt apart, no overlap — so
+/// a forwarded touch fell outside the graphics view's bounds and
+/// SwiftUI ignored it. The move is a transform (never a frame
+/// change — SwiftUI owns layout; a transform does not fight it),
+/// centre-aligned on the capsule: the accessory keeps its own
+/// width (it is wider than the capsule) and only its centre
+/// moves. Which view moves depends on the structure, decided at
+/// runtime: if the graphics view lives INSIDE the container, the
+/// container moves (the graphics view follows, and its effective
+/// alpha follows the container's); if it is a SIBLING, the
+/// graphics view moves on its own (the container stays put at
+/// alpha 0, invisible). Alpha is 1 — an alpha-0 touch is
+/// unproven (the owner's fix-#16 tap went slow: passthrough
+/// missed, 0.4s verify + accessibility fallback), and alpha 1
+/// removes that unknown. The parts sticking out sideways past
+/// the capsule are clipped by a layer mask to the capsule rect
+/// (a mask affects rendering only, never touch delivery), so
+/// nothing of the native bar shows beside the capsule.
+/// Idempotent: if the transform / alpha / mask already match,
+/// it is a no-op (the 1s heartbeat calls it every tick).
+/// SwiftUI may rebuild the accessory or reset the transform;
+/// the heartbeat re-applies the move within one tick. Never
+/// touches the tab bar itself — the accessory and the tab bar
+/// are siblings. Returns YES when the accessory is positioned.
+/// When the capsule does not exist yet (cold start, bar row not
+/// built), returns NO and the caller falls back to alpha 0.
+- (BOOL)positionAccessoryAtCapsule {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self positionAccessoryAtCapsule]; });
+        return NO;
+    }
+    if (!self.enabled || !self.tabBarController) return NO;
+    if (![[self readStyle] isEqualToString:kStyleSafari]) return NO;
+    if (![self isPortraitInterface]) return NO;
+    UIView *capsule = self.middleCapsule;
+    UIWindow *window = capsule ? capsule.window : nil;
+    if (!capsule || !window) return NO;
+    [window layoutIfNeeded];
+    UIView *acc = self.accessoryView;
+    if (!acc || !acc.window) {
+        acc = [self ensureAccessoryView];
+        if (!acc || !acc.window) return NO;
+    }
+    // The capsule and the accessory must be in the same window —
+    // convertRect: across windows is meaningless, and the barHost
+    // lives in the host window while the accessory lives in
+    // tabs.view (both are the key window in practice, but a
+    // multi-window beta must never get a garbage transform).
+    if (acc.window != window) return NO;
+    // The touch target: the graphics view (found window-wide —
+    // it may be a sibling of the container, fix #16 "no target").
+    UIView *graphics = [self passthroughTargetViewInWindow:window];
+    if (!graphics || !graphics.window) {
+        // Throttled: the heartbeat calls this every second, and a
+        // missing graphics view must not flood the ring log.
+        static NSTimeInterval lastNoGraphicsLog = 0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - lastNoGraphicsLog > 5.0) {
+            lastNoGraphicsLog = now;
+            [self diagLog:@"TAP move no graphics view (acc=%@)", NSStringFromClass([acc class])];
+        }
+        return NO;
+    }
+    BOOL insideContainer = [graphics isDescendantOfView:acc];
+    UIView *mover = insideContainer ? acc : graphics;
+    // The mover's ORIGINAL frame (transform-independent — its
+    // centre never moves under a transform), so the offset is
+    // computed from where SwiftUI laid it out, not from where a
+    // previous move left it.
+    CGRect capsuleFrame = [capsule convertRect:capsule.bounds toView:window];
+    if (capsuleFrame.size.width <= 0 || capsuleFrame.size.height <= 0) return NO;
+    CGRect origFrame = [self untransformedFrameOfView:mover inContainer:window];
+    CGFloat dx = CGRectGetMidX(capsuleFrame) - CGRectGetMidX(origFrame);
+    CGFloat dy = CGRectGetMidY(capsuleFrame) - CGRectGetMidY(origFrame);
+    CGAffineTransform expected = CGAffineTransformMakeTranslation(dx, dy);
+    CGAffineTransform current = mover.transform;
+    BOOL transformOK = (fabs(current.a - 1.0) < 0.01 && fabs(current.d - 1.0) < 0.01 &&
+                        fabs(current.b) < 0.01 && fabs(current.c) < 0.01 &&
+                        fabs(current.tx - dx) < 0.5 && fabs(current.ty - dy) < 0.5);
+    BOOL changed = NO;
+    if (!transformOK) { mover.transform = expected; changed = YES; }
+    if (mover.alpha != 1.0) { mover.alpha = 1.0; changed = YES; }
+    // Mask rect: the capsule's frame in the mover's local
+    // coordinates (the transform is already applied, so the
+    // conversion accounts for it), clamped to the mover's bounds.
+    CGRect maskRect = [capsule convertRect:capsule.bounds toView:mover];
+    maskRect = CGRectIntersection(maskRect, mover.bounds);
+    BOOL maskOK = NO;
+    if (!CGRectIsEmpty(maskRect) && [mover.layer.mask isKindOfClass:[CAShapeLayer class]]) {
+        CAShapeLayer *oldMask = (CAShapeLayer *)mover.layer.mask;
+        if (oldMask.path) {
+            CGRect oldRect = CGPathGetBoundingBox(oldMask.path);
+            maskOK = (fabs(oldRect.origin.x - maskRect.origin.x) < 0.5 &&
+                      fabs(oldRect.origin.y - maskRect.origin.y) < 0.5 &&
+                      fabs(oldRect.size.width - maskRect.size.width) < 0.5 &&
+                      fabs(oldRect.size.height - maskRect.size.height) < 0.5);
+        }
+    }
+    if (!CGRectIsEmpty(maskRect) && !maskOK) {
+        CAShapeLayer *mask = [CAShapeLayer layer];
+        mask.path = [UIBezierPath bezierPathWithRect:maskRect].CGPath;
+        mover.layer.mask = mask;
+        changed = YES;
+    }
+    if (insideContainer) {
+        // The graphics view follows the container — make sure it
+        // carries no stale transform of its own (a previous
+        // sibling-case move) and no mask of its own.
+        if (!CGAffineTransformIsIdentity(graphics.transform)) {
+            graphics.transform = CGAffineTransformIdentity;
+            changed = YES;
+        }
+        if (graphics.alpha != 1.0) { graphics.alpha = 1.0; changed = YES; }
+        if (graphics.layer.mask) { graphics.layer.mask = nil; changed = YES; }
+    } else {
+        // Sibling case: the container is not the touch target —
+        // leave it invisible in place (alpha 0, identity
+        // transform, no mask) so it never shows at its original
+        // position.
+        if (!CGAffineTransformIsIdentity(acc.transform)) {
+            acc.transform = CGAffineTransformIdentity;
+            changed = YES;
+        }
+        if (acc.alpha != 0.0) { acc.alpha = 0.0; changed = YES; }
+        if (acc.layer.mask) { acc.layer.mask = nil; changed = YES; }
+    }
+    if (!changed) return YES;
+    [self diagLog:@"TAP accessory moved %@ %@ dx=%.0f dy=%.0f alpha=1 mask=(%.0f,%.0f,%.0fx%.0f)",
+        NSStringFromClass([mover class]),
+        insideContainer ? @"(container, graphics inside)" : @"(graphics sibling)",
+        dx, dy, maskRect.origin.x, maskRect.origin.y, maskRect.size.width, maskRect.size.height];
+    return YES;
 }
 
 /// Install the capsule's pan + tap on the window (one pair per live
@@ -5266,7 +5545,23 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     if (tabBarTop <= 0) tabBarTop = window.bounds.size.height - 83.0;
     CGFloat bottomGap = tabBarTop - CGRectGetMaxY(frame);
-    return bottomGap >= -1.0 && bottomGap <= 24.0;
+    if (bottomGap >= -1.0 && bottomGap <= 24.0) return YES;
+    // v1.27 fix #17: the accessory may have been MOVED down to
+    // the capsule frame (positionAccessoryAtCapsule) — its
+    // transformed frame then sits ~37–63pt below the tab-bar top,
+    // so the original-position check above fails. A moved
+    // accessory is centred on the capsule: accept it when its
+    // centre lies inside the capsule's frame. (The capsule is
+    // plugin-owned and excluded above, and song rows live in
+    // scroll views, so no other _UIGraphicsView of this size can
+    // pass here.)
+    UIView *capsule = self.middleCapsule;
+    if (capsule && capsule.window == window) {
+        CGRect capsuleFrame = [capsule convertRect:capsule.bounds toView:window];
+        CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+        if (CGRectContainsPoint(capsuleFrame, center)) return YES;
+    }
+    return NO;
 }
 
 /// v1.27 (third pass): structural accessory locate. Find the
