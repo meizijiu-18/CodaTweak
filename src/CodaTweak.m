@@ -2145,6 +2145,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)findGraphicsViewInWindow:(UIWindow *)window;
 - (BOOL)positionAccessoryAtCapsule;
 - (BOOL)isPositionedAccessoryView:(UIView *)view;
+- (BOOL)isTabBarContainerChromeView:(UIView *)view;
 - (void)ensureCapsuleWindowRecognizers;
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap;
 - (BOOL)isNowPlayingOpen;
@@ -3603,6 +3604,23 @@ static NSString *CodaShortClassName(Class cls) {
            [name hasSuffix:@"_UITabBarItemPlatterView"];
 }
 
+/// v1.27 rotation bug: is this tab-bar container chrome, not the
+/// accessory? The _UITabBarContainerWrapperView (420x83, the tab
+/// bar's wrapper) passes the relaxed structural geometry (height
+/// 1-160) and its subtree holds no UITabBar (the tab bar is a
+/// sibling inside _UITabBarContainerView, not a child of the
+/// wrapper), so the relaxed tier returns it as the "accessory"
+/// after a rotation — and the move then masks the wrong view
+/// while the real accessory stays visible. The real accessory
+/// is _UITabAccessoryContainer ("TabAccessoryContainer", no
+/// "TabBarContainer" substring), so this check can never reject
+/// it. Every accessory locator and the move step must skip it.
+- (BOOL)isTabBarContainerChromeView:(UIView *)view {
+    if (!view) return NO;
+    NSString *name = NSStringFromClass([view class]);
+    return [name containsString:@"TabBarContainer"];
+}
+
 /// Recursive locate: walk the whole subtree of the tab bar
 /// controller's view (the accessory may sit inside a wrapper, or
 /// inside the tab bar itself). Geometry is checked against the
@@ -3623,6 +3641,10 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)locateAccessoryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
+        // v1.27 rotation bug: never return tab-bar container
+        // chrome (the _UITabBarContainerWrapperView passes the
+        // relaxed geometry and holds no UITabBar in its subtree).
+        if ([self isTabBarContainerChromeView:sub]) continue;
         // v1.27: skip the plugin's own bar (its row matches the
         // accessory's geometry AND content) and skip platter
         // subtrees (the full platter matches both too). The old
@@ -3744,6 +3766,9 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)locateAccessoryByGeometryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
+        // v1.27 rotation bug: never return tab-bar container
+        // chrome (see locateAccessoryFromView).
+        if ([self isTabBarContainerChromeView:sub]) continue;
         // v1.27: same skips as the content locator — the plugin's
         // own bar, and platter subtrees. The tab bar itself is
         // searched now (an accessory nested inside it was
@@ -5355,9 +5380,45 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!capsule || !window) return NO;
     [window layoutIfNeeded];
     UIView *acc = self.accessoryView;
+    // v1.27 rotation bug: the cached accessory may be tab-bar
+    // container chrome (the _UITabBarContainerWrapperView, cached
+    // by the relaxed structural tier after a rotation). It is in
+    // a window, so the nil/detached check below would trust it —
+    // and the move would mask the wrong view while the real
+    // accessory stays visible (the rotation log: acc=wrapper,
+    // "no graphics view", then a move of the wrapper). Reject it
+    // and re-locate; never move/mask it.
+    if (acc && acc.window && [self isTabBarContainerChromeView:acc]) {
+        [self diagLog:@"TAP move rejecting chrome acc=%@ (re-locating)", NSStringFromClass([acc class])];
+        self.accessoryView = nil;
+        self.passthroughTargetView = nil;
+        acc = nil;
+    }
     if (!acc || !acc.window) {
         acc = [self ensureAccessoryView];
+        if (acc && [self isTabBarContainerChromeView:acc]) {
+            // The locator still returned chrome — fall back to
+            // the frame tier, which found the real container in
+            // the rotation log (378x48 @y=773) and rejects the
+            // 83pt-tall wrapper by height.
+            [self diagLog:@"TAP move locate returned chrome acc=%@ (frame-tier fallback)", NSStringFromClass([acc class])];
+            self.accessoryView = nil;
+            self.passthroughTargetView = nil;
+            acc = [self locateAccessoryByFrameInWindow:window];
+            if (acc) {
+                self.accessoryView = acc;
+                [self writeAccessoryBreadcrumb:acc];
+            }
+        }
         if (!acc || !acc.window) return NO;
+        if ([self isTabBarContainerChromeView:acc]) {
+            self.accessoryView = nil;
+            return NO;
+        }
+        // Fresh accessory: the cached graphics target was
+        // searched from the old (possibly wrong) acc — re-search
+        // from this one.
+        self.passthroughTargetView = nil;
     }
     // The capsule and the accessory must be in the same window —
     // convertRect: across windows is meaningless, and the barHost
@@ -5369,13 +5430,21 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // it may be a sibling of the container, fix #16 "no target").
     UIView *graphics = [self passthroughTargetViewInWindow:window];
     if (!graphics || !graphics.window) {
+        // No graphics view to move — hide the accessory CONTAINER
+        // itself (alpha 0) so it never shows, even when the
+        // graphics view cannot be found. acc was validated above,
+        // so it is the real container here, never a wrapper. The
+        // next tick restores alpha 1 and moves it once the
+        // graphics view is found.
+        if (acc.alpha != 0.0) { acc.alpha = 0.0; }
+        if (acc.layer.mask) { acc.layer.mask = nil; }
         // Throttled: the heartbeat calls this every second, and a
         // missing graphics view must not flood the ring log.
         static NSTimeInterval lastNoGraphicsLog = 0;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (now - lastNoGraphicsLog > 5.0) {
             lastNoGraphicsLog = now;
-            [self diagLog:@"TAP move no graphics view (acc=%@)", NSStringFromClass([acc class])];
+            [self diagLog:@"TAP move no graphics view (acc=%@) — hiding container alpha=0", NSStringFromClass([acc class])];
         }
         return NO;
     }
@@ -5979,6 +6048,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     for (UIView *sub in view.subviews) {
         if (*remaining <= 0) break;
         (*remaining)--;
+        // v1.27 rotation bug: never return tab-bar container
+        // chrome (see locateAccessoryFromView) — belt and braces,
+        // the 30-80pt height rule already rejects the 83pt wrapper.
+        if ([self isTabBarContainerChromeView:sub]) continue;
         if ([self isPluginOwnedView:sub]) continue;
         if ([self isPlatterView:sub]) continue;
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
@@ -6096,6 +6169,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// subtree contains a UITabBar.
 - (UIView *)findBottomAnchoredBarInView:(UIView *)view topContainer:(UIView *)topContainer {
     for (UIView *sub in view.subviews) {
+        // v1.27 rotation bug: never return tab-bar container
+        // chrome — the _UITabBarContainerWrapperView (420x83)
+        // passes the relaxed geometry (height 1-160) and holds
+        // no UITabBar in its subtree, so without this skip the
+        // structural tier returns it as the "accessory" after a
+        // rotation and the move masks the wrong view.
+        if ([self isTabBarContainerChromeView:sub]) continue;
         if ([self isPluginOwnedView:sub]) continue;
         if ([self isPlatterView:sub]) continue;
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
