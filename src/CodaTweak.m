@@ -1081,6 +1081,7 @@ static const CGFloat kBarBottomMin = 8.0;        // never closer to the physical
 static const CGFloat kCoverSize = 30.0;
 static const CGFloat kSwipeCommitDistance = 28.0; // swipe-up / horizontal commit threshold
 static const CGFloat kSwipePredictedDistance = 72.0;
+static const NSTimeInterval kSlidePendingTimeout = 2.0; // swipe slide: wait this long for the new title
 static const CGFloat kDragLiftFactor = 0.35;     // pill follows the finger
 static const CGFloat kDragLiftMax = 20.0;
 static const CGFloat kMarqueeSpeed = 30.0;       // pt per second
@@ -2105,6 +2106,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) BOOL swipeUpHapticFired;
 @property (nonatomic, assign) BOOL slideNext; // pending slide direction: YES = next
 @property (nonatomic, assign) BOOL slidePending;
+@property (nonatomic, strong) NSDate *slidePendingSince; // when the swipe set slidePending (timeout)
 
 + (instancetype)sharedManager;
 - (void)installIfNeeded;
@@ -5544,6 +5546,16 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // Remember the direction so the next track change slides that way.
     self.slideNext = left;
     self.slidePending = YES;
+    self.slidePendingSince = [NSDate date];
+    // Poll early for the new metadata: the info-center title often
+    // lags the track change, and the 0.5s post-action refresh / 1s
+    // timer would fire the slide late. These one-shot checks are
+    // harmless if the title hasn't changed yet (refreshNowPlaying
+    // keeps slidePending until it does, or it times out).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self refreshNowPlaying]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self refreshNowPlaying]; });
     [self performPlayerAction:left ? 2 : 1];
 }
 
@@ -6974,9 +6986,35 @@ static void collectAccessibleElementsInView(UIView *view,
     NSString *subtitle = [self subtitleForArtist:artist album:album];
 
     BOOL trackChanged = ![title isEqualToString:self.lastTrackTitle ?: @""];
-    BOOL slide = trackChanged && self.slidePending;
+    // Swipe slide: the new track's metadata may not have arrived
+    // yet when this refresh runs (the track is still loading), so
+    // do NOT consume slidePending on a refresh where the title
+    // hasn't changed — that is what lost the slide (the flag was
+    // cleared at +0.5s, and the later title change only crossfaded,
+    // so the swipe felt like a snap). Keep waiting until the title
+    // actually changes, then slide; time out after
+    // kSlidePendingTimeout so a later unrelated track change never
+    // slides. The old content stays visible while waiting, so the
+    // capsule is never empty.
+    BOOL slide = NO;
     BOOL slideLeft = self.slideNext;
-    self.slidePending = NO;
+    if (self.slidePending) {
+        if (trackChanged) {
+            slide = YES;
+            self.slidePending = NO;
+            self.slidePendingSince = nil;
+        } else {
+            NSTimeInterval waited = self.slidePendingSince ?
+                [[NSDate date] timeIntervalSinceDate:self.slidePendingSince] : 0;
+            if (waited > kSlidePendingTimeout) {
+                self.slidePending = NO;
+                self.slidePendingSince = nil;
+                [self diagLog:@"SLIDE timeout (no new title in %.1fs)", waited];
+            }
+            // else: metadata not ready yet — keep slidePending; the
+            // next refresh will check again.
+        }
+    }
     self.lastTrackTitle = title;
 
     void (^applyText)(void) = ^{
