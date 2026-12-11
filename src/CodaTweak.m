@@ -1019,7 +1019,7 @@ static const char * const kPlayerServiceShowNowPlayingSymbol = "_$s8CodaCore13Pl
 /// same way. HIGH RISK test build: if the calling convention or the
 /// context layout is wrong, it crashes — the .ips will show the
 /// closure as the frame. Only ever called from the Safari tap chain
-/// as a last resort, never on launch, never for other taps.
+/// (first in the chain, latency fix), never on launch, never for other taps.
 static const char * const kMiniPlayerSetClosurePrefix = "_$s8CodaCore16IOSMiniPlayerBarV14showNowPlaying";
 static const char * const kMiniPlayerSetClosureSuffix = "LLyyFyyXEfU_";
 
@@ -2060,12 +2060,12 @@ static NSString *CodaShortClassName(Class cls) {
 // recognizers. passthroughTargetView caches the native mini-player
 // graphics view the capsule's touches are forwarded to (weak —
 // SwiftUI may rebuild it; re-validated on every use).
-// passthroughFallbackPending guards the 0.4s verify/fallback
-// against double-scheduling.
+// (v1.27 publisher-send latency fix: the 0.4s passthrough verify is
+// gone — the tap handler tries the publisher-send first and falls
+// back immediately — so there is no async fallback to guard.)
 @property (nonatomic, strong) NSMutableSet<UIPanGestureRecognizer *> *capsuleWindowPans;
 @property (nonatomic, strong) NSMutableSet<UITapGestureRecognizer *> *capsuleWindowTaps;
 @property (nonatomic, weak) UIView *passthroughTargetView;
-@property (nonatomic, assign) BOOL passthroughFallbackPending;
 @property (nonatomic, assign) BOOL pluginSettingsOpening;
 // v9: the long-press style switchers are DELETED (capsule + native
 // tab bar) at the user's request — entry is the Settings page
@@ -5476,22 +5476,21 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 /// Window tap detector (fix #16): the capsule's tap was already
 /// forwarded to the native mini player by hitTest, so this only
-/// finds out whether it worked. On fire, wait 0.4s (long enough
-/// for the sheet to present — presentedViewController is set
-/// synchronously at presentation start) and verify: if Now
-/// Playing is open, do nothing; if not, run the existing fallback
-/// chain (openNowPlayingAtPoint: reveal → direct hit → tap
-/// gesture → widest button → accessibility). That keeps the
-/// owner's phone working through the accessibility route even if
-/// the passthrough ever misses on it. A tap must never start
-/// playback or change a track — the fallback only ever opens Now
-/// Playing.
+/// finds out whether it worked. LATENCY FIX (v1.27 publisher-send):
+/// try the publisher-send FIRST, synchronously — it is the route
+/// that works on all phones, and the key-path setter flips the flag
+/// synchronously, so a getter re-read confirms it immediately with
+/// no 0.4s wait. If it opened Now Playing (or the passthrough
+/// already did), return. If not, fall back to the existing chain
+/// immediately (openNowPlayingAtPoint:, publisher-send first, then
+/// reveal → direct hit → tap gesture → widest button →
+/// accessibility). A tap must never start playback or change a
+/// track — the fallback only ever opens Now Playing.
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap {
     if (tap.state != UIGestureRecognizerStateEnded) return;
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
     if (![self isPortraitInterface]) return;
-    if (self.passthroughFallbackPending) return;
     if (self.revealRetryPending) return;
     UIWindow *window = (UIWindow *)tap.view;
     if (![window isKindOfClass:[UIWindow class]]) window = [self hostWindow];
@@ -5499,26 +5498,24 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGPoint pointInWindow = [tap locationInView:window];
     [self diagLog:@"TAP passthrough tap at (%.0f,%.0f) style=safari acc=%p",
         pointInWindow.x, pointInWindow.y, self.accessoryView];
-    self.passthroughFallbackPending = YES;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.passthroughFallbackPending = NO;
-        UITabBarController *tabs = strongSelf.tabBarController;
-        if (!tabs) return;
-        BOOL open = [strongSelf isNowPlayingOpen];
-        UIViewController *top = [strongSelf topViewController];
-        [strongSelf diagLog:@"TAP verify nowPlaying=%d top=%@ presented=%@",
-            (int)open,
-            top ? CodaShortClassName([top class]) : @"-",
-            tabs.presentedViewController ? CodaShortClassName([tabs.presentedViewController class]) : @"-"];
-        if (open) return;
-        if (![[strongSelf readStyle] isEqualToString:kStyleSafari]) return;
-        if (![strongSelf isPortraitInterface]) return;
-        [strongSelf diagLog:@"TAP passthrough no open, fallback"];
-        [strongSelf openNowPlayingAtPoint:pointInWindow];
-    });
+    // Publisher-send first: if the passthrough already opened it,
+    // the flag is set and there is nothing to do; if the closure
+    // flips it, Now Playing opens immediately — no 0.4s wait.
+    if ([self isShowNowPlayingFlagSet]) {
+        [self diagLog:@"TAP already open (passthrough), skip"];
+        return;
+    }
+    if ([self openNowPlayingViaPublisherSend]) {
+        [self diagLog:@"TAP OK via publisher-send (first)"];
+        [self scheduleNowPlayingVerify];
+        return;
+    }
+    // Publisher-send did not open it — fall back immediately (no
+    // 0.4s wait). openNowPlayingAtPoint: tries publisher-send first
+    // again (harmless — the guards fail fast if unresolvable) and
+    // then the other routes in their previous order.
+    [self diagLog:@"TAP publisher-send first failed, fallback now"];
+    [self openNowPlayingAtPoint:pointInWindow];
 }
 
 - (void)swipeUpToExplore {
@@ -5690,31 +5687,47 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 ///  UIKit's real hitTest — the real front-to-back order — instead
 ///  of hit-testing the accessory's own subtree. The older routes
 ///  remain as fallbacks.
-/// PUBLISHER-SEND TEST BUILD (v1.27, option 4 — LAST resort in the
-/// Safari tap chain): set PlayerService.showNowPlaying = true by
+///
+/// LATENCY FIX: read the showNowPlaying flag synchronously (getter
+/// only, never a setter). YES when the flag is already set — Now
+/// Playing is opening or open, so no tap route needs to run. NO
+/// when it cannot be read (resolution / singleton failure) — the
+/// caller then runs the routes as usual.
+- (BOOL)isShowNowPlayingFlagSet {
+    if (!CodaResolvePlayerAddresses()) return NO;
+    id svc = CodaPlayerServiceInstance();
+    if (!svc || !CodaIsValidPlayerService(svc)) return NO;
+    uintptr_t getterAddr = CodaResolveShowNowPlayingAddress();
+    if (getterAddr == 0) return NO;
+    return CodaPlayerShowNowPlaying(getterAddr, svc);
+}
+/// PUBLISHER-SEND TEST BUILD (v1.27, option 4 — FIRST in the Safari
+/// tap chain, latency fix): set PlayerService.showNowPlaying = true by
 /// calling the native mini player's own tap closure. The closure is
 /// the app's Button action for the mini player; calling it runs the
 /// exact code path the native tap runs (key-path set -> value update
 /// + CurrentValueSubject emit -> SwiftUI presents Now Playing).
 /// Only runs when the getter currently reads false (if already true,
-/// there is nothing to do). Returns YES if the closure was called;
-/// the caller then verifies via scheduleNowPlayingVerify whether Now
-/// Playing actually opened. Returns NO (and logs why) if the direct
-/// path is unavailable, the singleton is unverified, the getter
-/// cannot be resolved, the flag is already true, or the closure
-/// cannot be resolved. Main thread only (PlayerService is
-/// @MainActor); the tap chain is main-thread only. The closure is
-/// called as a plain C function: it is a () -> Void Swift closure
-/// whose context arrives in x0 (the C first-argument register),
-/// and it reads the PlayerService from [x0] — so a C call passing
-/// the context box in x0 is exactly what it expects. Do NOT use
-/// the Swift trampolines here: they force x0=0 / self into x20,
-/// which would hand the closure a null context and crash on [x0].
-/// The context box is a stack buffer [PlayerService, 0]; the
-/// closure only reads [x0] synchronously and never passes the box
-/// onward, so it cannot be retained past the call. A wrong calling
-/// convention here crashes — that is the known risk of this test
-/// build; the .ips will show the closure as the frame.
+/// there is nothing to do). Returns YES only when the getter reads
+/// true immediately after the call (synchronous verify — the
+/// key-path setter updates the value synchronously, so no 0.4s wait
+/// is needed); returns NO (and logs why) if the direct path is
+/// unavailable, the singleton is unverified, the getter cannot be
+/// resolved, the flag is already true, or the closure cannot be
+/// resolved — or if the flag still reads false after the call, in
+/// which case the caller falls back to the other routes immediately.
+/// Main thread only (PlayerService is @MainActor); the tap chain is
+/// main-thread only. The closure is called as a plain C function: it
+/// is a () -> Void Swift closure whose context arrives in x0 (the C
+/// first-argument register), and it reads the PlayerService from [x0]
+/// — so a C call passing the context box in x0 is exactly what it
+/// expects. Do NOT use the Swift trampolines here: they force x0=0 /
+/// self into x20, which would hand the closure a null context and
+/// crash on [x0]. The context box is a stack buffer [PlayerService,
+/// 0]; the closure only reads [x0] synchronously and never passes
+/// the box onward, so it cannot be retained past the call. A wrong
+/// calling convention here crashes — that is the known risk of this
+/// test build; the .ips will show the closure as the frame.
 - (BOOL)openNowPlayingViaPublisherSend {
     if (!CodaResolvePlayerAddresses()) {
         [self diagLog:@"TAP publisher send skipped (no direct path)"];
@@ -5746,7 +5759,17 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     typedef void (*MiniPlayerSetClosureFn)(void *);
     MiniPlayerSetClosureFn fn = (MiniPlayerSetClosureFn)closureAddr;
     fn((void *)box);
-    return YES;
+    // LATENCY FIX: verify synchronously — the key-path setter updates
+    // the value synchronously, so the getter must read true right
+    // away. YES means Now Playing is opening; the caller stops here.
+    // NO (flag still false) means the closure did not flip it; the
+    // caller falls back to the other routes immediately (no 0.4s wait).
+    if (CodaPlayerShowNowPlaying(getterAddr, svc)) {
+        [self diagLog:@"TAP publisher send verified showNowPlaying=1"];
+        return YES;
+    }
+    [self diagLog:@"TAP publisher send called but flag still 0"];
+    return NO;
 }
 
 - (void)openNowPlayingAtPoint:(CGPoint)pointInWindow {
@@ -5754,8 +5777,18 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // order are v1.25 exactly — only the outcome is logged (which
     // route fired, or all routes failed + bottom-zone dump), plus
     // a 0.35s verify line saying whether Now Playing opened.
+    // LATENCY FIX (v1.27 publisher-send): the publisher-send runs
+    // FIRST now (it is the route that works on all phones, verified
+    // synchronously inside the call); the other routes are fallbacks
+    // in their previous order. If the flag is already set (the
+    // passthrough already worked), there is nothing to do.
     NSString *route = nil;
-    if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) route = @"reveal";
+    if ([self isShowNowPlayingFlagSet]) {
+        [self diagLog:@"TAP already open, skip chain"];
+        return;
+    }
+    if ([self openNowPlayingViaPublisherSend]) route = @"publisher-send";
+    else if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) route = @"reveal";
     else if (self.revealRetryPending) {
         // v1.27 (third pass): a delayed reveal retry is in flight
         // (tab bar still visible). The retry logs TAP OK / FAILED
@@ -5767,7 +5800,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     else if ([self openNowPlayingViaHitTest]) route = @"route1";
     else if ([self openNowPlayingViaTapGesture]) route = @"route2";
     else if ([self openNowPlayingViaWidestAccessoryButton]) route = @"route3";
-    else if ([self openNowPlayingViaPublisherSend]) route = @"publisher-send";
     else {
         // TRACE BUILD: the tap chain's accessibility step is disabled
         // (kTraceDisableTapAccessibility) — do not find/activate the
