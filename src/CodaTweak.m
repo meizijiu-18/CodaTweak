@@ -34,14 +34,20 @@
 //  disc = play/pause, swipe left/right = next/previous — all via
 //  the existing performPlayerAction: direct PlayerService route.
 //  Playlist pages (歌单页), portrait, and other pages are never
-//  touched: detection is best-effort (Cover Flow presence +
-//  class-name "Album"/"Playlist" evidence + same-cover image-hash
-//  evidence) and FAILS CLOSED — when it cannot tell album from
-//  playlist it shows nothing and logs the evidence (VINYL detect)
-//  so the next round can refine it. 横屏底栏不要动: the vinyl
-//  overlay ends above the native tab bar and never hides, moves
-//  or restyles it; landscape still tears the portrait bar down
-//  exactly as before.
+//  touched: detection is best-effort and FAILS CLOSED — when it
+//  cannot tell album from playlist it shows nothing and logs the
+//  evidence (VINYL detect) so the next round can refine it. The
+//  PRIMARY signal is the search bar placeholder: an album page
+//  says "在专辑中搜索", a playlist page says "在歌单中搜索"
+//  (read from UISearchBar/UITextField placeholder, or the prompt
+//  label SwiftUI renders). It is read live in landscape when the
+//  field is still in the hierarchy, and remembered from portrait
+//  (where the bar is visible) for the rotation; Cover Flow
+//  presence + class-name "Album"/"Playlist" evidence + same-cover
+//  image-hash evidence are only the fallback. 横屏底栏不要动: the
+//  vinyl overlay ends above the native tab bar and never hides,
+//  moves or restyles it; landscape still tears the portrait bar
+//  down exactly as before.
 //
 //  v1.27 (2026-12-11): Safari 点按进不去 + 左右滑动切歌失效，
 //  别人设备上也一样（iOS 27.0.1 / 27.2.1 / 27.3beta1，Coda 版本
@@ -2049,7 +2055,11 @@ static NSString *CodaShortClassName(Class cls) {
 // optimistic fields mirror the capsule's play/pause grace (tap
 // flips at once, the 1s sync reconciles). vinylLastTopVC caches
 // the page the last detection ran on so the 1s heartbeat does not
-// re-walk the hierarchy every tick.
+// re-walk the hierarchy every tick. vinylRememberedKind is the
+// page type read from the search placeholder in portrait ("album"
+// / "playlist" / nil), kept with the page it was observed on so
+// the landscape rotation can use it when the field is no longer
+// in the hierarchy.
 @property (nonatomic, assign) BOOL vinylEnabled;
 @property (nonatomic, strong) UIView *vinylHost;
 @property (nonatomic, weak) UIImageView *vinylBackgroundImageView;
@@ -2074,6 +2084,9 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIViewController *vinylLastTopVC;
 @property (nonatomic, assign) BOOL vinylLastDecision;
 @property (nonatomic, strong) NSDate *vinylLastDetectTime;
+@property (nonatomic, copy) NSString *vinylRememberedKind;
+@property (nonatomic, weak) UIViewController *vinylRememberedTopVC;
+@property (nonatomic, strong) NSDate *vinylRememberedTime;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
@@ -2211,6 +2224,10 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc;
 - (void)writeAccessoryBreadcrumb:(UIView *)view;
 - (void)setDiagLogEnabled:(BOOL)enabled;
+// Two-finger long-press entry: whether the plugin settings page is
+// currently on screen (used by the in-flight guard so a slow
+// presentation cannot let a second recogniser open a second copy).
+- (BOOL)pluginSettingsPageOnScreen;
 // v2.0: landscape album vinyl (defined below their callers).
 - (void)setVinylEnabled:(BOOL)enabled;
 - (void)maintainVinyl;
@@ -2222,6 +2239,10 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIViewController *)vinylTopViewController;
 - (CGRect)vinylClampFrame:(CGRect)frame inWindow:(UIWindow *)window;
 - (BOOL)vinylDetectAlbumPageInWindow:(UIWindow *)window coverflowFrame:(CGRect *)outFrame;
+- (void)vinylRememberPageTypeFromPortrait;
+- (NSString *)vinylSearchPlaceholderKindInView:(UIView *)view placeholderText:(NSString **)outText;
+- (void)vinylFindPlaceholderInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                              kind:(NSString **)outKind text:(NSString **)outText;
 - (void)vinylWalkView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
             coverflow:(UIView **)outCF coverflowArea:(CGFloat *)outArea
              hasAlbum:(BOOL *)hasAlbum hasPlaylist:(BOOL *)hasPlaylist
@@ -2315,7 +2336,7 @@ static NSString *CodaShortClassName(Class cls) {
     [super viewWillAppear:animated];
     [self refreshSegmentedControl];
     // v1.26 (eighth pass): the log is current when the page opens.
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
 }
 
 - (void)refreshSegmentedControl {
@@ -2338,27 +2359,28 @@ static NSString *CodaShortClassName(Class cls) {
 #pragma mark - Table
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    // v2.0: 4 sections — 0 底栏样式, 1 诊断日志, 2 repo link,
-    // 3 黑胶唱片 (landscape album vinyl switch).
+    // v2.0: 4 sections — 0 底栏样式, 1 黑胶唱片, 2 诊断日志,
+    // 3 repo link (at the very bottom).
     return 4;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    // v1.26 (thirteenth pass): section 1 is now 4 rows — log text,
-    // log switch, clear, copy to clipboard.
-    // v1.26 (repo link): section 2 is the repo link row, the very
-    // bottom of the panel.
-    // v2.0: section 3 is the vinyl switch row (1 row).
+    // v1.26 (thirteenth pass): the diagnostic-log section is 4 rows
+    // — log text, log switch, clear, copy to clipboard.
+    // v1.26 (repo link): the repo link row is the very bottom of
+    // the panel.
+    // v2.0: the vinyl switch row (1 row) sits above the diagnostic
+    // log section, so the order is style / vinyl / diag log / repo.
     if (section == 0) return 1;
-    if (section == 1) return 4;
-    if (section == 2) return 1;
+    if (section == 1) return 1;
+    if (section == 2) return 4;
     return 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"底栏样式";
-    if (section == 1) return @"诊断日志";
-    if (section == 3) return @"黑胶唱片";
+    if (section == 1) return @"黑胶唱片";
+    if (section == 2) return @"诊断日志";
     return nil;
 }
 
@@ -2367,19 +2389,19 @@ static NSString *CodaShortClassName(Class cls) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
     }
     if (section == 1) {
+        // v2.0: the vinyl switch only affects landscape album pages.
+        return @"横屏进入专辑页时，用黑胶唱片代替 Cover Flow：点唱片播放/暂停，左右滑动切歌。仅专辑页生效，歌单页不变，横屏底栏不变。";
+    }
+    if (section == 2) {
         // v1.26 (thirteenth pass): footer mentions the switch and the
         // copy button, so the section explains itself.
         return @"切后台回来、点胶囊后，打开这里截图发给开发者。关掉“诊断日志”就不再记新日志；“复制到剪贴板”把全部日志复制到剪贴板。";
-    }
-    if (section == 3) {
-        // v2.0: the vinyl switch only affects landscape album pages.
-        return @"横屏进入专辑页时，用黑胶唱片代替 Cover Flow：点唱片播放/暂停，左右滑动切歌。仅专辑页生效，歌单页不变，横屏底栏不变。";
     }
     return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 1) {
+    if (indexPath.section == 2) {
         if (indexPath.row == 0) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -2434,7 +2456,7 @@ static NSString *CodaShortClassName(Class cls) {
         cell.textLabel.textColor = [UIColor systemRedColor];
         return cell;
     }
-    if (indexPath.section == 3) {
+    if (indexPath.section == 1) {
         // v2.0: landscape album vinyl on/off switch. Default OFF
         // (persisted under kVinylEnabledDefaultsKey). Same look
         // as the diagnostic-log switch row above.
@@ -2450,7 +2472,7 @@ static NSString *CodaShortClassName(Class cls) {
         sw.on = [[CodaTweakManager sharedManager] vinylEnabled];
         return cell;
     }
-    if (indexPath.section == 2) {
+    if (indexPath.section == 3) {
         // v1.26 (repo link): the plugin-repo link row, at the very
         // bottom of the panel, below the diagnostic-log section.
         // Same look as the copy/clear rows (centered, blue text);
@@ -2487,31 +2509,31 @@ static NSString *CodaShortClassName(Class cls) {
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) return 56;
-    if (indexPath.section == 1 && indexPath.row == 0) return UITableViewAutomaticDimension;
+    if (indexPath.row == 0) return UITableViewAutomaticDimension;
     return 44;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 1 && indexPath.row == 0) return 300;
+    if (indexPath.section == 2 && indexPath.row == 0) return 300;
     return 56;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 2 && indexPath.row == 0) {
+    if (indexPath.section == 3 && indexPath.row == 0) {
         // v1.26 (repo link): open the plugin repo in Safari. No
         // in-app webview, no confirmation dialog, no long press.
         NSURL *url = [NSURL URLWithString:@"https://github.com/meizijiu-18/CodaTweak"];
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
         return;
     }
-    if (indexPath.section == 1 && indexPath.row == 2) {
+    if (indexPath.section == 2 && indexPath.row == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
         [manager diagLog:@"LOG cleared by user"];
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
     }
-    if (indexPath.section == 1 && indexPath.row == 3) {
+    if (indexPath.section == 2 && indexPath.row == 3) {
         // v1.26 (thirteenth pass): copy the WHOLE log (all lines,
         // not just the last 40 shown) to the system clipboard.
         // No file, no share sheet, no mail. The row flips to
@@ -2522,13 +2544,13 @@ static NSString *CodaShortClassName(Class cls) {
         [[UIPasteboard generalPasteboard] setString:text];
         [manager diagLog:@"LOG copied to clipboard (%lu lines)", (unsigned long)manager.diagLogLines.count];
         self.copyFeedbackShown = YES;
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.copyFeedbackShown = NO;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
         });
     }
 }
@@ -3508,11 +3530,6 @@ static NSString *CodaShortClassName(Class cls) {
     self.barHost = nil;
     self.barRow = nil;
     [self stopNowPlayingTimer];
-    // v2.0: the vinyl overlay is torn down by the same funnel
-    // (restoreStockBar calls here on every leave-Safari path, and
-    // the leak guard calls here in landscape). maintainVinyl
-    // re-adds it afterwards when a landscape album page is up.
-    [self removeVinylView];
 }
 
 /// Safari guard (1s heartbeat + every page appearance): while the
@@ -5044,11 +5061,33 @@ static NSString *CodaShortClassName(Class cls) {
     }
     [self.twoFingerLongPresses minusSet:dead];
     // One recogniser per live window that doesn't have one yet.
+    // The tracked set is the first check, but a recogniser can
+    // outlive the set's bookkeeping (a window recreated while the
+    // set still holds the old one, or vice versa) — so also scan
+    // the window's own recognisers for a two-finger long-press
+    // already targeting us. Two recognisers on one window fire
+    // the handler twice for a single press and the settings page
+    // opens twice; this scan is what stops that.
     for (UIWindow *window in windows) {
         if (!window) continue;
         BOOL has = NO;
         for (UILongPressGestureRecognizer *gr in self.twoFingerLongPresses) {
             if (gr.view == window) { has = YES; break; }
+        }
+        if (!has) {
+            for (UIGestureRecognizer *existing in window.gestureRecognizers) {
+                if (![existing isKindOfClass:[UILongPressGestureRecognizer class]]) continue;
+                UILongPressGestureRecognizer *lp = (UILongPressGestureRecognizer *)existing;
+                // Ours: two fingers, 0.6s hold, delegate is us.
+                // (The app itself has no such recogniser.)
+                if (lp.numberOfTouchesRequired == 2 && lp.delegate == self) {
+                    has = YES;
+                    // Adopt it into the tracked set so the prune
+                    // above can manage its lifetime from here on.
+                    [self.twoFingerLongPresses addObject:lp];
+                    break;
+                }
+            }
         }
         if (has) continue;
         UILongPressGestureRecognizer *gr = [[UILongPressGestureRecognizer alloc]
@@ -5069,6 +5108,21 @@ static NSString *CodaShortClassName(Class cls) {
     }
 }
 
+/// Whether the plugin settings page is currently on screen — as
+/// the top view controller, as its navigation controller's top
+/// view controller, or wrapped in a modal navigation controller.
+/// Same three checks as the top of handleTwoFingerLongPress:,
+/// factored out so the in-flight guard can re-check it after a
+/// delay (a slow presentation must not clear the flag early).
+- (BOOL)pluginSettingsPageOnScreen {
+    UIViewController *top = [self topViewController];
+    if ([top isKindOfClass:[CodaPluginSettingsViewController class]]) return YES;
+    if ([top.navigationController.topViewController isKindOfClass:[CodaPluginSettingsViewController class]]) return YES;
+    if ([top isKindOfClass:[UINavigationController class]] &&
+        [[(UINavigationController *)top topViewController] isKindOfClass:[CodaPluginSettingsViewController class]]) return YES;
+    return NO;
+}
+
 /// Two-finger long press fired — open the plugin settings page,
 /// exactly as the "x插件" entry button does (same page, same
 /// push-or-modal logic). Fires once, on Began only; a long
@@ -5080,8 +5134,11 @@ static NSString *CodaShortClassName(Class cls) {
     if (!self.enabled) return;
     // v24: one press can fire two recognisers (one per window) in
     // the same run-loop turn — the second must not open a second
-    // copy. The flag is cleared 1s later; by then the presented
-    // page itself makes the guards below return.
+    // copy. The flag is cleared only once the presented page is
+    // actually on screen (then the guards below take over); if the
+    // presentation is still in flight after 1s the flag is kept
+    // for one more second, so a slow presentation cannot let a
+    // second recogniser open a second copy either.
     if (self.pluginSettingsOpening) return;
     UIViewController *top = [self topViewController];
     if ([top isKindOfClass:[CodaPluginSettingsViewController class]]) return;
@@ -5095,7 +5152,19 @@ static NSString *CodaShortClassName(Class cls) {
     self.pluginSettingsOpening = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        weakSelf.pluginSettingsOpening = NO;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if ([strongSelf pluginSettingsPageOnScreen]) {
+            strongSelf.pluginSettingsOpening = NO;
+        } else {
+            // Presentation still in flight (or failed) — hold the
+            // flag one more second, then release it so a later
+            // press can retry.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf2 = weakSelf;
+                if (strongSelf2) strongSelf2.pluginSettingsOpening = NO;
+            });
+        }
     });
     UIViewController *settingsVC = [self findSettingsViewController];
     if (settingsVC) {
@@ -7430,7 +7499,21 @@ static void collectAccessibleElementsInView(UIView *view,
         [self removeVinylView];
         return;
     }
-    if (!self.vinylEnabled || [self isPortraitInterface] || [self isNowPlayingOpen]) {
+    if (!self.vinylEnabled || [self isNowPlayingOpen]) {
+        if (self.vinylHost) {
+            [self diagLog:@"VINYL hide toggle=%d portrait=%d np=%d",
+                (int)self.vinylEnabled, (int)[self isPortraitInterface], (int)[self isNowPlayingOpen]];
+        }
+        [self removeVinylView];
+        self.vinylLastTopVC = nil;
+        return;
+    }
+    if ([self isPortraitInterface]) {
+        // The vinyl only shows in landscape, but the search bar is
+        // visible in portrait — read the page type here and remember
+        // it for the rotation (the bar may be gone from the
+        // hierarchy in landscape).
+        [self vinylRememberPageTypeFromPortrait];
         if (self.vinylHost) {
             [self diagLog:@"VINYL hide toggle=%d portrait=%d np=%d",
                 (int)self.vinylEnabled, (int)[self isPortraitInterface], (int)[self isNowPlayingOpen]];
@@ -7545,10 +7628,19 @@ static void collectAccessibleElementsInView(UIView *view,
 /// FAILS CLOSED: when the evidence cannot tell album from playlist
 /// it returns NO and logs everything collected, so the user's test
 /// log can refine the next round. Evidence, in order:
+///  0. PRIMARY — the search bar placeholder, an explicit signal
+///     from the app itself: an album page says "在专辑中搜索", a
+///     playlist page says "在歌单中搜索". Read live from the
+///     hierarchy (UISearchBar/UITextField placeholder, or the
+///     prompt label SwiftUI renders); when the field is not in the
+///     hierarchy in landscape, the value remembered from portrait
+///     (vinylRememberPageTypeFromPortrait) is used instead, but
+///     only for the same page (same top view controller).
 ///  1. A Cover Flow view must exist in the page (class name
 ///     contains "CoverFlow") — otherwise this is not a collection
 ///     page at all (album and playlist both show Cover Flow in
-///     landscape, other pages do not).
+///     landscape, other pages do not). It also supplies the frame
+///     the overlay is placed in.
 ///  2. Class names: any class containing "Album" (and no class
 ///     containing "Playlist") votes album; the reverse votes
 ///     playlist. (Weak: SwiftUI pages may expose neither.)
@@ -7558,6 +7650,8 @@ static void collectAccessibleElementsInView(UIView *view,
 ///     hashes votes playlist (different covers per track).
 /// A playlist whose tracks all share one cover can still vote
 /// album on evidence 3 — logged, so it can be told apart later.
+/// The placeholder outranks all of it: when it says album or
+/// playlist, the class/hash evidence is not consulted.
 - (BOOL)vinylDetectAlbumPageInWindow:(UIWindow *)window coverflowFrame:(CGRect *)outFrame {
     UIViewController *top = [self vinylTopViewController];
     NSString *topClass = top ? CodaShortClassName([top class]) : @"-";
@@ -7566,6 +7660,11 @@ static void collectAccessibleElementsInView(UIView *view,
         [self diagLog:@"VINYL detect no top VC"];
         return NO;
     }
+    // Primary signal first: the search placeholder, live.
+    NSString *phText = nil;
+    NSString *phKind = [self vinylSearchPlaceholderKindInView:top.view placeholderText:&phText];
+    NSString *phSrc = @"none";
+    if (phKind) phSrc = @"live";
     UIView *cfView = nil;
     CGFloat cfArea = 0;
     BOOL hasAlbum = NO, hasPlaylist = NO;
@@ -7576,9 +7675,11 @@ static void collectAccessibleElementsInView(UIView *view,
                hasAlbum:&hasAlbum hasPlaylist:&hasPlaylist
              classNames:classNames];
     if (!cfView) {
+        if (!phKind && self.vinylRememberedKind && top == self.vinylRememberedTopVC) phSrc = @"remembered";
         NSUInteger shown = MIN((NSUInteger)25, classNames.count);
-        [self diagLog:@"VINYL detect top=%@ title=%@ cf=NONE classes=[%@]",
-            topClass, navTitle, [[classNames.array subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@","]];
+        [self diagLog:@"VINYL detect top=%@ title=%@ cf=NONE ph=%@ phSrc=%@ classes=[%@]",
+            topClass, navTitle, phText ?: @"-", phSrc,
+            [[classNames.array subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@","]];
         return NO;
     }
     CGRect cfFrame = [cfView convertRect:cfView.bounds toView:window];
@@ -7591,18 +7692,117 @@ static void collectAccessibleElementsInView(UIView *view,
                                  hashes:hashes imageCount:&imageCount];
     BOOL album = NO;
     NSString *reason = nil;
-    if (hasAlbum && !hasPlaylist) { album = YES; reason = @"class-album"; }
+    if (phKind) {
+        album = [phKind isEqualToString:@"album"];
+        reason = album ? @"placeholder-album" : @"placeholder-playlist";
+    } else if (self.vinylRememberedKind && top == self.vinylRememberedTopVC) {
+        album = [self.vinylRememberedKind isEqualToString:@"album"];
+        reason = album ? @"remembered-album" : @"remembered-playlist";
+        phSrc = @"remembered";
+    } else if (hasAlbum && !hasPlaylist) { album = YES; reason = @"class-album"; }
     else if (hasPlaylist && !hasAlbum) { album = NO; reason = @"class-playlist"; }
     else if (imageCount >= 2 && hashes.count == 1) { album = YES; reason = @"same-cover"; }
     else if (hashes.count >= 2) { album = NO; reason = @"mixed-covers"; }
     else { album = NO; reason = @"inconclusive"; }
-    [self diagLog:@"VINYL detect top=%@ title=%@ cf=%@ (%.0fx%.0f @%.0f,%.0f) albumCls=%d playlistCls=%d imgs=%ld hashes=%ld -> %@ (%@)",
+    [self diagLog:@"VINYL detect top=%@ title=%@ cf=%@ (%.0fx%.0f @%.0f,%.0f) ph=%@ phSrc=%@ albumCls=%d playlistCls=%d imgs=%ld hashes=%ld -> %@ (%@)",
         topClass, navTitle, NSStringFromClass([cfView class]),
         cfFrame.size.width, cfFrame.size.height, cfFrame.origin.x, cfFrame.origin.y,
+        phText ?: @"-", phSrc,
         (int)hasAlbum, (int)hasPlaylist, (long)imageCount, (long)hashes.count,
         album ? @"ALBUM" : @"no", reason];
     if (outFrame) *outFrame = cfFrame;
     return album;
+}
+
+/// Read the page type from the search bar placeholder in portrait
+/// and remember it for the landscape rotation. The vinyl only
+/// shows in landscape, but the search bar is visible in portrait
+/// ("在专辑中搜索" on an album page, "在歌单中搜索" on a playlist
+/// page) — so the kind is read here and carried over, because the
+/// field may be gone from the hierarchy once the page turns
+/// landscape. Only re-observes when the page changed, or when
+/// nothing was found and >2s passed (SwiftUI content can load
+/// late); once a kind is remembered for a page it is kept until
+/// the page changes.
+- (void)vinylRememberPageTypeFromPortrait {
+    UIViewController *top = [self vinylTopViewController];
+    if (!top || !top.view) return;
+    if (top != self.vinylRememberedTopVC) {
+        self.vinylRememberedTopVC = top;
+        self.vinylRememberedKind = nil;
+        self.vinylRememberedTime = nil;
+    }
+    if (self.vinylRememberedKind) return;
+    if (self.vinylRememberedTime &&
+        [[NSDate date] timeIntervalSinceDate:self.vinylRememberedTime] < 2.0) return;
+    NSString *kind = nil;
+    NSString *text = nil;
+    kind = [self vinylSearchPlaceholderKindInView:top.view placeholderText:&text];
+    self.vinylRememberedTime = [NSDate date];
+    if (kind) {
+        self.vinylRememberedKind = kind;
+        [self diagLog:@"VINYL remember top=%@ ph=%@ -> %@",
+            CodaShortClassName([top class]), text ?: @"-", kind];
+    } else if (text) {
+        [self diagLog:@"VINYL remember top=%@ ph=%@ -> (no album/playlist word)",
+            CodaShortClassName([top class]), text];
+    }
+    // kind nil and text nil: the page has no search field yet —
+    // say nothing and retry after 2s.
+}
+
+/// Find the search placeholder in a hierarchy and tell album from
+/// playlist by it. Returns @"album" / @"playlist" / nil; when
+/// outText is given it receives the placeholder text that decided
+/// the kind, or the first search-ish placeholder found (even when
+/// it says neither — useful for the log). Checks, in order:
+/// UISearchBar.placeholder, UITextField.placeholder (and
+/// attributedPlaceholder), and UILabel text that looks like a
+/// search prompt (contains "搜索" plus "专辑" or "歌单" — SwiftUI
+/// renders the TextField prompt as a label when the field is
+/// empty, and a bare "专辑" label could be a section header, so
+/// labels must carry "搜索" too). Bounded walk; never descends
+/// into the plugin's own views.
+- (NSString *)vinylSearchPlaceholderKindInView:(UIView *)view placeholderText:(NSString **)outText {
+    NSString *kind = nil;
+    NSString *text = nil;
+    NSInteger remaining = 1200;
+    [self vinylFindPlaceholderInView:view depth:0 remaining:&remaining kind:&kind text:&text];
+    if (outText) *outText = text;
+    return kind;
+}
+
+- (void)vinylFindPlaceholderInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                              kind:(NSString **)outKind text:(NSString **)outText {
+    if (!view || depth > 12 || *remaining <= 0 || *outKind) return;
+    if (view == self.vinylHost || view == self.barHost) return;
+    if ((self.vinylHost && [view isDescendantOfView:self.vinylHost]) ||
+        (self.barHost && [view isDescendantOfView:self.barHost])) return;
+    (*remaining)--;
+    NSString *ph = nil;
+    if ([view isKindOfClass:[UISearchBar class]]) {
+        ph = ((UISearchBar *)view).placeholder;
+    } else if ([view isKindOfClass:[UITextField class]]) {
+        UITextField *tf = (UITextField *)view;
+        ph = tf.placeholder ?: tf.attributedPlaceholder.string;
+    }
+    if (ph.length) {
+        if (!*outText) *outText = ph;
+        if ([ph containsString:@"专辑"]) { *outKind = @"album"; return; }
+        if ([ph containsString:@"歌单"]) { *outKind = @"playlist"; return; }
+    }
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)view).text;
+        if (t.length && [t containsString:@"搜索"]) {
+            if (!*outText) *outText = t;
+            if ([t containsString:@"专辑"]) { *outKind = @"album"; return; }
+            if ([t containsString:@"歌单"]) { *outKind = @"playlist"; return; }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0 || *outKind) return;
+        [self vinylFindPlaceholderInView:sub depth:depth + 1 remaining:remaining kind:outKind text:outText];
+    }
 }
 
 /// Bounded hierarchy walk for detection. Finds the largest
