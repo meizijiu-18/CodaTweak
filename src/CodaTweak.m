@@ -2240,12 +2240,18 @@ static NSString *CodaShortClassName(Class cls) {
 - (CGRect)vinylClampFrame:(CGRect)frame inWindow:(UIWindow *)window;
 - (BOOL)vinylDetectAlbumPageInWindow:(UIWindow *)window coverflowFrame:(CGRect *)outFrame;
 - (void)vinylRememberPageTypeFromPortrait;
-- (NSString *)vinylSearchPlaceholderKindInView:(UIView *)view placeholderText:(NSString **)outText;
+- (NSString *)vinylSearchPlaceholderKindInView:(UIView *)view placeholderText:(NSString **)outText
+                                   labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts;
 - (void)vinylFindPlaceholderInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
-                              kind:(NSString **)outKind text:(NSString **)outText;
+                              kind:(NSString **)outKind text:(NSString **)outText
+                        labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts;
+- (BOOL)vinylLayerHasCoverFlowCard:(CALayer *)layer depth:(NSInteger)depth;
+- (NSString *)vinylDetailTypeInViewControllerTree:(UIViewController *)vc
+                                          vcNames:(NSMutableOrderedSet<NSString *> *)vcNames;
 - (void)vinylWalkView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
             coverflow:(UIView **)outCF coverflowArea:(CGFloat *)outArea
-             hasAlbum:(BOOL *)hasAlbum hasPlaylist:(BOOL *)hasPlaylist
+         coverflowHow:(NSString **)outHow
+       hasAlbumDetail:(BOOL *)hasAlbumDetail hasPlaylistDetail:(BOOL *)hasPlaylistDetail
            classNames:(NSMutableOrderedSet<NSString *> *)classNames;
 - (void)vinylCollectImageHashesInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
                                hashes:(NSMutableSet<NSString *> *)hashes imageCount:(NSInteger *)imageCount;
@@ -7628,30 +7634,34 @@ static void collectAccessibleElementsInView(UIView *view,
 /// FAILS CLOSED: when the evidence cannot tell album from playlist
 /// it returns NO and logs everything collected, so the user's test
 /// log can refine the next round. Evidence, in order:
-///  0. PRIMARY — the search bar placeholder, an explicit signal
-///     from the app itself: an album page says "在专辑中搜索", a
-///     playlist page says "在歌单中搜索". Read live from the
-///     hierarchy (UISearchBar/UITextField placeholder, or the
-///     prompt label SwiftUI renders); when the field is not in the
-///     hierarchy in landscape, the value remembered from portrait
-///     (vinylRememberPageTypeFromPortrait) is used instead, but
-///     only for the same page (same top view controller).
-///  1. A Cover Flow view must exist in the page (class name
-///     contains "CoverFlow") — otherwise this is not a collection
-///     page at all (album and playlist both show Cover Flow in
-///     landscape, other pages do not). It also supplies the frame
-///     the overlay is placed in.
-///  2. Class names: any class containing "Album" (and no class
-///     containing "Playlist") votes album; the reverse votes
-///     playlist. (Weak: SwiftUI pages may expose neither.)
+///  0. INTERNAL page type — the concrete detail types
+///     (CodaCore.AlbumDetailView / PlaylistDetailView, and the
+///     AlbumDetail / PlaylistDetail data they carry). This is how
+///     Coda itself distinguishes the pages (Destination .album
+///     vs .playlist); the search placeholder is only the string
+///     those pages pass to the search field. Read from the view
+///     hierarchy and the view-controller tree. NOTE: the
+///     NavigationStack content is type-erased to AnyView, so the
+///     detail type often does NOT appear here — the log shows
+///     that, and the decision falls through. The generic
+///     "album"/"playlist" substring is NOT used: the shared
+///     PlaylistInlineSearchField is present on album pages too.
+///  1. A Cover Flow host must exist (it also supplies the frame
+///     the overlay is placed in). The carousel is drawn by Core
+///     Animation — CoverFlowFlipHost is a plain UIView hosting
+///     CALayers — so a UIView class never contains "CoverFlow";
+///     the host is found by the CoverFlowCardLayer in its layer
+///     subtree (at most 2 levels: host layer -> flip.root ->
+///     card). Album and playlist pages both have one; other pages
+///     do not.
+///  2. The search placeholder, live ("在专辑中搜索" vs
+///     "在歌单中搜索"), or the value remembered from portrait.
 ///  3. Cover images: every track in an album shares one cover, so
 ///     if the carousel's image views hold >= 2 images with exactly
 ///     ONE distinct 8x8 hash, that votes album; >= 2 distinct
 ///     hashes votes playlist (different covers per track).
 /// A playlist whose tracks all share one cover can still vote
 /// album on evidence 3 — logged, so it can be told apart later.
-/// The placeholder outranks all of it: when it says album or
-/// playlist, the class/hash evidence is not consulted.
 - (BOOL)vinylDetectAlbumPageInWindow:(UIWindow *)window coverflowFrame:(CGRect *)outFrame {
     UIViewController *top = [self vinylTopViewController];
     NSString *topClass = top ? CodaShortClassName([top class]) : @"-";
@@ -7660,25 +7670,51 @@ static void collectAccessibleElementsInView(UIView *view,
         [self diagLog:@"VINYL detect no top VC"];
         return NO;
     }
-    // Primary signal first: the search placeholder, live.
+    // Internal page type first: the concrete detail types, from
+    // the view-controller tree and the view hierarchy. (The
+    // NavigationStack erases the content to AnyView, so this often
+    // finds nothing — the log shows that.)
+    NSMutableOrderedSet<NSString *> *vcNames = [NSMutableOrderedSet orderedSet];
+    NSString *vcKind = [self vinylDetailTypeInViewControllerTree:top vcNames:vcNames];
+    // Search placeholder, live, plus every label text found (so
+    // the log shows what the search field actually renders).
     NSString *phText = nil;
-    NSString *phKind = [self vinylSearchPlaceholderKindInView:top.view placeholderText:&phText];
+    NSMutableOrderedSet<NSString *> *labelTexts = [NSMutableOrderedSet orderedSet];
+    NSString *phKind = [self vinylSearchPlaceholderKindInView:top.view placeholderText:&phText labelTexts:labelTexts];
     NSString *phSrc = @"none";
     if (phKind) phSrc = @"live";
     UIView *cfView = nil;
     CGFloat cfArea = 0;
-    BOOL hasAlbum = NO, hasPlaylist = NO;
+    NSString *cfHow = nil;
+    BOOL hasAlbumDetail = NO, hasPlaylistDetail = NO;
     NSMutableOrderedSet<NSString *> *classNames = [NSMutableOrderedSet orderedSet];
     NSInteger remaining = 1500;
     [self vinylWalkView:top.view depth:0 remaining:&remaining
               coverflow:&cfView coverflowArea:&cfArea
-               hasAlbum:&hasAlbum hasPlaylist:&hasPlaylist
+           coverflowHow:&cfHow
+         hasAlbumDetail:&hasAlbumDetail hasPlaylistDetail:&hasPlaylistDetail
              classNames:classNames];
+    // Detail type from the view hierarchy (specific type names
+    // only — the generic "album"/"playlist" substring misfires on
+    // the shared PlaylistInlineSearchField, which is present on
+    // album pages too).
+    NSString *viewKind = nil;
+    if (hasAlbumDetail && !hasPlaylistDetail) viewKind = @"album";
+    else if (hasPlaylistDetail && !hasAlbumDetail) viewKind = @"playlist";
+    NSString *detailKind = nil;
+    NSString *detailSrc = @"-";
+    if (vcKind && viewKind) {
+        if ([vcKind isEqualToString:viewKind]) { detailKind = vcKind; detailSrc = @"vc+view"; }
+    } else if (vcKind) { detailKind = vcKind; detailSrc = @"vc"; }
+    else if (viewKind) { detailKind = viewKind; detailSrc = @"view"; }
+    NSString *labelsJoined = labelTexts.count ? [labelTexts.array componentsJoinedByString:@" | "] : @"-";
     if (!cfView) {
-        if (!phKind && self.vinylRememberedKind && top == self.vinylRememberedTopVC) phSrc = @"remembered";
+        if (!phKind && !detailKind && self.vinylRememberedKind && top == self.vinylRememberedTopVC) phSrc = @"remembered";
         NSUInteger shown = MIN((NSUInteger)25, classNames.count);
-        [self diagLog:@"VINYL detect top=%@ title=%@ cf=NONE ph=%@ phSrc=%@ classes=[%@]",
-            topClass, navTitle, phText ?: @"-", phSrc,
+        NSUInteger vcShown = MIN((NSUInteger)12, vcNames.count);
+        [self diagLog:@"VINYL detect top=%@ title=%@ cf=NONE detail=%@(%@) ph=%@ phSrc=%@ labels=[%@] vc=[%@] classes=[%@]",
+            topClass, navTitle, detailKind ?: @"-", detailSrc, phText ?: @"-", phSrc, labelsJoined,
+            [[vcNames.array subarrayWithRange:NSMakeRange(0, vcShown)] componentsJoinedByString:@","],
             [[classNames.array subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@","]];
         return NO;
     }
@@ -7692,23 +7728,24 @@ static void collectAccessibleElementsInView(UIView *view,
                                  hashes:hashes imageCount:&imageCount];
     BOOL album = NO;
     NSString *reason = nil;
-    if (phKind) {
+    if (detailKind) {
+        album = [detailKind isEqualToString:@"album"];
+        reason = album ? @"detailtype-album" : @"detailtype-playlist";
+    } else if (phKind) {
         album = [phKind isEqualToString:@"album"];
         reason = album ? @"placeholder-album" : @"placeholder-playlist";
     } else if (self.vinylRememberedKind && top == self.vinylRememberedTopVC) {
         album = [self.vinylRememberedKind isEqualToString:@"album"];
         reason = album ? @"remembered-album" : @"remembered-playlist";
         phSrc = @"remembered";
-    } else if (hasAlbum && !hasPlaylist) { album = YES; reason = @"class-album"; }
-    else if (hasPlaylist && !hasAlbum) { album = NO; reason = @"class-playlist"; }
-    else if (imageCount >= 2 && hashes.count == 1) { album = YES; reason = @"same-cover"; }
+    } else if (imageCount >= 2 && hashes.count == 1) { album = YES; reason = @"same-cover"; }
     else if (hashes.count >= 2) { album = NO; reason = @"mixed-covers"; }
     else { album = NO; reason = @"inconclusive"; }
-    [self diagLog:@"VINYL detect top=%@ title=%@ cf=%@ (%.0fx%.0f @%.0f,%.0f) ph=%@ phSrc=%@ albumCls=%d playlistCls=%d imgs=%ld hashes=%ld -> %@ (%@)",
-        topClass, navTitle, NSStringFromClass([cfView class]),
+    [self diagLog:@"VINYL detect top=%@ title=%@ cf=%@(%@) (%.0fx%.0f @%.0f,%.0f) detail=%@(%@) ph=%@ phSrc=%@ labels=[%@] imgs=%ld hashes=%ld -> %@ (%@)",
+        topClass, navTitle, NSStringFromClass([cfView class]), cfHow ?: @"-",
         cfFrame.size.width, cfFrame.size.height, cfFrame.origin.x, cfFrame.origin.y,
-        phText ?: @"-", phSrc,
-        (int)hasAlbum, (int)hasPlaylist, (long)imageCount, (long)hashes.count,
+        detailKind ?: @"-", detailSrc, phText ?: @"-", phSrc, labelsJoined,
+        (long)imageCount, (long)hashes.count,
         album ? @"ALBUM" : @"no", reason];
     if (outFrame) *outFrame = cfFrame;
     return album;
@@ -7735,10 +7772,38 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.vinylRememberedKind) return;
     if (self.vinylRememberedTime &&
         [[NSDate date] timeIntervalSinceDate:self.vinylRememberedTime] < 2.0) return;
+    self.vinylRememberedTime = [NSDate date];
+    // Internal page type first (the concrete detail types); the
+    // NavigationStack erases them to AnyView, so this often finds
+    // nothing and the placeholder below is the fallback.
+    NSMutableOrderedSet<NSString *> *vcNames = [NSMutableOrderedSet orderedSet];
+    NSString *vcKind = [self vinylDetailTypeInViewControllerTree:top vcNames:vcNames];
+    BOOL hasAlbumDetail = NO, hasPlaylistDetail = NO;
+    NSMutableOrderedSet<NSString *> *classNames = [NSMutableOrderedSet orderedSet];
+    NSInteger remaining = 1500;
+    UIView *cfDummy = nil; CGFloat cfAreaDummy = 0; NSString *cfHowDummy = nil;
+    [self vinylWalkView:top.view depth:0 remaining:&remaining
+              coverflow:&cfDummy coverflowArea:&cfAreaDummy
+           coverflowHow:&cfHowDummy
+         hasAlbumDetail:&hasAlbumDetail hasPlaylistDetail:&hasPlaylistDetail
+             classNames:classNames];
+    NSString *viewKind = nil;
+    if (hasAlbumDetail && !hasPlaylistDetail) viewKind = @"album";
+    else if (hasPlaylistDetail && !hasAlbumDetail) viewKind = @"playlist";
+    NSString *detailKind = nil;
+    if (vcKind && viewKind) {
+        if ([vcKind isEqualToString:viewKind]) detailKind = vcKind;
+    } else detailKind = vcKind ?: viewKind;
+    if (detailKind) {
+        self.vinylRememberedKind = detailKind;
+        [self diagLog:@"VINYL remember top=%@ detail=%@ -> %@",
+            CodaShortClassName([top class]), detailKind, detailKind];
+        return;
+    }
     NSString *kind = nil;
     NSString *text = nil;
-    kind = [self vinylSearchPlaceholderKindInView:top.view placeholderText:&text];
-    self.vinylRememberedTime = [NSDate date];
+    NSMutableOrderedSet<NSString *> *labelTexts = [NSMutableOrderedSet orderedSet];
+    kind = [self vinylSearchPlaceholderKindInView:top.view placeholderText:&text labelTexts:labelTexts];
     if (kind) {
         self.vinylRememberedKind = kind;
         [self diagLog:@"VINYL remember top=%@ ph=%@ -> %@",
@@ -7763,18 +7828,20 @@ static void collectAccessibleElementsInView(UIView *view,
 /// empty, and a bare "专辑" label could be a section header, so
 /// labels must carry "搜索" too). Bounded walk; never descends
 /// into the plugin's own views.
-- (NSString *)vinylSearchPlaceholderKindInView:(UIView *)view placeholderText:(NSString **)outText {
+- (NSString *)vinylSearchPlaceholderKindInView:(UIView *)view placeholderText:(NSString **)outText
+                                   labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts {
     NSString *kind = nil;
     NSString *text = nil;
-    NSInteger remaining = 1200;
-    [self vinylFindPlaceholderInView:view depth:0 remaining:&remaining kind:&kind text:&text];
+    NSInteger remaining = 1500;
+    [self vinylFindPlaceholderInView:view depth:0 remaining:&remaining kind:&kind text:&text labelTexts:labelTexts];
     if (outText) *outText = text;
     return kind;
 }
 
 - (void)vinylFindPlaceholderInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
-                              kind:(NSString **)outKind text:(NSString **)outText {
-    if (!view || depth > 12 || *remaining <= 0 || *outKind) return;
+                              kind:(NSString **)outKind text:(NSString **)outText
+                        labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts {
+    if (!view || depth > 14 || *remaining <= 0 || *outKind) return;
     if (view == self.vinylHost || view == self.barHost) return;
     if ((self.vinylHost && [view isDescendantOfView:self.vinylHost]) ||
         (self.barHost && [view isDescendantOfView:self.barHost])) return;
@@ -7793,25 +7860,88 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     if ([view isKindOfClass:[UILabel class]]) {
         NSString *t = ((UILabel *)view).text;
-        if (t.length && [t containsString:@"搜索"]) {
-            if (!*outText) *outText = t;
-            if ([t containsString:@"专辑"]) { *outKind = @"album"; return; }
-            if ([t containsString:@"歌单"]) { *outKind = @"playlist"; return; }
+        if (t.length) {
+            // Record every label text (capped) so the log shows
+            // what the search field actually renders — the prompt
+            // may live in a label SwiftUI draws, not in a
+            // UITextField placeholder.
+            if (labelTexts && labelTexts.count < 8) {
+                NSString *shown = t.length > 28 ? [[t substringToIndex:28] stringByAppendingString:@"…"] : t;
+                [labelTexts addObject:shown];
+            }
+            if ([t containsString:@"搜索"]) {
+                if (!*outText) *outText = t;
+                if ([t containsString:@"专辑"]) { *outKind = @"album"; return; }
+                if ([t containsString:@"歌单"]) { *outKind = @"playlist"; return; }
+            }
         }
     }
     for (UIView *sub in view.subviews) {
         if (*remaining <= 0 || *outKind) return;
-        [self vinylFindPlaceholderInView:sub depth:depth + 1 remaining:remaining kind:outKind text:outText];
+        [self vinylFindPlaceholderInView:sub depth:depth + 1 remaining:remaining kind:outKind text:outText labelTexts:labelTexts];
     }
 }
 
+/// Does this layer's subtree (at most `depth` levels down)
+/// contain a CoverFlowCardLayer? The carousel is drawn by Core
+/// Animation: CoverFlowFlipHost (a plain UIView) hosts flip.root
+/// (CALayer), whose sublayers are CoverFlowCardLayers. A 2-level
+/// check from a view's layer matches only the host itself — an
+/// ancestor would find the card layer at level 3 (ancestor layer
+/// -> host layer -> flip.root -> card), which is out of reach.
+- (BOOL)vinylLayerHasCoverFlowCard:(CALayer *)layer depth:(NSInteger)depth {
+    if (!layer || depth <= 0) return NO;
+    for (CALayer *sub in layer.sublayers) {
+        if ([NSStringFromClass([sub class]) containsString:@"CoverFlowCardLayer"]) return YES;
+        if (depth > 1 && [self vinylLayerHasCoverFlowCard:sub depth:depth - 1]) return YES;
+    }
+    return NO;
+}
+
+/// Walk the view-controller tree (children + presented + the
+/// navigation stack's view controllers) from `vc` and look for
+/// the concrete detail types. Returns @"album" when only an album
+/// detail type is present, @"playlist" when only a playlist detail
+/// type is present, nil otherwise. Also collects shortened VC
+/// class names into `vcNames` (capped) for the log. The
+/// NavigationStack content is type-erased to AnyView, so the
+/// detail type often does NOT appear here — the log shows that.
+- (NSString *)vinylDetailTypeInViewControllerTree:(UIViewController *)vc
+                                          vcNames:(NSMutableOrderedSet<NSString *> *)vcNames {
+    if (!vc) return nil;
+    BOOL album = NO, playlist = NO;
+    NSMutableArray<UIViewController *> *stack = [NSMutableArray arrayWithObject:vc];
+    NSMutableSet<UIViewController *> *seen = [NSMutableSet set];
+    NSInteger remaining = 200;
+    while (stack.count && remaining > 0) {
+        UIViewController *c = stack.lastObject;
+        [stack removeLastObject];
+        if (!c || [seen containsObject:c]) continue;
+        [seen addObject:c];
+        remaining--;
+        NSString *lower = [NSStringFromClass([c class]) lowercaseString];
+        if ([lower containsString:@"albumdetail"]) album = YES;
+        if ([lower containsString:@"playlistdetail"]) playlist = YES;
+        if (vcNames.count < 12) [vcNames addObject:CodaShortClassName([c class])];
+        for (UIViewController *child in c.childViewControllers) [stack addObject:child];
+        if (c.presentedViewController) [stack addObject:c.presentedViewController];
+        if ([c isKindOfClass:[UINavigationController class]]) {
+            for (UIViewController *v in [(UINavigationController *)c viewControllers]) [stack addObject:v];
+        }
+    }
+    if (album && !playlist) return @"album";
+    if (playlist && !album) return @"playlist";
+    return nil;
+}
+
 /// Bounded hierarchy walk for detection. Finds the largest
-/// Cover Flow view and records album/playlist class-name evidence
+/// Cover Flow host and records the specific detail-type evidence
 /// plus a sample of distinct class names (for the log). Never
 /// descends into the plugin's own views.
 - (void)vinylWalkView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
             coverflow:(UIView **)outCF coverflowArea:(CGFloat *)outArea
-             hasAlbum:(BOOL *)hasAlbum hasPlaylist:(BOOL *)hasPlaylist
+         coverflowHow:(NSString **)outHow
+       hasAlbumDetail:(BOOL *)hasAlbumDetail hasPlaylistDetail:(BOOL *)hasPlaylistDetail
            classNames:(NSMutableOrderedSet<NSString *> *)classNames {
     if (!view || depth > 14 || *remaining <= 0) return;
     if (view == self.vinylHost || view == self.barHost) return;
@@ -7820,22 +7950,37 @@ static void collectAccessibleElementsInView(UIView *view,
     (*remaining)--;
     NSString *name = NSStringFromClass([view class]);
     NSString *lower = [name lowercaseString];
-    if ([lower containsString:@"coverflow"] && view.window &&
-        view.bounds.size.width >= 100 && view.bounds.size.height >= 80) {
-        CGFloat area = view.bounds.size.width * view.bounds.size.height;
-        if (area > *outArea) {
-            *outArea = area;
-            *outCF = view;
+    // Carousel host: a UIView class never contains "CoverFlow"
+    // (CoverFlowFlipHost is a plain UIView hosting CALayers), so
+    // the card layer in the view's layer subtree is the signal.
+    // The class-name check is kept only for a future version that
+    // names a UIView with CoverFlow.
+    if (view.window && view.bounds.size.width >= 100 && view.bounds.size.height >= 80) {
+        BOOL isCF = NO;
+        NSString *how = nil;
+        if ([lower containsString:@"coverflow"]) { isCF = YES; how = @"classname"; }
+        else if ([self vinylLayerHasCoverFlowCard:view.layer depth:2]) { isCF = YES; how = @"layer"; }
+        if (isCF) {
+            CGFloat area = view.bounds.size.width * view.bounds.size.height;
+            if (area > *outArea) {
+                *outArea = area;
+                *outCF = view;
+                if (outHow) *outHow = how;
+            }
         }
     }
-    if ([lower containsString:@"album"]) *hasAlbum = YES;
-    if ([lower containsString:@"playlist"]) *hasPlaylist = YES;
+    // Specific detail types only — the generic "album"/"playlist"
+    // substring misfires on the shared PlaylistInlineSearchField,
+    // which is present on album pages too.
+    if ([lower containsString:@"albumdetail"]) *hasAlbumDetail = YES;
+    if ([lower containsString:@"playlistdetail"]) *hasPlaylistDetail = YES;
     if (classNames.count < 40) [classNames addObject:name];
     for (UIView *sub in view.subviews) {
         if (*remaining <= 0) return;
         [self vinylWalkView:sub depth:depth + 1 remaining:remaining
                   coverflow:outCF coverflowArea:outArea
-                   hasAlbum:hasAlbum hasPlaylist:hasPlaylist
+               coverflowHow:outHow
+             hasAlbumDetail:hasAlbumDetail hasPlaylistDetail:hasPlaylistDetail
                  classNames:classNames];
     }
 }
@@ -7914,12 +8059,14 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     UIView *cfView = nil;
     CGFloat cfArea = 0;
-    BOOL hasAlbum = NO, hasPlaylist = NO;
+    NSString *cfHow = nil;
+    BOOL hasAlbumDetail = NO, hasPlaylistDetail = NO;
     NSMutableOrderedSet<NSString *> *classNames = [NSMutableOrderedSet orderedSet];
     NSInteger remaining = 1500;
     [self vinylWalkView:top.view depth:0 remaining:&remaining
               coverflow:&cfView coverflowArea:&cfArea
-               hasAlbum:&hasAlbum hasPlaylist:&hasPlaylist
+           coverflowHow:&cfHow
+         hasAlbumDetail:&hasAlbumDetail hasPlaylistDetail:&hasPlaylistDetail
              classNames:classNames];
     if (!cfView) {
         [self diagLog:@"VINYL reposition CF lost — hidden"];
