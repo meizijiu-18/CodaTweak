@@ -30,7 +30,7 @@ jobs:
             -fobjc-arc -O2 \
             -o CodaTweak.dylib src/CodaTweak.m \
             -framework UIKit -framework Foundation \
-            -framework CoreGraphics \
+            -framework CoreGraphics -framework QuartzCore \
             -framework MediaPlayer -framework AVFoundation
           file CodaTweak.dylib
           otool -L CodaTweak.dylib
