@@ -993,6 +993,31 @@ static const char * const kPlayerServiceRefreshSymbol = "_$s8CodaCore13PlayerSer
 /// (beta1 0x1004f8f50, beta3 0x1005d014c).
 static const char * const kPlayerServiceMetadataSymbol = "_$s8CodaCore13PlayerServiceCMa";
 
+/// TRACE BUILD (v1.27 trace): PlayerService.showNowPlaying getter.
+/// READ-ONLY use — the sampler (traceShowNowPlayingTick) calls it
+/// to log the moment the flag flips false->true when the native
+/// mini player is tapped in original style. The name was verified
+/// against the beta3 binary's symbol table
+/// (_$s8CodaCore13PlayerServiceC14showNowPlayingSbvg); "showNowPlaying"
+/// is 14 chars, hence the 14 prefix. There is no setter symbol
+/// (verified by full LC_SYMTAB parse of beta1 and beta3) — this
+/// build only ever READS it, never writes.
+static const char * const kPlayerServiceShowNowPlayingSymbol = "_$s8CodaCore13PlayerServiceC14showNowPlayingSbvg";
+
+/// TRACE BUILD: the Safari tap chain's accessibility-activation step
+/// is DISABLED on purpose. It is the "tap insurance" that makes the
+/// Safari tap work on the owner's phone (iOS 27.3 beta1, title-match,
+/// fix #5). With it off, her phone goes through the same failing
+/// tap path as the 26.4 / 27.0.1 phones, so a later replay/fix
+/// success on her phone proves the NEW mechanism (not the
+/// accessibility insurance). Only the tap chain's accessibility
+/// activation is gated (openNowPlayingViaWidestAccessoryButton,
+/// activateAccessoryViaAccessibility:, and route 4 in
+/// openNowPlayingAtPoint:). Playback accessibility
+/// (activateAccessoryButtonForAction:) and the direct PlayerService
+/// calls are untouched. Set NO to restore fix-5 behaviour.
+static const BOOL kTraceDisableTapAccessibility = YES;
+
 // Build-15 fallback VM addresses (image base 0x100000000), verified
 // from the Mach-O symtab and disassembly (see ANALYSIS.md). ONLY valid
 // for official 0.1.6-beta1 build 15 — they are used ONLY when the
@@ -1005,6 +1030,7 @@ static const uintptr_t kPlayerPreviousVMAddr       = 0x1004b1fa0ULL;
 static const uintptr_t kPlayerAdvanceNextVMAddr    = 0x1004c271cULL; // advanceToNext(userInitiated:)
 static const uintptr_t kPlayerServiceMetadataVMAddr = 0x1004f8f50ULL; // metadata accessor (Ma), build 15 only
 static const uintptr_t kPlayerRefreshVMAddr          = 0x1004dddd4ULL; // refreshPlaybackPresentation, build 15 only (v1.27 fix #4)
+static const uintptr_t kPlayerShowNowPlayingVMAddr   = 0x1004b66b4ULL; // showNowPlaying getter, build 15 only (TRACE BUILD, read-only)
 
 // Build-18 fallback VM addresses (image base 0x100000000), verified
 // from the official 0.1.6-beta3 Mach-O symtab (see BETA3_ANALYSIS.md;
@@ -1023,6 +1049,7 @@ static const uintptr_t kPlayerTogglePlayPauseVMAddr18 = 0x100572db4ULL;
 static const uintptr_t kPlayerPreviousVMAddr18 = 0x100573eecULL;
 static const uintptr_t kPlayerAdvanceNextVMAddr18 = 0x100588438ULL;
 static const uintptr_t kPlayerServiceMetadataVMAddr18 = 0x1005d014cULL;
+static const uintptr_t kPlayerShowNowPlayingVMAddr18 = 0x100579190ULL; // showNowPlaying getter, build 18 only (TRACE BUILD, read-only)
 
 // Geometry, measured from Apple Music's collapsed bar (beta2, build 23).
 static const CGFloat kBarHeight = 49.0;          // middle capsule height
@@ -1093,6 +1120,11 @@ static uintptr_t gPlayerMetadataAccessorAddr = 0;
 /// the reveal proceeds to the 0.15s retry as before.
 static uintptr_t gPlayerRefreshAddr = 0;
 static BOOL gPlayerRefreshResolved = NO;
+
+/// TRACE BUILD: showNowPlaying getter, resolved independently like
+/// refresh — a failure here never gates the direct playback path.
+static uintptr_t gPlayerShowNowPlayingAddr = 0;
+static BOOL gPlayerShowNowPlayingResolved = NO;
 
 /// v19: stale-rate guard state for the capsule play/pause icon.
 /// MPNowPlayingInfoCenter can hold the PREVIOUS session's info
@@ -1493,9 +1525,24 @@ __asm__(
     "  blr x16\n"
     "  ldp x20, x30, [sp], #16\n"
     "  ret\n"
+    ".globl _CodaSwiftCallBoolRet\n"
+    ".private_extern _CodaSwiftCallBoolRet\n"
+    "_CodaSwiftCallBoolRet:\n"       // x0 = fn, x1 = self; returns Bool in x0
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n"
+    "  mov x20, x1\n"
+    "  mov x0, #0\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n"
+    "  ret\n"
 );
 extern void CodaSwiftCallVoid(uintptr_t fn, id self);
 extern void CodaSwiftCallBool(uintptr_t fn, id self, BOOL arg);
+/// TRACE BUILD: same shuffle, but returns the callee's Bool (x0 is
+/// left untouched by the restore). Used ONLY to READ the
+/// showNowPlaying getter — a Swift property getter takes self in
+/// x20 and no explicit argument, and returns its Bool in x0.
+extern BOOL CodaSwiftCallBoolRet(uintptr_t fn, id self);
 
 /// Is this pointer really a PlayerService instance? (v1.27 crash
 /// fix #2, second layer.) The pointer comes from the shared
@@ -1540,6 +1587,18 @@ static void CodaPlayerCallBool(uintptr_t runtimeAddr, id svc, BOOL arg) {
     CodaSwiftCallBool(runtimeAddr, svc, arg);
 }
 
+/// TRACE BUILD: read PlayerService.showNowPlaying through the
+/// Bool-returning trampoline, after the same singleton validation
+/// as the other direct calls. Returns NO when the singleton is
+/// unavailable or unverified — the sampler treats that as "no
+/// sample", never as a flip. Read-only; a @Published getter has
+/// no side effect.
+static BOOL CodaPlayerShowNowPlaying(uintptr_t runtimeAddr, id svc) {
+    if (!svc || runtimeAddr == 0) return NO;
+    if (!CodaIsValidPlayerService(svc)) return NO;
+    return CodaSwiftCallBoolRet(runtimeAddr, svc);
+}
+
 /// Resolve refreshPlaybackPresentation's runtime address, once.
 /// (v1.27 fix #4.) Runtime symbol lookup first — the mangled name
 /// has no file hash, so it is identical on beta1 and beta3.
@@ -1562,6 +1621,32 @@ static uintptr_t CodaResolveRefreshAddress(void) {
     }
     if (addr && CodaAddressIsInTextSegment(addr)) gPlayerRefreshAddr = addr;
     return gPlayerRefreshAddr;
+}
+
+/// TRACE BUILD: resolve the showNowPlaying getter's runtime address,
+/// once. Same pattern as CodaResolveRefreshAddress — symbol lookup
+/// first (the mangled name has no file hash), build-15 / build-18
+/// hard-coded addresses only when the running build really is that
+/// build, and only inside the __TEXT segment. 0 = could not resolve
+/// (the sampler then stays silent). Deliberately separate from
+/// CodaResolvePlayerAddresses so a failure here never gates the
+/// three direct playback calls, and vice versa. READ-ONLY: the
+/// getter is only ever called to sample the flag, never to change it.
+static uintptr_t CodaResolveShowNowPlayingAddress(void) {
+    if (gPlayerShowNowPlayingResolved) return gPlayerShowNowPlayingAddr;
+    gPlayerShowNowPlayingResolved = YES;
+    uintptr_t addr = CodaLookupSymbolInMainBinary(kPlayerServiceShowNowPlayingSymbol);
+    if (!addr) {
+        NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
+        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
+        if ([version isEqualToString:kCodaBundleVersion] && kPlayerShowNowPlayingVMAddr != 0) {
+            addr = kPlayerShowNowPlayingVMAddr + slide;
+        } else if ([version isEqualToString:@"18"] && kPlayerShowNowPlayingVMAddr18 != 0) {
+            addr = kPlayerShowNowPlayingVMAddr18 + slide;
+        }
+    }
+    if (addr && CodaAddressIsInTextSegment(addr)) gPlayerShowNowPlayingAddr = addr;
+    return gPlayerShowNowPlayingAddr;
 }
 
 #pragma mark - iOS 26 tab-bar hiding (runtime, no compile-time reference)
@@ -1896,6 +1981,14 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
 @property (nonatomic, strong) NSTimer *settingsEntryTimer; // polls for the Settings page
+// TRACE BUILD (v1.27 trace): the showNowPlaying sampler. 0.25s
+// timer, started only while the diagnostic log is ON (see
+// setDiagLogEnabled:), stopped when it is turned off. The tick
+// reads the flag and logs only flips (plus one baseline line),
+// so a quiet run logs nothing.
+@property (nonatomic, strong) NSTimer *traceShowNowPlayingTimer;
+@property (nonatomic, assign) BOOL traceShowNowPlayingKnown;
+@property (nonatomic, assign) BOOL traceLastShowNowPlaying;
 // v23: TWO-finger long-press entry (a UILongPressGestureRecognizer
 // with numberOfTouchesRequired = 2, ~0.6s). This is NOT the v9
 // single-finger long-press (capsule / native tab bar) that the user
@@ -1996,6 +2089,12 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc;
 - (void)writeAccessoryBreadcrumb:(UIView *)view;
 - (void)setDiagLogEnabled:(BOOL)enabled;
+// TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
+// and run the report-only symbol scan once. Additive only.
+- (void)traceStart;
+- (void)traceStop;
+- (void)traceShowNowPlayingTick;
+- (void)traceRunSymbolScanOnce;
 - (void)foregroundAutoTapCurrentTab;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
 - (BOOL)isPortraitInterface;
@@ -2746,10 +2845,15 @@ static NSString *CodaShortClassName(Class cls) {
 /// (settings page). Manual setter so the value survives restarts.
 /// Assigns the ivar directly — self.diagLogEnabled here would
 /// recurse into this very setter.
+/// TRACE BUILD: the diagnostic switch also starts/stops the trace
+/// (showNowPlaying sampler + one-time symbol scan) — the trace
+/// only ever runs while the log is ON.
 - (void)setDiagLogEnabled:(BOOL)enabled {
     _diagLogEnabled = enabled;
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDiagLogEnabledDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
+    if (enabled) [self traceStart];
+    else [self traceStop];
 }
 
 /// The main VERTICAL scroll view of the currently selected tab —
@@ -4313,6 +4417,139 @@ static NSString *CodaShortClassName(Class cls) {
     }];
 }
 
+#pragma mark - TRACE BUILD (v1.27 trace): native-tap mechanism trace
+
+/// Start the trace: run the report-only symbol scan once and start
+/// the showNowPlaying sampler. Called when the diagnostic log is
+/// turned ON (and at install when it is already ON). Main thread
+/// only — diagLog: drops off-thread calls, and the timer must live
+/// on the main run loop; an off-thread call is re-dispatched.
+- (void)traceStart {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self traceStart]; });
+        return;
+    }
+    [self traceRunSymbolScanOnce];
+    if (self.traceShowNowPlayingTimer) return;
+    __weak typeof(self) weakSelf = self;
+    self.traceShowNowPlayingTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
+                                                                    repeats:YES
+                                                                      block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { [timer invalidate]; return; }
+        [strongSelf traceShowNowPlayingTick];
+    }];
+}
+
+/// Stop the trace sampler. The symbol scan is once-per-launch, so
+/// there is nothing to undo for it. Timer invalidation must happen
+/// on the timer's (main) run loop.
+- (void)traceStop {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self traceStop]; });
+        return;
+    }
+    [self.traceShowNowPlayingTimer invalidate];
+    self.traceShowNowPlayingTimer = nil;
+}
+
+/// One sampler tick: read PlayerService.showNowPlaying (getter only,
+/// same singleton validation + trampoline as the direct calls) and
+/// log only the baseline and flips. Silent when the singleton is
+/// not ready or the direct path is unavailable — no spam, and no
+/// fake baseline from an unread sample.
+- (void)traceShowNowPlayingTick {
+    if (!self.diagLogEnabled) return;
+    if (!CodaResolvePlayerAddresses()) return;
+    uintptr_t addr = CodaResolveShowNowPlayingAddress();
+    if (!addr) return;
+    id svc = CodaPlayerServiceInstance();
+    if (!svc || !CodaIsValidPlayerService(svc)) return;
+    BOOL v = CodaPlayerShowNowPlaying(addr, svc);
+    if (!self.traceShowNowPlayingKnown) {
+        self.traceShowNowPlayingKnown = YES;
+        self.traceLastShowNowPlaying = v;
+        [self diagLog:@"TRACE showNowPlaying init=%d", (int)v];
+        return;
+    }
+    if (v != self.traceLastShowNowPlaying) {
+        [self diagLog:@"TRACE showNowPlaying %d->%d", (int)self.traceLastShowNowPlaying, (int)v];
+        self.traceLastShowNowPlaying = v;
+    }
+}
+
+/// Report-only symbol scan (once per launch): walk the Coda binary's
+/// symbol table and log what exists around Now Playing — the
+/// showNowPlaying getter address, the methods on NowPlayingManager,
+/// any standalone method on IOSNowPlayingPresentation, and any
+/// present/show/open method mentioning NowPlaying. NOTHING is
+/// called here; this only reports so the next step (a replay) knows
+/// what exists. The giant SwiftUI ModifiedContent wrappers are
+/// skipped — they are view-type metadata, not callable methods.
+/// Output is bounded to four log lines.
+- (void)traceRunSymbolScanOnce {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    const struct nlist_64 *symbols = NULL;
+    const char *strings = NULL;
+    uint32_t count = 0, strsize = 0;
+    uintptr_t slide = 0;
+    if (!CodaMainBinarySymtab(&symbols, &strings, &count, &strsize, &slide)) {
+        [self diagLog:@"TRACE symbols symtab unavailable"];
+        return;
+    }
+    uintptr_t getter = CodaResolveShowNowPlayingAddress();
+    [self diagLog:@"TRACE symbols showNowPlaying getter=%@",
+        getter ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)getter] : @"MISSING"];
+    NSMutableArray<NSString *> *managerMethods = [NSMutableArray array];
+    NSMutableArray<NSString *> *presentationStandalone = [NSMutableArray array];
+    NSMutableArray<NSString *> *presentShowOpen = [NSMutableArray array];
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &symbols[i];
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue;
+        const char *symName = strings + nl->n_un.n_strx;
+        NSString *name = [NSString stringWithUTF8String:symName];
+        if (!name) continue;
+        BOOL isWrapper = [name containsString:@"ModifiedContent"];
+        if ([name containsString:@"NowPlayingManager"] && !isWrapper) {
+            if (managerMethods.count < 8) {
+                NSRange r = [name rangeOfString:@"NowPlayingManagerC"];
+                NSString *tail = (r.location != NSNotFound) ? [name substringFromIndex:r.location + r.length] : name;
+                if (tail.length > 48) tail = [tail substringFromIndex:tail.length - 48];
+                [managerMethods addObject:tail];
+            }
+        }
+        if ([name containsString:@"IOSNowPlayingPresentation"] && !isWrapper) {
+            if (presentationStandalone.count < 8) {
+                NSString *tail = name;
+                if (tail.length > 48) tail = [tail substringFromIndex:tail.length - 48];
+                [presentationStandalone addObject:tail];
+            }
+        }
+        if ([name containsString:@"NowPlaying"] && !isWrapper) {
+            NSString *lower = [name lowercaseString];
+            if ([lower containsString:@"present"] || [lower containsString:@"show"] || [lower containsString:@"open"]) {
+                if (presentShowOpen.count < 6) {
+                    NSString *tail = name;
+                    if (tail.length > 48) tail = [tail substringFromIndex:tail.length - 48];
+                    [presentShowOpen addObject:tail];
+                }
+            }
+        }
+    }
+    [self diagLog:@"TRACE symbols NowPlayingManager methods=%lu [%@]",
+        (unsigned long)managerMethods.count,
+        managerMethods.count ? [managerMethods componentsJoinedByString:@", "] : @"-"];
+    [self diagLog:@"TRACE symbols IOSNowPlayingPresentation standalone=%lu [%@]",
+        (unsigned long)presentationStandalone.count,
+        presentationStandalone.count ? [presentationStandalone componentsJoinedByString:@", "] : @"-"];
+    [self diagLog:@"TRACE symbols present/show/open NowPlaying=%lu [%@]",
+        (unsigned long)presentShowOpen.count,
+        presentShowOpen.count ? [presentShowOpen componentsJoinedByString:@", "] : @"-"];
+}
+
 /// v15 nav-bar fallback (see refreshSettingsEntryButton): the
 /// controller path is the main entry, but on beta3 the Settings
 /// page's NavigationStack can be hosted in a way the controller
@@ -5418,10 +5655,17 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     else if ([self openNowPlayingViaTapGesture]) route = @"route2";
     else if ([self openNowPlayingViaWidestAccessoryButton]) route = @"route3";
     else {
-        id target = [self findNowPlayingTrackElement];
-        if (target && [target respondsToSelector:@selector(accessibilityActivate)]) {
-            [target accessibilityActivate];
-            route = @"route4";
+        // TRACE BUILD: the tap chain's accessibility step is disabled
+        // (kTraceDisableTapAccessibility) — do not find/activate the
+        // track element (route 4, title-match).
+        if (kTraceDisableTapAccessibility) {
+            [self diagLog:@"TAP acc route disabled (trace build)"];
+        } else {
+            id target = [self findNowPlayingTrackElement];
+            if (target && [target respondsToSelector:@selector(accessibilityActivate)]) {
+                [target accessibilityActivate];
+                route = @"route4";
+            }
         }
     }
     if (route) {
@@ -6201,6 +6445,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// the widest to be clearly wider than the runner-up, so a
 /// 3-button accessory (prev/play/next only) never misfires.
 - (BOOL)openNowPlayingViaWidestAccessoryButton {
+    // TRACE BUILD: the tap chain's accessibility step is disabled
+    // (kTraceDisableTapAccessibility) — see the constant. Log and
+    // do nothing; the other tap routes still run.
+    if (kTraceDisableTapAccessibility) {
+        [self diagLog:@"TAP acc route disabled (trace build)"];
+        return NO;
+    }
     NSArray<id> *buttons = [self accessoryButtonsSorted];
     if (buttons.count < 2) return NO;
     id widest = nil;
@@ -6350,6 +6601,15 @@ static void collectAccessibleElementsInView(UIView *view,
 /// ~36pt, so a tap can never start playback or change tracks
 /// through this route. Logs the outcome either way.
 - (BOOL)activateAccessoryViaAccessibility:(UIView *)accessory inWindow:(UIWindow *)window {
+    // TRACE BUILD: the tap chain's accessibility step is disabled
+    // (kTraceDisableTapAccessibility) — see the constant. Log and
+    // do nothing; the other tap routes still run. This does NOT
+    // affect playback accessibility (activateAccessoryButtonForAction:),
+    // which is a different method and is untouched.
+    if (kTraceDisableTapAccessibility) {
+        [self diagLog:@"TAP acc route disabled (trace build)"];
+        return NO;
+    }
     if (!accessory || !window) return NO;
     CGRect accFrame = [accessory convertRect:accessory.bounds toView:window];
     if (accessory.isAccessibilityElement &&
@@ -6776,6 +7036,10 @@ static void collectAccessibleElementsInView(UIView *view,
 @interface UIViewController (CodaTweakAppear)
 - (void)codaTweak_viewDidAppear:(BOOL)animated;
 - (void)codaTweak_viewWillAppear:(BOOL)animated;
+// TRACE BUILD: log every modal presentation (what is presented, from
+// what, animated or not) so the native mini-player tap's mechanism
+// is visible in the diagnostic log.
+- (void)codaTweak_presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion;
 @end
 
 @implementation UIViewController (CodaTweakAppear)
@@ -6812,6 +7076,44 @@ static void collectAccessibleElementsInView(UIView *view,
     [[CodaTweakManager sharedManager] nowPlayingDismissalWillBeginFromViewController:self];
 }
 
+/// TRACE BUILD: log the presentation, then call the original (which
+/// this selector holds after the exchange). The log only reads
+/// class names — it never retains, blocks, or alters the
+/// presentation, and the completion block is passed through
+/// untouched. Main thread only (presentViewController: is always
+/// main); diagLog: drops off-thread calls anyway.
+- (void)codaTweak_presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
+    [self codaTweak_presentViewController:viewControllerToPresent animated:flag completion:completion];
+    [[CodaTweakManager sharedManager] diagLog:@"TRACE present %@ from %@ animated=%d",
+        CodaShortClassName([viewControllerToPresent class]),
+        CodaShortClassName([self class]), (int)flag];
+}
+
+@end
+
+/// TRACE BUILD: log UITabBarController selected-index changes
+/// (tab switches around the native tap). Same exchange pattern as
+/// the viewDidAppear swizzle. The old index is read before the
+/// original runs; the log fires only on a real change. Base-class
+/// exchange — if Coda's tab bar controller is a subclass that
+/// overrides setSelectedIndex: without calling super, its switches
+/// will not be logged (a noted limitation, not fixed by guessing).
+@interface UITabBarController (CodaTweakTraceTabs)
+- (void)codaTweak_setSelectedIndex:(NSInteger)selectedIndex;
+@end
+
+@implementation UITabBarController (CodaTweakTraceTabs)
+
+- (void)codaTweak_setSelectedIndex:(NSInteger)selectedIndex {
+    NSInteger old = self.selectedIndex;
+    // After the exchange, this selector holds the ORIGINAL implementation.
+    [self codaTweak_setSelectedIndex:selectedIndex];
+    if (old != selectedIndex) {
+        [[CodaTweakManager sharedManager] diagLog:@"TRACE tabs selectedIndex %ld->%ld",
+            (long)old, (long)selectedIndex];
+    }
+}
+
 @end
 
 /// Exchange UIViewController.viewDidAppear: with the category method
@@ -6841,6 +7143,39 @@ static void CodaInstallViewWillAppearSwizzle(void) {
         Class cls = [UIViewController class];
         Method orig = class_getInstanceMethod(cls, @selector(viewWillAppear:));
         Method replacement = class_getInstanceMethod(cls, @selector(codaTweak_viewWillAppear:));
+        if (orig && replacement) {
+            method_exchangeImplementations(orig, replacement);
+        }
+    });
+}
+
+/// TRACE BUILD: exchange UIViewController.presentViewController:
+/// animated:completion: with the category method above (once).
+/// Same pattern as the viewDidAppear swizzle. The replacement
+/// only logs (presented / presenting class + animated) and then
+/// calls the original — it never blocks, alters, or retains
+/// anything, and the completion block passes through untouched.
+static void CodaInstallPresentViewControllerSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UIViewController class];
+        Method orig = class_getInstanceMethod(cls, @selector(presentViewController:animated:completion:));
+        Method replacement = class_getInstanceMethod(cls, @selector(codaTweak_presentViewController:animated:completion:));
+        if (orig && replacement) {
+            method_exchangeImplementations(orig, replacement);
+        }
+    });
+}
+
+/// TRACE BUILD: same exchange for UITabBarController.
+/// setSelectedIndex: — logs tab changes around the native tap.
+/// Base-class exchange (see the category note for the limitation).
+static void CodaInstallSelectedIndexSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UITabBarController class];
+        Method orig = class_getInstanceMethod(cls, @selector(setSelectedIndex:));
+        Method replacement = class_getInstanceMethod(cls, @selector(codaTweak_setSelectedIndex:));
         if (orig && replacement) {
             method_exchangeImplementations(orig, replacement);
         }
@@ -6912,6 +7247,13 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             // v11: viewWillAppear swizzle — the Now Playing
             // dismissal shrink-back transition trigger.
             CodaInstallViewWillAppearSwizzle();
+            // TRACE BUILD: log modal presentations + tab changes.
+            CodaInstallPresentViewControllerSwizzle();
+            CodaInstallSelectedIndexSwizzle();
+            // TRACE BUILD: start the trace now if the diagnostic
+            // log was already ON (it persists across launches);
+            // otherwise traceStart runs when the switch is flipped.
+            if (manager.diagLogEnabled) [manager traceStart];
             [manager startInstallRetryTimer];
             [manager installIfNeeded];
             // Poll for the Settings page so its nav bar gets the
