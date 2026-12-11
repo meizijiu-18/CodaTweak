@@ -37,14 +37,17 @@
 //  touched: detection is best-effort and FAILS CLOSED — when it
 //  cannot tell album from playlist it shows nothing and logs the
 //  evidence (VINYL detect) so the next round can refine it. The
-//  PRIMARY signal is the search bar placeholder: an album page
-//  says "在专辑中搜索", a playlist page says "在歌单中搜索"
-//  (read from UISearchBar/UITextField placeholder, or the prompt
-//  label SwiftUI renders). It is read live in landscape when the
-//  field is still in the hierarchy, and remembered from portrait
-//  (where the bar is visible) for the rotation; Cover Flow
-//  presence + class-name "Album"/"Playlist" evidence + same-cover
-//  image-hash evidence are only the fallback. 横屏底栏不要动: the
+//  PRIMARY signal is the track list: every track row shows an
+//  "Artist - Album" subtitle, so all visible subtitles identical
+//  means an album page, any differ means a playlist page — a
+//  direct text comparison, no image hashing. The internal detail
+//  type (Destination .album vs .playlist) is only a logged probe
+//  (the NavigationStack erases it to AnyView at runtime, so it is
+//  usually empty); the search placeholder / accessibility prompt /
+//  search-field representable properties are secondary, and the
+//  page type read in portrait is remembered for the rotation.
+//  Cover Flow presence is the placement gate (it supplies the
+//  frame), not the classification. 横屏底栏不要动: the
 //  vinyl overlay ends above the native tab bar and never hides,
 //  moves or restyles it; landscape still tears the portrait bar
 //  down exactly as before.
@@ -2087,6 +2090,10 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, copy) NSString *vinylRememberedKind;
 @property (nonatomic, weak) UIViewController *vinylRememberedTopVC;
 @property (nonatomic, strong) NSDate *vinylRememberedTime;
+// v2.0 (diagnostic): the page the hierarchy dump was last logged
+// for, so the dump (once per page) does not flood the 120-line
+// ring when detection retries every 5s on the same page.
+@property (nonatomic, weak) UIViewController *vinylLastDumpTopVC;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
@@ -2240,11 +2247,19 @@ static NSString *CodaShortClassName(Class cls) {
 - (CGRect)vinylClampFrame:(CGRect)frame inWindow:(UIWindow *)window;
 - (BOOL)vinylDetectAlbumPageInWindow:(UIWindow *)window coverflowFrame:(CGRect *)outFrame;
 - (void)vinylRememberPageTypeFromPortrait;
-- (NSString *)vinylSearchPlaceholderKindInView:(UIView *)view placeholderText:(NSString **)outText
-                                   labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts;
-- (void)vinylFindPlaceholderInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
-                              kind:(NSString **)outKind text:(NSString **)outText
-                        labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts;
+- (void)vinylCollectPageTextsInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                         labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts
+                          subtitles:(NSMutableArray<NSString *> *)subtitles
+                             phKind:(NSString **)outPhKind phText:(NSString **)outPhText
+                           a11yKind:(NSString **)outA11yKind a11yText:(NSString **)outA11yText
+                            repKind:(NSString **)outRepKind repText:(NSString **)outRepText
+                          logDetail:(BOOL)logDetail;
+- (NSString *)vinylTrackListKindFromSubtitles:(NSArray<NSString *> *)subtitles
+                                  albumParts:(NSMutableOrderedSet<NSString *> *)albumParts;
+- (void)vinylProbeRepresentableInView:(UIView *)view kind:(NSString **)outKind text:(NSString **)outText logDetail:(BOOL)logDetail;
+- (void)vinylDumpHierarchyInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                           entries:(NSMutableArray<NSString *> *)entries;
+- (void)vinylLogDumpEntries:(NSArray<NSString *> *)entries;
 - (BOOL)vinylLayerHasCoverFlowCard:(CALayer *)layer depth:(NSInteger)depth;
 - (NSString *)vinylDetailTypeInViewControllerTree:(UIViewController *)vc
                                           vcNames:(NSMutableOrderedSet<NSString *> *)vcNames;
@@ -2253,9 +2268,6 @@ static NSString *CodaShortClassName(Class cls) {
          coverflowHow:(NSString **)outHow
        hasAlbumDetail:(BOOL *)hasAlbumDetail hasPlaylistDetail:(BOOL *)hasPlaylistDetail
            classNames:(NSMutableOrderedSet<NSString *> *)classNames;
-- (void)vinylCollectImageHashesInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
-                               hashes:(NSMutableSet<NSString *> *)hashes imageCount:(NSInteger *)imageCount;
-- (NSString *)vinylHashForImage:(UIImage *)image;
 - (UIColor *)vinylAverageColorOfImage:(UIImage *)image;
 - (void)vinylRepositionToCurrentCoverFlowInWindow:(UIWindow *)window;
 - (void)vinylBuildHostInWindow:(UIWindow *)window frame:(CGRect)frame;
@@ -7634,34 +7646,33 @@ static void collectAccessibleElementsInView(UIView *view,
 /// FAILS CLOSED: when the evidence cannot tell album from playlist
 /// it returns NO and logs everything collected, so the user's test
 /// log can refine the next round. Evidence, in order:
-///  0. INTERNAL page type — the concrete detail types
+///  0. TRACK LIST (primary) — every track row shows an
+///     "Artist - Album" subtitle; all visible subtitles identical
+///     means an album page, any differ means a playlist page.
+///     A playlist whose tracks all share one artist + album can
+///     still vote album — logged, so it can be told apart later.
+///  1. INTERNAL page type — the concrete detail types
 ///     (CodaCore.AlbumDetailView / PlaylistDetailView, and the
 ///     AlbumDetail / PlaylistDetail data they carry). This is how
 ///     Coda itself distinguishes the pages (Destination .album
-///     vs .playlist); the search placeholder is only the string
-///     those pages pass to the search field. Read from the view
-///     hierarchy and the view-controller tree. NOTE: the
-///     NavigationStack content is type-erased to AnyView, so the
-///     detail type often does NOT appear here — the log shows
-///     that, and the decision falls through. The generic
+///     vs .playlist). Read from the view hierarchy and the
+///     view-controller tree. NOTE: the NavigationStack content is
+///     type-erased to AnyView, so the detail type often does NOT
+///     appear here — the log shows that. The generic
 ///     "album"/"playlist" substring is NOT used: the shared
 ///     PlaylistInlineSearchField is present on album pages too.
-///  1. A Cover Flow host must exist (it also supplies the frame
+///  2. The search placeholder, live ("在专辑中搜索" vs
+///     "在歌单中搜索"), the accessibility prompt, or the
+///     search-field representable's own prompt property; or the
+///     value remembered from portrait.
+///  3. A Cover Flow host must exist (it also supplies the frame
 ///     the overlay is placed in). The carousel is drawn by Core
 ///     Animation — CoverFlowFlipHost is a plain UIView hosting
 ///     CALayers — so a UIView class never contains "CoverFlow";
 ///     the host is found by the CoverFlowCardLayer in its layer
 ///     subtree (at most 2 levels: host layer -> flip.root ->
 ///     card). Album and playlist pages both have one; other pages
-///     do not.
-///  2. The search placeholder, live ("在专辑中搜索" vs
-///     "在歌单中搜索"), or the value remembered from portrait.
-///  3. Cover images: every track in an album shares one cover, so
-///     if the carousel's image views hold >= 2 images with exactly
-///     ONE distinct 8x8 hash, that votes album; >= 2 distinct
-///     hashes votes playlist (different covers per track).
-/// A playlist whose tracks all share one cover can still vote
-/// album on evidence 3 — logged, so it can be told apart later.
+///     do not. (Placement gate, not classification.)
 - (BOOL)vinylDetectAlbumPageInWindow:(UIWindow *)window coverflowFrame:(CGRect *)outFrame {
     UIViewController *top = [self vinylTopViewController];
     NSString *topClass = top ? CodaShortClassName([top class]) : @"-";
@@ -7676,13 +7687,35 @@ static void collectAccessibleElementsInView(UIView *view,
     // finds nothing — the log shows that.)
     NSMutableOrderedSet<NSString *> *vcNames = [NSMutableOrderedSet orderedSet];
     NSString *vcKind = [self vinylDetailTypeInViewControllerTree:top vcNames:vcNames];
-    // Search placeholder, live, plus every label text found (so
-    // the log shows what the search field actually renders).
-    NSString *phText = nil;
+    // All readable text on the page, in one walk: every label text
+    // (UILabel.text AND attributedText.string — SwiftUI may set
+    // only the latter, which is why the old reader found nothing),
+    // the track-row "Artist - Album" subtitles (the PRIMARY
+    // signal), the search placeholder (live), and the accessibility
+    // prompt. The representable probe reads the search field's own
+    // prompt property defensively. Depth 20 / budget 3000 so the
+    // walk reaches the deep track rows (the old 14/1500 stopped
+    // before them). No early stop: the track-list comparison needs
+    // ALL visible subtitles.
+    NSString *phText = nil, *phKind = nil, *a11yText = nil, *a11yKind = nil, *repText = nil, *repKind = nil;
     NSMutableOrderedSet<NSString *> *labelTexts = [NSMutableOrderedSet orderedSet];
-    NSString *phKind = [self vinylSearchPlaceholderKindInView:top.view placeholderText:&phText labelTexts:labelTexts];
+    NSMutableArray<NSString *> *subtitles = [NSMutableArray array];
+    BOOL newPage = (top != self.vinylLastDumpTopVC);
+    NSInteger textRemaining = 3000;
+    [self vinylCollectPageTextsInView:top.view depth:0 remaining:&textRemaining
+                           labelTexts:labelTexts subtitles:subtitles
+                               phKind:&phKind phText:&phText
+                             a11yKind:&a11yKind a11yText:&a11yText
+                              repKind:&repKind repText:&repText
+                            logDetail:newPage];
     NSString *phSrc = @"none";
     if (phKind) phSrc = @"live";
+    else if (a11yKind) phSrc = @"a11y";
+    else if (repKind) phSrc = @"rep";
+    // Track-list decision (PRIMARY): all visible "Artist - Album"
+    // subtitles identical -> album; any differ -> playlist.
+    NSMutableOrderedSet<NSString *> *albumParts = [NSMutableOrderedSet orderedSet];
+    NSString *trackKind = [self vinylTrackListKindFromSubtitles:subtitles albumParts:albumParts];
     UIView *cfView = nil;
     CGFloat cfArea = 0;
     NSString *cfHow = nil;
@@ -7708,44 +7741,62 @@ static void collectAccessibleElementsInView(UIView *view,
     } else if (vcKind) { detailKind = vcKind; detailSrc = @"vc"; }
     else if (viewKind) { detailKind = viewKind; detailSrc = @"view"; }
     NSString *labelsJoined = labelTexts.count ? [labelTexts.array componentsJoinedByString:@" | "] : @"-";
+    NSString *albumsJoined = albumParts.count ? [albumParts.array componentsJoinedByString:@", "] : @"-";
+    // Hierarchy dump, once per page (the ring is 120 lines — a
+    // dump every 5s would flood it). Shows what is actually
+    // readable on this page: class + frame, text where present.
+    if (newPage) {
+        self.vinylLastDumpTopVC = top;
+        NSMutableArray<NSString *> *dump = [NSMutableArray array];
+        NSInteger dumpRemaining = 3000;
+        [self vinylDumpHierarchyInView:top.view depth:0 remaining:&dumpRemaining entries:dump];
+        [self vinylLogDumpEntries:dump];
+    }
     if (!cfView) {
-        if (!phKind && !detailKind && self.vinylRememberedKind && top == self.vinylRememberedTopVC) phSrc = @"remembered";
+        if (!trackKind && !phKind && !a11yKind && !repKind && !detailKind && self.vinylRememberedKind && top == self.vinylRememberedTopVC) phSrc = @"remembered";
         NSUInteger shown = MIN((NSUInteger)25, classNames.count);
         NSUInteger vcShown = MIN((NSUInteger)12, vcNames.count);
-        [self diagLog:@"VINYL detect top=%@ title=%@ cf=NONE detail=%@(%@) ph=%@ phSrc=%@ labels=[%@] vc=[%@] classes=[%@]",
-            topClass, navTitle, detailKind ?: @"-", detailSrc, phText ?: @"-", phSrc, labelsJoined,
+        [self diagLog:@"VINYL detect top=%@ title=%@ cf=NONE cfSrc=%@ detail=%@(%@) track=%@ subs=%ld albums=[%@] ph=%@ phSrc=%@ labels=[%@] vc=[%@] classes=[%@]",
+            topClass, navTitle, cfHow ?: @"none", detailKind ?: @"-", detailSrc,
+            trackKind ?: @"-", (long)subtitles.count, albumsJoined,
+            phText ?: (a11yText ?: (repText ?: @"-")), phSrc, labelsJoined,
             [[vcNames.array subarrayWithRange:NSMakeRange(0, vcShown)] componentsJoinedByString:@","],
             [[classNames.array subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@","]];
         return NO;
     }
     CGRect cfFrame = [cfView convertRect:cfView.bounds toView:window];
-    // Cover-image evidence inside the carousel only (not the whole
-    // page — the mini player and headers hold other artwork).
-    NSMutableSet<NSString *> *hashes = [NSMutableSet set];
-    NSInteger imageCount = 0;
-    NSInteger hashRemaining = 800;
-    [self vinylCollectImageHashesInView:cfView depth:0 remaining:&hashRemaining
-                                 hashes:hashes imageCount:&imageCount];
+    // Decision, in priority order: track-list (primary) -> internal
+    // detail type (logged probe, usually empty) -> placeholder /
+    // accessibility / representable -> remembered -> inconclusive.
+    // The image-hash (same-cover) evidence is gone: the track-list
+    // text comparison replaces it — no image hashing needed.
     BOOL album = NO;
     NSString *reason = nil;
-    if (detailKind) {
+    if (trackKind) {
+        album = [trackKind isEqualToString:@"album"];
+        reason = album ? @"tracklist-album" : @"tracklist-playlist";
+    } else if (detailKind) {
         album = [detailKind isEqualToString:@"album"];
         reason = album ? @"detailtype-album" : @"detailtype-playlist";
     } else if (phKind) {
         album = [phKind isEqualToString:@"album"];
         reason = album ? @"placeholder-album" : @"placeholder-playlist";
+    } else if (a11yKind) {
+        album = [a11yKind isEqualToString:@"album"];
+        reason = album ? @"a11y-album" : @"a11y-playlist";
+    } else if (repKind) {
+        album = [repKind isEqualToString:@"album"];
+        reason = album ? @"rep-album" : @"rep-playlist";
     } else if (self.vinylRememberedKind && top == self.vinylRememberedTopVC) {
         album = [self.vinylRememberedKind isEqualToString:@"album"];
         reason = album ? @"remembered-album" : @"remembered-playlist";
         phSrc = @"remembered";
-    } else if (imageCount >= 2 && hashes.count == 1) { album = YES; reason = @"same-cover"; }
-    else if (hashes.count >= 2) { album = NO; reason = @"mixed-covers"; }
-    else { album = NO; reason = @"inconclusive"; }
-    [self diagLog:@"VINYL detect top=%@ title=%@ cf=%@(%@) (%.0fx%.0f @%.0f,%.0f) detail=%@(%@) ph=%@ phSrc=%@ labels=[%@] imgs=%ld hashes=%ld -> %@ (%@)",
+    } else { album = NO; reason = @"inconclusive"; }
+    [self diagLog:@"VINYL detect top=%@ title=%@ cf=%@(%@) (%.0fx%.0f @%.0f,%.0f) detail=%@(%@) track=%@ subs=%ld albums=[%@] ph=%@ phSrc=%@ labels=[%@] -> %@ (%@)",
         topClass, navTitle, NSStringFromClass([cfView class]), cfHow ?: @"-",
         cfFrame.size.width, cfFrame.size.height, cfFrame.origin.x, cfFrame.origin.y,
-        detailKind ?: @"-", detailSrc, phText ?: @"-", phSrc, labelsJoined,
-        (long)imageCount, (long)hashes.count,
+        detailKind ?: @"-", detailSrc, trackKind ?: @"-", (long)subtitles.count, albumsJoined,
+        phText ?: (a11yText ?: (repText ?: @"-")), phSrc, labelsJoined,
         album ? @"ALBUM" : @"no", reason];
     if (outFrame) *outFrame = cfFrame;
     return album;
@@ -7773,9 +7824,9 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.vinylRememberedTime &&
         [[NSDate date] timeIntervalSinceDate:self.vinylRememberedTime] < 2.0) return;
     self.vinylRememberedTime = [NSDate date];
-    // Internal page type first (the concrete detail types); the
+    // Internal page type (the concrete detail types); the
     // NavigationStack erases them to AnyView, so this often finds
-    // nothing and the placeholder below is the fallback.
+    // nothing.
     NSMutableOrderedSet<NSString *> *vcNames = [NSMutableOrderedSet orderedSet];
     NSString *vcKind = [self vinylDetailTypeInViewControllerTree:top vcNames:vcNames];
     BOOL hasAlbumDetail = NO, hasPlaylistDetail = NO;
@@ -7794,54 +7845,62 @@ static void collectAccessibleElementsInView(UIView *view,
     if (vcKind && viewKind) {
         if ([vcKind isEqualToString:viewKind]) detailKind = vcKind;
     } else detailKind = vcKind ?: viewKind;
-    if (detailKind) {
-        self.vinylRememberedKind = detailKind;
-        [self diagLog:@"VINYL remember top=%@ detail=%@ -> %@",
-            CodaShortClassName([top class]), detailKind, detailKind];
-        return;
-    }
-    NSString *kind = nil;
-    NSString *text = nil;
+    // All readable text, track-list first (PRIMARY): the track
+    // rows are visible in portrait, so this is where the kind is
+    // most reliably read; the rotation then carries it over.
+    NSString *phText = nil, *phKind = nil, *a11yText = nil, *a11yKind = nil, *repText = nil, *repKind = nil;
     NSMutableOrderedSet<NSString *> *labelTexts = [NSMutableOrderedSet orderedSet];
-    kind = [self vinylSearchPlaceholderKindInView:top.view placeholderText:&text labelTexts:labelTexts];
+    NSMutableArray<NSString *> *subtitles = [NSMutableArray array];
+    NSInteger textRemaining = 3000;
+    [self vinylCollectPageTextsInView:top.view depth:0 remaining:&textRemaining
+                           labelTexts:labelTexts subtitles:subtitles
+                               phKind:&phKind phText:&phText
+                             a11yKind:&a11yKind a11yText:&a11yText
+                              repKind:&repKind repText:&repText
+                            logDetail:NO];
+    NSMutableOrderedSet<NSString *> *albumParts = [NSMutableOrderedSet orderedSet];
+    NSString *trackKind = [self vinylTrackListKindFromSubtitles:subtitles albumParts:albumParts];
+    NSString *kind = trackKind;
+    NSString *src = @"tracklist";
+    if (!kind && detailKind) { kind = detailKind; src = @"detail"; }
+    if (!kind && phKind) { kind = phKind; src = @"placeholder"; }
+    if (!kind && a11yKind) { kind = a11yKind; src = @"a11y"; }
+    if (!kind && repKind) { kind = repKind; src = @"rep"; }
     if (kind) {
         self.vinylRememberedKind = kind;
-        [self diagLog:@"VINYL remember top=%@ ph=%@ -> %@",
-            CodaShortClassName([top class]), text ?: @"-", kind];
-    } else if (text) {
+        [self diagLog:@"VINYL remember top=%@ src=%@ kind=%@ subs=%ld ph=%@",
+            CodaShortClassName([top class]), src, kind, (long)subtitles.count,
+            phText ?: (a11yText ?: (repText ?: @"-"))];
+    } else if (phText || a11yText || repText) {
         [self diagLog:@"VINYL remember top=%@ ph=%@ -> (no album/playlist word)",
-            CodaShortClassName([top class]), text];
+            CodaShortClassName([top class]), phText ?: (a11yText ?: repText)];
     }
-    // kind nil and text nil: the page has no search field yet —
+    // kind nil and no text: the page has no readable signal yet —
     // say nothing and retry after 2s.
 }
 
-/// Find the search placeholder in a hierarchy and tell album from
-/// playlist by it. Returns @"album" / @"playlist" / nil; when
-/// outText is given it receives the placeholder text that decided
-/// the kind, or the first search-ish placeholder found (even when
-/// it says neither — useful for the log). Checks, in order:
-/// UISearchBar.placeholder, UITextField.placeholder (and
-/// attributedPlaceholder), and UILabel text that looks like a
-/// search prompt (contains "搜索" plus "专辑" or "歌单" — SwiftUI
-/// renders the TextField prompt as a label when the field is
-/// empty, and a bare "专辑" label could be a section header, so
-/// labels must carry "搜索" too). Bounded walk; never descends
-/// into the plugin's own views.
-- (NSString *)vinylSearchPlaceholderKindInView:(UIView *)view placeholderText:(NSString **)outText
-                                   labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts {
-    NSString *kind = nil;
-    NSString *text = nil;
-    NSInteger remaining = 1500;
-    [self vinylFindPlaceholderInView:view depth:0 remaining:&remaining kind:&kind text:&text labelTexts:labelTexts];
-    if (outText) *outText = text;
-    return kind;
-}
-
-- (void)vinylFindPlaceholderInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
-                              kind:(NSString **)outKind text:(NSString **)outText
-                        labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts {
-    if (!view || depth > 14 || *remaining <= 0 || *outKind) return;
+/// One bounded walk that reads every piece of text on a page:
+/// label texts (UILabel.text AND attributedText.string — SwiftUI
+/// may set only the latter, which is why the old reader found
+/// nothing even though UILabels were present), track-row
+/// "Artist - Album" subtitles (labels containing " - "), the
+/// search placeholder (UISearchBar / UITextField placeholder, or
+/// a label containing "搜索"), and the accessibility prompt
+/// (accessibilityLabel/Value carrying "搜索"). Also probes the
+/// search-field representable adaptor (PlaylistInlineSearchField /
+/// AlbumInlineSearchField) for its prompt property. No early stop:
+/// the track-list comparison needs ALL visible subtitles, so the
+/// walk runs to the budget even after a kind is found. Depth 20 /
+/// budget 3000 so it reaches the deep track rows (the old 14/1500
+/// stopped before them). Never descends into the plugin's own views.
+- (void)vinylCollectPageTextsInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                         labelTexts:(NSMutableOrderedSet<NSString *> *)labelTexts
+                          subtitles:(NSMutableArray<NSString *> *)subtitles
+                             phKind:(NSString **)outPhKind phText:(NSString **)outPhText
+                           a11yKind:(NSString **)outA11yKind a11yText:(NSString **)outA11yText
+                            repKind:(NSString **)outRepKind repText:(NSString **)outRepText
+                          logDetail:(BOOL)logDetail {
+    if (!view || depth > 20 || *remaining <= 0) return;
     if (view == self.vinylHost || view == self.barHost) return;
     if ((self.vinylHost && [view isDescendantOfView:self.vinylHost]) ||
         (self.barHost && [view isDescendantOfView:self.barHost])) return;
@@ -7854,32 +7913,175 @@ static void collectAccessibleElementsInView(UIView *view,
         ph = tf.placeholder ?: tf.attributedPlaceholder.string;
     }
     if (ph.length) {
-        if (!*outText) *outText = ph;
-        if ([ph containsString:@"专辑"]) { *outKind = @"album"; return; }
-        if ([ph containsString:@"歌单"]) { *outKind = @"playlist"; return; }
+        if (!*outPhText) *outPhText = ph;
+        if (!*outPhKind) {
+            if ([ph containsString:@"专辑"]) *outPhKind = @"album";
+            else if ([ph containsString:@"歌单"]) *outPhKind = @"playlist";
+        }
     }
     if ([view isKindOfClass:[UILabel class]]) {
-        NSString *t = ((UILabel *)view).text;
+        UILabel *lb = (UILabel *)view;
+        NSString *t = lb.text ?: lb.attributedText.string;
         if (t.length) {
-            // Record every label text (capped) so the log shows
-            // what the search field actually renders — the prompt
-            // may live in a label SwiftUI draws, not in a
-            // UITextField placeholder.
-            if (labelTexts && labelTexts.count < 8) {
-                NSString *shown = t.length > 28 ? [[t substringToIndex:28] stringByAppendingString:@"…"] : t;
+            if (labelTexts && labelTexts.count < 12) {
+                NSString *shown = t.length > 40 ? [[t substringToIndex:40] stringByAppendingString:@"…"] : t;
                 [labelTexts addObject:shown];
             }
+            if ([t containsString:@" - "] && subtitles && subtitles.count < 12) {
+                [subtitles addObject:t];
+            }
             if ([t containsString:@"搜索"]) {
-                if (!*outText) *outText = t;
-                if ([t containsString:@"专辑"]) { *outKind = @"album"; return; }
-                if ([t containsString:@"歌单"]) { *outKind = @"playlist"; return; }
+                if (!*outPhText) *outPhText = t;
+                if (!*outPhKind) {
+                    if ([t containsString:@"专辑"]) *outPhKind = @"album";
+                    else if ([t containsString:@"歌单"]) *outPhKind = @"playlist";
+                }
             }
         }
     }
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0 || *outKind) return;
-        [self vinylFindPlaceholderInView:sub depth:depth + 1 remaining:remaining kind:outKind text:outText labelTexts:labelTexts];
+    NSString *a11y = view.accessibilityLabel ?: view.accessibilityValue;
+    if (a11y.length && [a11y containsString:@"搜索"]) {
+        if (!*outA11yText) *outA11yText = a11y;
+        if (!*outA11yKind) {
+            if ([a11y containsString:@"专辑"]) *outA11yKind = @"album";
+            else if ([a11y containsString:@"歌单"]) *outA11yKind = @"playlist";
+        }
     }
+    NSString *cname = NSStringFromClass([view class]);
+    if ([cname containsString:@"InlineSearchField"] && !*outRepKind) {
+        NSString *rk = nil, *rt = nil;
+        [self vinylProbeRepresentableInView:view kind:&rk text:&rt logDetail:logDetail];
+        if (rk) { *outRepKind = rk; *outRepText = rt; }
+    }
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        [self vinylCollectPageTextsInView:sub depth:depth + 1 remaining:remaining
+                               labelTexts:labelTexts subtitles:subtitles
+                                   phKind:outPhKind phText:outPhText
+                                 a11yKind:outA11yKind a11yText:outA11yText
+                                  repKind:outRepKind repText:outRepText
+                                logDetail:logDetail];
+    }
+}
+
+/// Compare the track-row "Artist - Album" subtitles. All visible
+/// subtitles identical (>= 2 rows) -> album page (every track in
+/// an album shares one artist + album). Any differ -> playlist
+/// page. Fewer than 2 subtitle rows -> nil (not enough evidence).
+/// The distinct album parts (after " - ") are returned for the log.
+- (NSString *)vinylTrackListKindFromSubtitles:(NSArray<NSString *> *)subtitles
+                                  albumParts:(NSMutableOrderedSet<NSString *> *)albumParts {
+    if (!subtitles || subtitles.count < 2) return nil;
+    for (NSString *s in subtitles) {
+        NSRange r = [s rangeOfString:@" - "];
+        NSString *album = (r.location != NSNotFound) ? [s substringFromIndex:r.location + r.length] : s;
+        album = [album stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (album.length && albumParts) [albumParts addObject:album];
+    }
+    NSString *first = subtitles[0];
+    for (NSString *s in subtitles) {
+        if (![s isEqualToString:first]) return @"playlist";
+    }
+    return @"album";
+}
+
+/// Read the search field's prompt from the SwiftUI representable
+/// adaptor itself (PlaylistInlineSearchField /
+/// AlbumInlineSearchField). Tries valueForKey: on likely keys,
+/// then (when logDetail) lists the adaptor's property/ivar names
+/// so the log shows what it actually exposes. All defensive
+/// (@try/@catch) — a missing key or a Swift struct value must
+/// never crash. Sets the kind when a prompt containing 专辑/歌单
+/// is found, else nil.
+- (void)vinylProbeRepresentableInView:(UIView *)view kind:(NSString **)outKind text:(NSString **)outText logDetail:(BOOL)logDetail {
+    if (!view || !outKind) return;
+    NSArray<NSString *> *keys = @[@"placeholder", @"prompt", @"searchText", @"text", @"title", @"hint", @"representable", @"configuration", @"searchField", @"field"];
+    NSMutableArray<NSString *> *tried = [NSMutableArray array];
+    for (NSString *key in keys) {
+        id val = nil;
+        @try { val = [view valueForKey:key]; } @catch (NSException *e) { val = nil; }
+        if ([val isKindOfClass:[NSString class]] && ((NSString *)val).length) {
+            NSString *s = (NSString *)val;
+            if (!*outText) *outText = s;
+            if ([s containsString:@"专辑"]) { *outKind = @"album"; return; }
+            if ([s containsString:@"歌单"]) { *outKind = @"playlist"; return; }
+            [tried addObject:[NSString stringWithFormat:@"%@=%@", key, s.length > 20 ? [[s substringToIndex:20] stringByAppendingString:@"…"] : s]];
+        } else if (val) {
+            [tried addObject:[NSString stringWithFormat:@"%@:<%@>", key, NSStringFromClass([val class])]];
+        }
+    }
+    if (!logDetail) return;
+    unsigned int count = 0;
+    objc_property_t *props = class_copyPropertyList([view class], &count);
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (unsigned int i = 0; i < count && names.count < 12; i++) {
+        const char *n = property_getName(props[i]);
+        if (n) [names addObject:[NSString stringWithUTF8String:n]];
+    }
+    if (props) free(props);
+    unsigned int icount = 0;
+    Ivar *ivars = class_copyIvarList([view class], &icount);
+    for (unsigned int i = 0; i < icount && names.count < 20; i++) {
+        const char *n = ivar_getName(ivars[i]);
+        if (n) [names addObject:[NSString stringWithFormat:@"iv:%s", n]];
+    }
+    if (ivars) free(ivars);
+    [self diagLog:@"VINYL rep probe %@ props=[%@] tried=[%@]", CodaShortClassName([view class]),
+        [names componentsJoinedByString:@","], [tried componentsJoinedByString:@" | "]];
+}
+
+/// Dump the page hierarchy (class + frame, text where present)
+/// for the log — the diagnostic that shows what IS readable on
+/// this page. Bounded (depth 20, 3000 nodes, 100 entries).
+/// Never descends into the plugin's own views.
+- (void)vinylDumpHierarchyInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                           entries:(NSMutableArray<NSString *> *)entries {
+    if (!view || depth > 20 || *remaining <= 0 || entries.count >= 100) return;
+    if (view == self.vinylHost || view == self.barHost) return;
+    if ((self.vinylHost && [view isDescendantOfView:self.vinylHost]) ||
+        (self.barHost && [view isDescendantOfView:self.barHost])) return;
+    (*remaining)--;
+    NSString *cls = NSStringFromClass([view class]);
+    if (cls.length > 48) cls = [[cls substringToIndex:48] stringByAppendingString:@"…"];
+    CGRect f = view.frame;
+    NSString *entry = [NSString stringWithFormat:@"%@[%.0f,%.0f %.0fx%.0f]", cls, f.origin.x, f.origin.y, f.size.width, f.size.height];
+    NSString *txt = nil;
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *lb = (UILabel *)view;
+        txt = lb.text ?: lb.attributedText.string;
+    } else if ([view isKindOfClass:[UITextField class]]) {
+        UITextField *tf = (UITextField *)view;
+        txt = tf.text.length ? tf.text : (tf.placeholder ?: tf.attributedPlaceholder.string);
+    } else if ([view isKindOfClass:[UISearchBar class]]) {
+        txt = ((UISearchBar *)view).placeholder;
+    }
+    if (!txt.length) txt = view.accessibilityLabel ?: view.accessibilityValue;
+    if (txt.length) {
+        NSString *shown = txt.length > 24 ? [[txt substringToIndex:24] stringByAppendingString:@"…"] : txt;
+        shown = [shown stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        entry = [entry stringByAppendingFormat:@":\"%@\"", shown];
+    }
+    [entries addObject:entry];
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0 || entries.count >= 100) return;
+        [self vinylDumpHierarchyInView:sub depth:depth + 1 remaining:remaining entries:entries];
+    }
+}
+
+/// Log dump entries packed ~12 per line (the ring is 120 lines).
+- (void)vinylLogDumpEntries:(NSArray<NSString *> *)entries {
+    if (!entries.count) { [self diagLog:@"VINYL dump (empty)"]; return; }
+    NSMutableString *line = [NSMutableString stringWithString:@"VINYL dump"];
+    NSInteger n = 0;
+    for (NSString *e in entries) {
+        if (n > 0 && n % 12 == 0) {
+            [self diagLog:@"%@", line];
+            line = [NSMutableString stringWithString:@"VINYL dump"];
+        }
+        [line appendFormat:@"%@%@", (n % 12 == 0) ? @" " : @" | ", e];
+        n++;
+    }
+    [self diagLog:@"%@", line];
 }
 
 /// Does this layer's subtree (at most `depth` levels down)
@@ -7983,53 +8185,6 @@ static void collectAccessibleElementsInView(UIView *view,
              hasAlbumDetail:hasAlbumDetail hasPlaylistDetail:hasPlaylistDetail
                  classNames:classNames];
     }
-}
-
-/// Collect 8x8 perceptual hashes of the UIImageViews inside the
-/// carousel (at most 24 images). Two decodes of the same cover can
-/// differ by a pixel, so each channel is quantized to 4 bits
-/// before hashing.
-- (void)vinylCollectImageHashesInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
-                               hashes:(NSMutableSet<NSString *> *)hashes imageCount:(NSInteger *)imageCount {
-    if (!view || depth > 10 || *remaining <= 0 || *imageCount >= 24) return;
-    (*remaining)--;
-    if ([view isKindOfClass:[UIImageView class]]) {
-        UIImage *img = ((UIImageView *)view).image;
-        if (img) {
-            (*imageCount)++;
-            NSString *h = [self vinylHashForImage:img];
-            if (h) [hashes addObject:h];
-        }
-    }
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0 || *imageCount >= 24) return;
-        [self vinylCollectImageHashesInView:sub depth:depth + 1 remaining:remaining
-                                     hashes:hashes imageCount:imageCount];
-    }
-}
-
-/// 8x8 downscale + 4-bit quantization + FNV-1a hash, as a hex
-/// string. Returns nil when the image cannot be drawn.
-- (NSString *)vinylHashForImage:(UIImage *)image {
-    if (!image || !image.CGImage) return nil;
-    const size_t W = 8, H = 8;
-    uint8_t pixels[W * H * 4];
-    memset(pixels, 0, sizeof(pixels));
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(pixels, W, H, 8, W * 4, cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(cs);
-    if (!ctx) return nil;
-    CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
-    CGContextFillRect(ctx, CGRectMake(0, 0, W, H));
-    CGContextDrawImage(ctx, CGRectMake(0, 0, W, H), image.CGImage);
-    CGContextRelease(ctx);
-    uint64_t hash = 1469598103934665603ULL;
-    for (size_t i = 0; i < sizeof(pixels); i++) {
-        hash ^= (uint64_t)(pixels[i] >> 4);
-        hash *= 1099511628211ULL;
-    }
-    return [NSString stringWithFormat:@"%llx", (unsigned long long)hash];
 }
 
 /// 1x1 average colour of an image (for the disc tint). Nil when
