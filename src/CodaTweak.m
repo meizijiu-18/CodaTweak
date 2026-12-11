@@ -3303,10 +3303,34 @@ static NSString *CodaShortClassName(Class cls) {
     }
     if (!self.enabled || !self.tabBarController) return;
     BOOL portrait = [self isPortraitInterface];
+    BOOL wasPortrait = self.orientationKnown ? self.lastKnownPortrait : portrait;
     if (self.orientationKnown && portrait == self.lastKnownPortrait) return;
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
+    if (portrait && !wasPortrait) {
+        // Rotated back to portrait: SwiftUI may have rebuilt the
+        // accessory (a new view) — drop the cached reference so
+        // the re-apply locates the CURRENT accessory, never a
+        // stale twin that is still in a window (the heartbeat's
+        // re-locate guard only fires when the cached view is
+        // gone/detached, so a stale twin would never be replaced).
+        self.accessoryView = nil;
+        self.passthroughTargetView = nil;
+    }
     [self applyCurrentStyle];
+    if (portrait && !wasPortrait) {
+        // Re-apply once SwiftUI has finished re-laying out after
+        // the rotation (the immediate apply can run mid-layout
+        // with stale frames); the 1s heartbeat would catch it
+        // anyway, but this makes the bar correct within half a
+        // second of rotating back.
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf) [strongSelf maintainSafariBar];
+        });
+    }
 }
 
 /// Orientation notifications land here; the actual work is in
@@ -5382,7 +5406,19 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     BOOL maskOK = NO;
     if (!CGRectIsEmpty(maskRect) && [mover.layer.mask isKindOfClass:[CAShapeLayer class]]) {
         CAShapeLayer *oldMask = (CAShapeLayer *)mover.layer.mask;
-        if (oldMask.path) {
+        // Rotation can change the mover's bounds while the mask
+        // layer keeps its old frame — the path alone is not enough
+        // to judge the mask: a stale frame renders the (correct)
+        // path at the wrong place, so the accessory peeks out
+        // beside the capsule after rotating back to portrait
+        // (the transform survives, the mask does not). The frame
+        // must match the mover's bounds too.
+        CGRect oldFrame = oldMask.frame;
+        BOOL frameOK = (fabs(oldFrame.origin.x - mover.bounds.origin.x) < 0.5 &&
+                        fabs(oldFrame.origin.y - mover.bounds.origin.y) < 0.5 &&
+                        fabs(oldFrame.size.width - mover.bounds.size.width) < 0.5 &&
+                        fabs(oldFrame.size.height - mover.bounds.size.height) < 0.5);
+        if (frameOK && oldMask.path) {
             CGRect oldRect = CGPathGetBoundingBox(oldMask.path);
             maskOK = (fabs(oldRect.origin.x - maskRect.origin.x) < 0.5 &&
                       fabs(oldRect.origin.y - maskRect.origin.y) < 0.5 &&
@@ -5392,6 +5428,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     if (!CGRectIsEmpty(maskRect) && !maskOK) {
         CAShapeLayer *mask = [CAShapeLayer layer];
+        // Set the frame explicitly: a mask layer created with only
+        // a path has a zero frame, and a bounds change (rotation)
+        // leaves a stale frame behind, so the mask renders at the
+        // wrong place and the accessory peeks out. The frame pins
+        // the path to the mover's local coordinates.
+        mask.frame = mover.bounds;
         mask.path = [UIBezierPath bezierPathWithRect:maskRect].CGPath;
         mover.layer.mask = mask;
         changed = YES;
