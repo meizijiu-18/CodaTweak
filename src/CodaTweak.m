@@ -2062,7 +2062,10 @@ static NSString *CodaShortClassName(Class cls) {
 // page type read from the search placeholder in portrait ("album"
 // / "playlist" / nil), kept with the page it was observed on so
 // the landscape rotation can use it when the field is no longer
-// in the hierarchy.
+// in the hierarchy. vinylLastLayoutFallback records whether the
+// overlay is showing on the fallback screen-bounds layout (album
+// known, no CoverFlow found), so repositioning keeps it instead
+// of tearing it down for a missing CoverFlow.
 @property (nonatomic, assign) BOOL vinylEnabled;
 @property (nonatomic, strong) UIView *vinylHost;
 @property (nonatomic, weak) UIImageView *vinylBackgroundImageView;
@@ -2086,6 +2089,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, copy) NSString *vinylLastTrackTitle;
 @property (nonatomic, weak) UIViewController *vinylLastTopVC;
 @property (nonatomic, assign) BOOL vinylLastDecision;
+@property (nonatomic, assign) BOOL vinylLastLayoutFallback;
 @property (nonatomic, strong) NSDate *vinylLastDetectTime;
 @property (nonatomic, copy) NSString *vinylRememberedKind;
 @property (nonatomic, weak) UIViewController *vinylRememberedTopVC;
@@ -2261,6 +2265,8 @@ static NSString *CodaShortClassName(Class cls) {
                            entries:(NSMutableArray<NSString *> *)entries;
 - (void)vinylLogDumpEntries:(NSArray<NSString *> *)entries;
 - (BOOL)vinylLayerHasCoverFlowCard:(CALayer *)layer depth:(NSInteger)depth;
+- (void)vinylCollectLayerClassNamesInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                                    names:(NSMutableOrderedSet<NSString *> *)names;
 - (NSString *)vinylDetailTypeInViewControllerTree:(UIViewController *)vc
                                           vcNames:(NSMutableOrderedSet<NSString *> *)vcNames;
 - (void)vinylWalkView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
@@ -3492,6 +3498,34 @@ static NSString *CodaShortClassName(Class cls) {
     if (self.orientationKnown && portrait == self.lastKnownPortrait) return;
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
+    if (!portrait && wasPortrait) {
+        // v2.0: rotated to landscape — the vinyl's home. Log it
+        // (with the new bounds, so the log proves a detect ran in
+        // landscape) and reset the detect throttle so the vinyl is
+        // re-evaluated immediately, not up to 5s later. The
+        // hierarchy dump is reset too: the landscape layout is a
+        // different tree than the portrait one, so the next detect
+        // dumps it again. A delayed retry follows because SwiftUI
+        // may still be laying the carousel out at the instant of
+        // rotation; it only fires while the vinyl is still down.
+        UIWindow *rotWindow = [self hostWindow] ?: [self keyWindow];
+        CGSize rotSize = rotWindow ? rotWindow.bounds.size : CGSizeZero;
+        [self diagLog:@"VINYL rotate -> landscape (%.0fx%.0f)", rotSize.width, rotSize.height];
+        self.vinylLastTopVC = nil;
+        self.vinylLastDetectTime = nil;
+        self.vinylLastDumpTopVC = nil;
+        __weak typeof(self) weakVinyl = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakVinyl) strongVinyl = weakVinyl;
+            if (strongVinyl && !strongVinyl.vinylHost && ![strongVinyl isPortraitInterface]) {
+                strongVinyl.vinylLastDetectTime = nil;
+                [strongVinyl maintainVinyl];
+            }
+        });
+    } else if (portrait && !wasPortrait) {
+        [self diagLog:@"VINYL rotate -> portrait"];
+    }
     if (portrait && !wasPortrait) {
         // Rotated back to portrait: SwiftUI may have rebuilt the
         // accessory (a new view) — drop the cached reference so
@@ -7605,6 +7639,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.vinylTonearmOnRecord = NO;
     self.vinylHasOptimisticPlaying = NO;
     self.vinylLastTrackTitle = nil;
+    self.vinylLastLayoutFallback = NO;
 }
 
 /// The top page, or nil when a sheet is presented over it (the
@@ -7752,24 +7787,20 @@ static void collectAccessibleElementsInView(UIView *view,
         [self vinylDumpHierarchyInView:top.view depth:0 remaining:&dumpRemaining entries:dump];
         [self vinylLogDumpEntries:dump];
     }
-    if (!cfView) {
-        if (!trackKind && !phKind && !a11yKind && !repKind && !detailKind && self.vinylRememberedKind && top == self.vinylRememberedTopVC) phSrc = @"remembered";
-        NSUInteger shown = MIN((NSUInteger)25, classNames.count);
-        NSUInteger vcShown = MIN((NSUInteger)12, vcNames.count);
-        [self diagLog:@"VINYL detect top=%@ title=%@ cf=NONE cfSrc=%@ detail=%@(%@) track=%@ subs=%ld albums=[%@] ph=%@ phSrc=%@ labels=[%@] vc=[%@] classes=[%@]",
-            topClass, navTitle, cfHow ?: @"none", detailKind ?: @"-", detailSrc,
-            trackKind ?: @"-", (long)subtitles.count, albumsJoined,
-            phText ?: (a11yText ?: (repText ?: @"-")), phSrc, labelsJoined,
-            [[vcNames.array subarrayWithRange:NSMakeRange(0, vcShown)] componentsJoinedByString:@","],
-            [[classNames.array subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@","]];
-        return NO;
-    }
-    CGRect cfFrame = [cfView convertRect:cfView.bounds toView:window];
+    // Orientation for the log: the user rotated but the log could
+    // not prove which orientation a detect ran in — every detect
+    // line now carries it (L/P + window size).
+    CGSize wbSize = window.bounds.size;
+    NSString *orientStr = [NSString stringWithFormat:@"%@ %.0fx%.0f",
+        (wbSize.width > wbSize.height ? @"L" : @"P"), wbSize.width, wbSize.height];
     // Decision, in priority order: track-list (primary) -> internal
     // detail type (logged probe, usually empty) -> placeholder /
     // accessibility / representable -> remembered -> inconclusive.
     // The image-hash (same-cover) evidence is gone: the track-list
     // text comparison replaces it — no image hashing needed.
+    // The decision is computed BEFORE the CoverFlow gate: the gate
+    // must not swallow the classification — a known album page
+    // shows the vinyl even when the carousel cannot be found.
     BOOL album = NO;
     NSString *reason = nil;
     if (trackKind) {
@@ -7792,8 +7823,46 @@ static void collectAccessibleElementsInView(UIView *view,
         reason = album ? @"remembered-album" : @"remembered-playlist";
         phSrc = @"remembered";
     } else { album = NO; reason = @"inconclusive"; }
-    [self diagLog:@"VINYL detect top=%@ title=%@ cf=%@(%@) (%.0fx%.0f @%.0f,%.0f) detail=%@(%@) track=%@ subs=%ld albums=[%@] ph=%@ phSrc=%@ labels=[%@] -> %@ (%@)",
-        topClass, navTitle, NSStringFromClass([cfView class]), cfHow ?: @"-",
+    if (!cfView) {
+        if (!album) {
+            if (!trackKind && !phKind && !a11yKind && !repKind && !detailKind && self.vinylRememberedKind && top == self.vinylRememberedTopVC) phSrc = @"remembered";
+            // Layer dump: which CALayer classes exist on this page
+            // at all? If no CoverFlowCardLayer is in the set, the
+            // carousel's layer is not reachable from this tree and
+            // the gate name/depth is wrong.
+            NSMutableOrderedSet<NSString *> *layerNames = [NSMutableOrderedSet orderedSet];
+            NSInteger layerRemaining = 3000;
+            [self vinylCollectLayerClassNamesInView:top.view depth:0 remaining:&layerRemaining names:layerNames];
+            NSString *layersJoined = layerNames.count ? [layerNames.array componentsJoinedByString:@","] : @"-";
+            NSUInteger shown = MIN((NSUInteger)25, classNames.count);
+            NSUInteger vcShown = MIN((NSUInteger)12, vcNames.count);
+            [self diagLog:@"VINYL detect top=%@ title=%@ orient=%@ cf=NONE cfSrc=%@ detail=%@(%@) track=%@ subs=%ld albums=[%@] ph=%@ phSrc=%@ labels=[%@] layers=[%@] vc=[%@] classes=[%@]",
+                topClass, navTitle, orientStr, cfHow ?: @"none", detailKind ?: @"-", detailSrc,
+                trackKind ?: @"-", (long)subtitles.count, albumsJoined,
+                phText ?: (a11yText ?: (repText ?: @"-")), phSrc, labelsJoined, layersJoined,
+                [[vcNames.array subarrayWithRange:NSMakeRange(0, vcShown)] componentsJoinedByString:@","],
+                [[classNames.array subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@","]];
+            self.vinylLastLayoutFallback = NO;
+            return NO;
+        }
+        // Album known, CoverFlow missing: show anyway, positioned
+        // by the landscape screen bounds (fallback layout). The
+        // scene lays out proportionally from the host frame, so
+        // the full clamped window is a valid frame.
+        CGRect fbFrame = [self vinylClampFrame:window.bounds inWindow:window];
+        self.vinylLastLayoutFallback = YES;
+        [self diagLog:@"VINYL detect top=%@ title=%@ orient=%@ cf=NONE(fallback) (%.0fx%.0f @%.0f,%.0f) layout=fallback detail=%@(%@) track=%@ subs=%ld albums=[%@] ph=%@ phSrc=%@ labels=[%@] -> ALBUM (%@)",
+            topClass, navTitle, orientStr,
+            fbFrame.size.width, fbFrame.size.height, fbFrame.origin.x, fbFrame.origin.y,
+            detailKind ?: @"-", detailSrc, trackKind ?: @"-", (long)subtitles.count, albumsJoined,
+            phText ?: (a11yText ?: (repText ?: @"-")), phSrc, labelsJoined, reason];
+        if (outFrame) *outFrame = fbFrame;
+        return YES;
+    }
+    CGRect cfFrame = [cfView convertRect:cfView.bounds toView:window];
+    self.vinylLastLayoutFallback = NO;
+    [self diagLog:@"VINYL detect top=%@ title=%@ orient=%@ cf=%@(%@) (%.0fx%.0f @%.0f,%.0f) layout=cf detail=%@(%@) track=%@ subs=%ld albums=[%@] ph=%@ phSrc=%@ labels=[%@] -> %@ (%@)",
+        topClass, navTitle, orientStr, NSStringFromClass([cfView class]), cfHow ?: @"-",
         cfFrame.size.width, cfFrame.size.height, cfFrame.origin.x, cfFrame.origin.y,
         detailKind ?: @"-", detailSrc, trackKind ?: @"-", (long)subtitles.count, albumsJoined,
         phText ?: (a11yText ?: (repText ?: @"-")), phSrc, labelsJoined,
@@ -8136,6 +8205,41 @@ static void collectAccessibleElementsInView(UIView *view,
     return nil;
 }
 
+/// Collect the distinct CALayer class names in a view hierarchy
+/// (each view's own layer plus 2 levels of sublayers, depth 20 /
+/// budget 3000 like the text walk). The diagnostic that shows
+/// whether a CoverFlowCardLayer exists anywhere on the page at
+/// all — if the carousel's layer is not in this set, no layer
+/// check can ever find it and the gate name/depth is wrong.
+/// Never descends into the plugin's own views.
+- (void)vinylCollectLayerClassNamesInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining
+                                    names:(NSMutableOrderedSet<NSString *> *)names {
+    if (!view || depth > 20 || *remaining <= 0 || names.count >= 16) return;
+    if (view == self.vinylHost || view == self.barHost) return;
+    if ((self.vinylHost && [view isDescendantOfView:self.vinylHost]) ||
+        (self.barHost && [view isDescendantOfView:self.barHost])) return;
+    (*remaining)--;
+    CALayer *layer = view.layer;
+    if (layer) {
+        NSString *lc = NSStringFromClass([layer class]);
+        if (lc.length && names.count < 16) [names addObject:lc];
+        for (CALayer *sub in layer.sublayers) {
+            if (names.count >= 16) break;
+            NSString *sc = NSStringFromClass([sub class]);
+            if (sc.length) [names addObject:sc];
+            for (CALayer *sub2 in sub.sublayers) {
+                if (names.count >= 16) break;
+                NSString *s2c = NSStringFromClass([sub2 class]);
+                if (s2c.length) [names addObject:s2c];
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0 || names.count >= 16) return;
+        [self vinylCollectLayerClassNamesInView:sub depth:depth + 1 remaining:remaining names:names];
+    }
+}
+
 /// Bounded hierarchy walk for detection. Finds the largest
 /// Cover Flow host and records the specific detail-type evidence
 /// plus a sample of distinct class names (for the log). Never
@@ -8145,7 +8249,7 @@ static void collectAccessibleElementsInView(UIView *view,
          coverflowHow:(NSString **)outHow
        hasAlbumDetail:(BOOL *)hasAlbumDetail hasPlaylistDetail:(BOOL *)hasPlaylistDetail
            classNames:(NSMutableOrderedSet<NSString *> *)classNames {
-    if (!view || depth > 14 || *remaining <= 0) return;
+    if (!view || depth > 20 || *remaining <= 0) return;
     if (view == self.vinylHost || view == self.barHost) return;
     if ((self.vinylHost && [view isDescendantOfView:self.vinylHost]) ||
         (self.barHost && [view isDescendantOfView:self.barHost])) return;
@@ -8224,11 +8328,30 @@ static void collectAccessibleElementsInView(UIView *view,
          hasAlbumDetail:&hasAlbumDetail hasPlaylistDetail:&hasPlaylistDetail
              classNames:classNames];
     if (!cfView) {
+        if (self.vinylLastLayoutFallback) {
+            // Showing on the fallback layout (album known, no
+            // CoverFlow) — keep it, re-clamped to the current
+            // window bounds, instead of tearing it down for a
+            // missing CoverFlow.
+            CGRect fbFrame = [self vinylClampFrame:window.bounds inWindow:window];
+            if (CGRectIsEmpty(fbFrame) || fbFrame.size.height < 120 || fbFrame.size.width < 300) {
+                [self diagLog:@"VINYL reposition fallback frame too small (%.0fx%.0f) — hidden",
+                    fbFrame.size.width, fbFrame.size.height];
+                [self removeVinylView];
+                return;
+            }
+            if (!CGRectEqualToRect(fbFrame, self.vinylHost.frame)) {
+                self.vinylHost.frame = fbFrame;
+                [self vinylLayoutScene];
+            }
+            return;
+        }
         [self diagLog:@"VINYL reposition CF lost — hidden"];
         [self removeVinylView];
         self.vinylLastTopVC = nil;
         return;
     }
+    self.vinylLastLayoutFallback = NO;
     CGRect hostFrame = [self vinylClampFrame:[cfView convertRect:cfView.bounds toView:window]
                                     inWindow:window];
     if (CGRectIsEmpty(hostFrame) || hostFrame.size.height < 120 || hostFrame.size.width < 300) {
