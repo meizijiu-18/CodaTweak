@@ -118,6 +118,32 @@
 //  校验+面包屑），逼 SwiftUI 重新渲染播放展示，再让
 //  0.15s 重试重新定位。点按仍然不开始播放、不切歌。
 //
+//  v1.27 点按修法 #16（2026-12-11，主人说“目前看除了
+//  27.3beta1 别的都不行”，同意试新思路；底子是已发布的
+//  v1.27 / 942bf102，8–15 版全是死路，从这里重开）：
+//  不再“假装点”原生小播放器。胶囊是插件自己画的样子，
+//  真的迷你播放器（SwiftUI._UIGraphicsView，在
+//  _UITabAccessoryContainer 里）被藏在下面——胶囊接住
+//  点按、再想办法假装去点真的那个，全失败了（无障碍
+//  elements=0、合成触摸 SwiftUI 不认、HID 没发送者编号
+//  被丢了、找编号的监听会闪退、没有能触发的手势、强制
+//  调出没有能调的方法）。这次反过来：胶囊不再接点按，
+//  CodaBarHostView.hitTest 把落在胶囊区域的触摸直接还
+//  给真的 _UIGraphicsView——真手指、真触摸、真的那个，
+//  SwiftUI 自己的点按处理接手，这就是点原生小播放器能
+//  进的原因。真的那个现在是 alpha 0 藏着，但 frame 还
+//  在原位（v7 起就不移出屏幕），所以触摸点在它的 frame
+//  里；alpha 只影响 hitTest，不影响已经递到的触摸。
+//  播放/暂停按钮除外（照常走它自己的 UIControl）。
+//  滑动（上滑进探索、左右滑切歌）从胶囊移到窗口上一对
+//  识别器（只收落在胶囊区域的触摸）：认出滑动就取消递
+//  给真的那个的触摸（cancelsTouchesInView 默认 YES）；
+//  窗口上的点按识别器（cancelsTouchesInView=NO）只用
+//  来发现点按，0.4s 后验 nowPlaying，没进就走回这版已
+//  有的兜底链（reveal → 直接点 → 无障碍激活 → 刷新重
+//  试）。主人那台靠无障碍标题匹配能进，兜底保证它不退
+//  步。竖屏限定。点按不开始播放、不切歌。
+//
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
 //      followed presented/nav/tab view controllers, so it never reached
@@ -1736,12 +1762,34 @@ static NSString *CodaShortClassName(Class cls) {
 /// sits max(safeArea.bottom − 6, 8)pt above the physical screen bottom,
 /// i.e. 28pt above the bottom on Face ID iPhones, like Apple Music's
 /// collapsed bar. Touches outside the row pass through to the app.
+@class CodaTweakManager;
+/// v1.27 fix #16 (passthrough): forward declaration so the host's
+/// hitTest can ask the manager for the forwarding target. The
+/// method is implemented in CodaTweakManager's main @implementation.
+@interface CodaTweakManager (Passthrough)
+- (UIView *)passthroughTargetForHit:(UIView *)hit point:(CGPoint)point;
+@end
+
 @interface CodaBarHostView : CodaPassthroughView
 @property (nonatomic, weak) UIView *barRow;
 @property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
+@property (nonatomic, weak) CodaTweakManager *manager;
 @end
 
 @implementation CodaBarHostView
+
+/// v1.27 fix #16 (passthrough): a touch that lands on the middle
+/// capsule is handed to the native mini player instead of the
+/// capsule — a real finger on the real mini player is what opens
+/// Now Playing. The manager decides (style/portrait/capsule/
+/// play-pause exclusion + the graphics-view locate); nil means
+/// no forwarding and the normal hit stands.
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (!hit) return nil;
+    UIView *forwarded = [self.manager passthroughTargetForHit:hit point:point];
+    return forwarded ?: hit;
+}
 
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -1826,6 +1874,18 @@ static NSString *CodaShortClassName(Class cls) {
 // all sharing one handler; pluginSettingsOpening guards against
 // two of them firing for a single press.
 @property (nonatomic, strong) NSMutableSet<UILongPressGestureRecognizer *> *twoFingerLongPresses;
+// v1.27 fix #16 (passthrough): the capsule's pan + tap now live on
+// the window (one pair per live window, like the two-finger entry),
+// so a swipe still works after the capsule stops owning
+// recognizers. passthroughTargetView caches the native mini-player
+// graphics view the capsule's touches are forwarded to (weak —
+// SwiftUI may rebuild it; re-validated on every use).
+// passthroughFallbackPending guards the 0.4s verify/fallback
+// against double-scheduling.
+@property (nonatomic, strong) NSMutableSet<UIPanGestureRecognizer *> *capsuleWindowPans;
+@property (nonatomic, strong) NSMutableSet<UITapGestureRecognizer *> *capsuleWindowTaps;
+@property (nonatomic, weak) UIView *passthroughTargetView;
+@property (nonatomic, assign) BOOL passthroughFallbackPending;
 @property (nonatomic, assign) BOOL pluginSettingsOpening;
 // v9: the long-press style switchers are DELETED (capsule + native
 // tab bar) at the user's request — entry is the Settings page
@@ -1882,6 +1942,15 @@ static NSString *CodaShortClassName(Class cls) {
 - (BOOL)isNativeMiniPlayerGraphicsView:(UIView *)view inWindow:(UIWindow *)window;
 - (BOOL)activateAccessoryViaAccessibility:(UIView *)accessory inWindow:(UIWindow *)window;
 - (CGRect)accessibilityFrameOf:(id)element;
+// v1.27 fix #16 (passthrough): hitTest forwarding + window
+// recognizers + the 0.4s verify/fallback (defined below their
+// callers).
+- (UIView *)passthroughTargetForHit:(UIView *)hit point:(CGPoint)point;
+- (UIView *)passthroughTargetViewInWindow:(UIWindow *)window;
+- (UIView *)findGraphicsViewInView:(UIView *)view inWindow:(UIWindow *)window;
+- (void)ensureCapsuleWindowRecognizers;
+- (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap;
+- (BOOL)isNowPlayingOpen;
 // v1.27 crash fix #2: breadcrumbs — one ring-log line that bypasses
 // the log switch (so a previous run's last action survives even
 // when the switch was off), and the two NSUserDefaults writers.
@@ -2317,6 +2386,10 @@ static NSString *CodaShortClassName(Class cls) {
     // recogniser per window, re-attached by the 1s timer too, so a
     // window change is recovered).
     [self ensureTwoFingerLongPress];
+    // v1.27 fix #16 (passthrough): the capsule's window pan/tap
+    // (same one-per-window pattern; the delegate gates them to
+    // touches beginning inside the capsule).
+    [self ensureCapsuleWindowRecognizers];
     [self applyCurrentStyle];
 }
 
@@ -3643,6 +3716,9 @@ static NSString *CodaShortClassName(Class cls) {
         CodaBarHostView *host = [[CodaBarHostView alloc] init];
         host.translatesAutoresizingMaskIntoConstraints = NO;
         self.barHost = host;
+        // v1.27 fix #16 (passthrough): the host's hitTest asks the
+        // manager where a capsule touch should really go.
+        host.manager = self;
 
         UIView *row = [[CodaPassthroughView alloc] init];
         row.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3701,6 +3777,9 @@ static NSString *CodaShortClassName(Class cls) {
     if (self.barHost && self.barHost.superview == window) {
         [self refreshTabButtons];
         [self refreshBarVisibility];
+        // v1.27 fix #16 (passthrough): window pan/tap for the
+        // capsule (idempotent — one pair per window).
+        [self ensureCapsuleWindowRecognizers];
         return;
     }
     if (self.barHost.superview != window) {
@@ -3733,6 +3812,8 @@ static NSString *CodaShortClassName(Class cls) {
     }
     [self refreshTabButtons];
     [self refreshBarVisibility];
+    // v1.27 fix #16 (passthrough): window pan/tap for the capsule.
+    [self ensureCapsuleWindowRecognizers];
 }
 
 /// The real tab-bar item image for a tab (index 0 = 推荐, 2 = 音乐库),
@@ -3890,46 +3971,20 @@ static NSString *CodaShortClassName(Class cls) {
         [playPause.heightAnchor constraintEqualToConstant:36],
     ]];
 
-    // Continuous drag: swipe up (haptic at threshold, commit on release),
-    // horizontal swipe (track change), tap (open Now Playing).
-    UIPanGestureRecognizer *pan =
-        [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleCapsulePan:)];
-    pan.delegate = self;
-    [capsule addGestureRecognizer:pan];
-
-    // Tap: open Now Playing. A DEDICATED tap recognizer (v9) — the
-    // pan's Ended branch used to infer a tap from "moved < 10pt",
-    // but a UIPanGestureRecognizer never begins on a tap that
-    // barely moves, so a real tap never reached openNowPlaying at
-    // all (v5–v8 all fixed the code AFTER the tap, while the tap
-    // itself never fired). The tap requires the pan to fail, so a
-    // drag still goes to the pan and a tap fires on lift.
-    // v9: the capsule long-press (style switcher) is DELETED at the
-    // user's request, so there is no long-press left on the capsule.
-    UITapGestureRecognizer *tap =
-        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleCapsuleTap:)];
-    tap.delegate = self;
-    [tap requireGestureRecognizerToFail:pan];
-    [capsule addGestureRecognizer:tap];
+    // v1.27 fix #16 (passthrough): the capsule owns NO gesture
+    // recognizers any more. Its touches are forwarded to the native
+    // mini player by CodaBarHostView.hitTest — a real finger on the
+    // real mini player is what opens Now Playing (every faked tap
+    // failed on 26.4 / 27.0.1). Swipe recognition moved to the
+    // window (ensureCapsuleWindowRecognizers): a window pan sees
+    // the same touches and cancels the accessory's touch when it
+    // recognises a swipe; a window tap (cancelsTouchesInView=NO)
+    // only detects the tap so the 0.4s verify can fall back to the
+    // existing chain when the passthrough did not open Now Playing.
+    // The play/pause button keeps its own UIControl touches (the
+    // forwarding excludes it).
 
     return capsule;
-}
-
-/// Tap the middle capsule: open Now Playing. The tap point (window
-/// coordinates) is threaded through so the reveal route can
-/// hit-test the real native UI at the place the user touched.
-- (void)handleCapsuleTap:(UITapGestureRecognizer *)tap {
-    if (tap.state != UIGestureRecognizerStateEnded) return;
-    UIView *capsule = self.middleCapsule;
-    if (!capsule || !capsule.window) return;
-    CGPoint pointInWindow = [tap locationInView:capsule.window];
-    // v1.26 (eighth pass, diagnostic only): ONE log line per tap.
-    // The outcome is logged by openNowPlayingAtPoint below, and
-    // the verify line 0.35s later says whether Now Playing
-    // actually opened. The tap path itself is untouched (v1.25).
-    [self diagLog:@"TAP capsule fired at (%.0f,%.0f) style=%@ acc=%p",
-        pointInWindow.x, pointInWindow.y, [self readStyle], self.accessoryView];
-    [self openNowPlayingAtPoint:pointInWindow];
 }
 
 /// Open the plugin settings page (the "x插件" second-level menu) as
@@ -4562,6 +4617,26 @@ static NSString *CodaShortClassName(Class cls) {
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
     if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
+    // v1.27 fix #16 (passthrough): the capsule's pan + tap now live
+    // on the window, so they see EVERY touch in the window. Only
+    // accept touches that begin inside the capsule's frame (by
+    // location, not by touch.view — the touch was already forwarded
+    // to the native mini player by then, so touch.view is the
+    // accessory, not the capsule). Safari portrait only, and never
+    // while a modal is up (the capsule is covered then; a drag on
+    // the Now Playing sheet must never become a track change).
+    if ([self.capsuleWindowPans containsObject:gestureRecognizer] ||
+        [self.capsuleWindowTaps containsObject:gestureRecognizer]) {
+        if (![[self readStyle] isEqualToString:kStyleSafari]) return NO;
+        if (![self isPortraitInterface]) return NO;
+        if ([self isNowPlayingOpen]) return NO;
+        UIView *capsule = self.middleCapsule;
+        UIWindow *window = touch.window ?: [self hostWindow];
+        if (!capsule || !window) return NO;
+        CGPoint p = [touch locationInView:window];
+        CGRect f = [capsule convertRect:capsule.bounds toView:window];
+        if (!CGRectContainsPoint(f, p)) return NO;
+    }
     return YES;
 }
 
@@ -4590,7 +4665,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// threshold. Horizontal flick: next/previous with a slide transition.
 /// v9: taps are NOT handled here any more — the dedicated
 /// UITapGestureRecognizer (handleCapsuleTap:) owns them, because a
-/// pan never begins on a tap that barely moves.
+/// pan never begins on a tap that barely moves. v1.27 fix #16: the
+/// tap recognizer is gone — the capsule's touches are forwarded to
+/// the native mini player (passthrough), and the window tap only
+/// detects the tap so the 0.4s verify can fall back. The pan now
+/// lives on the window (same action, same thresholds).
 - (void)handleCapsulePan:(UIPanGestureRecognizer *)pan {
     UIView *capsule = self.middleCapsule;
     if (!capsule) return;
@@ -4668,6 +4747,204 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         default:
             break;
     }
+}
+
+#pragma mark - Passthrough tap (v1.27 fix #16)
+
+/// Is Now Playing open (a modal sheet presented from the tab bar
+/// controller)? Same test as the verify line. Used by the window
+/// recognizers' delegate (a covered capsule must never fire) and
+/// by the passthrough fallback verify.
+- (BOOL)isNowPlayingOpen {
+    UITabBarController *tabs = self.tabBarController;
+    return tabs && tabs.presentedViewController != nil;
+}
+
+/// CodaBarHostView.hitTest calls this for every touch that lands on
+/// the host. Return the native mini-player graphics view when the
+/// touch landed on the middle capsule (so the REAL touch goes to
+/// the REAL mini player and SwiftUI's own tap handling opens Now
+/// Playing), or nil to keep the normal hit. The play/pause button
+/// keeps its own UIControl touches — never forwarded. The side
+/// buttons are siblings of the capsule, never inside it, so they
+/// are unaffected. Gated to Safari portrait: the capsule only
+/// exists there, and in other styles the native mini player must
+/// be tapped directly.
+- (UIView *)passthroughTargetForHit:(UIView *)hit point:(CGPoint)point {
+    if (!self.enabled || !self.tabBarController) return nil;
+    if (![[self readStyle] isEqualToString:kStyleSafari]) return nil;
+    if (![self isPortraitInterface]) return nil;
+    UIView *capsule = self.middleCapsule;
+    if (!capsule || !capsule.window) return nil;
+    if (self.playPauseButton && [hit isDescendantOfView:self.playPauseButton]) return nil;
+    BOOL insideCapsule = (hit == capsule) || [hit isDescendantOfView:capsule];
+    if (!insideCapsule) return nil;
+    UIWindow *window = capsule.window;
+    UIView *target = [self passthroughTargetViewInWindow:window];
+    if (target) {
+        [self diagLog:@"TAP passthrough %@ (%.0fx%.0f @y=%.0f) for capsule tap at (%.0f,%.0f)",
+            NSStringFromClass([target class]), target.bounds.size.width, target.bounds.size.height,
+            [target convertPoint:CGPointZero toView:window].y, point.x, point.y];
+    } else {
+        [self diagLog:@"TAP passthrough no target for capsule tap at (%.0f,%.0f)",
+            point.x, point.y];
+    }
+    return target;
+}
+
+/// The native mini-player graphics view to forward capsule touches
+/// to. Cached (weak) while it stays in the same window and still
+/// passes the frame check — SwiftUI may rebuild the accessory, so
+/// a detached or reshaped view is re-located. The check
+/// (isNativeMiniPlayerGraphicsView) is frame-only, so it can never
+/// return a tab button, a song row, or the plugin's own bar.
+- (UIView *)passthroughTargetViewInWindow:(UIWindow *)window {
+    if (!window) return nil;
+    UIView *cached = self.passthroughTargetView;
+    if (cached && cached.window == window &&
+        [self isNativeMiniPlayerGraphicsView:cached inWindow:window]) return cached;
+    self.passthroughTargetView = nil;
+    UIView *acc = self.accessoryView;
+    if (acc && acc.window == window) {
+        if ([self isNativeMiniPlayerGraphicsView:acc inWindow:window]) {
+            self.passthroughTargetView = acc;
+            return acc;
+        }
+        UIView *g = [self findGraphicsViewInView:acc inWindow:window];
+        if (g) { self.passthroughTargetView = g; return g; }
+    }
+    UIView *found = [self locateAccessoryInMainWindow];
+    if (found && found.window == window) {
+        if ([self isNativeMiniPlayerGraphicsView:found inWindow:window]) {
+            self.passthroughTargetView = found;
+            return found;
+        }
+        UIView *g = [self findGraphicsViewInView:found inWindow:window];
+        if (g) { self.passthroughTargetView = g; return g; }
+    }
+    return nil;
+}
+
+/// Depth-first search for a native mini-player graphics view inside
+/// a subtree (the cached accessory is usually the container, not
+/// the graphics view itself). Scroll-view subtrees are skipped
+/// like every other locator — the accessory is never inside one.
+- (UIView *)findGraphicsViewInView:(UIView *)view inWindow:(UIWindow *)window {
+    if (!view || !window) return nil;
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self isNativeMiniPlayerGraphicsView:sub inWindow:window]) return sub;
+        UIView *deeper = [self findGraphicsViewInView:sub inWindow:window];
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
+/// Install the capsule's pan + tap on the window (one pair per live
+/// window, like the two-finger entry — a window change is
+/// recovered by the next call). The capsule itself owns no
+/// recognizers any more (fix #16), so without these the swipes
+/// would be dead. The delegate gates both to touches beginning
+/// inside the capsule's frame (shouldReceiveTouch), so touches
+/// anywhere else in the window never reach them. The pan keeps
+/// the default cancelsTouchesInView=YES: a recognised swipe
+/// cancels the touch already delivered to the accessory, so the
+/// native mini player cannot also react to the drag. The tap has
+/// cancelsTouchesInView=NO — it only DETECTS the tap for the
+/// 0.4s verify/fallback and must never steal the accessory's
+/// touch. The tap requires the pan to fail, so a drag never also
+/// fires the tap fallback.
+- (void)ensureCapsuleWindowRecognizers {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self ensureCapsuleWindowRecognizers]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (!self.capsuleWindowPans) self.capsuleWindowPans = [NSMutableSet set];
+    if (!self.capsuleWindowTaps) self.capsuleWindowTaps = [NSMutableSet set];
+    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
+    NSMutableSet *deadPans = [NSMutableSet set];
+    for (UIPanGestureRecognizer *gr in self.capsuleWindowPans) {
+        if (!gr.view || ![windows containsObject:gr.view]) [deadPans addObject:gr];
+    }
+    [self.capsuleWindowPans minusSet:deadPans];
+    NSMutableSet *deadTaps = [NSMutableSet set];
+    for (UITapGestureRecognizer *gr in self.capsuleWindowTaps) {
+        if (!gr.view || ![windows containsObject:gr.view]) [deadTaps addObject:gr];
+    }
+    [self.capsuleWindowTaps minusSet:deadTaps];
+    for (UIWindow *window in windows) {
+        if (!window) continue;
+        UIPanGestureRecognizer *pan = nil;
+        for (UIPanGestureRecognizer *gr in self.capsuleWindowPans) {
+            if (gr.view == window) { pan = gr; break; }
+        }
+        UITapGestureRecognizer *tap = nil;
+        for (UITapGestureRecognizer *gr in self.capsuleWindowTaps) {
+            if (gr.view == window) { tap = gr; break; }
+        }
+        if (!pan) {
+            pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleCapsulePan:)];
+            pan.delegate = self;
+            [window addGestureRecognizer:pan];
+            [self.capsuleWindowPans addObject:pan];
+        }
+        if (!tap) {
+            tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleCapsuleWindowTap:)];
+            tap.delegate = self;
+            tap.cancelsTouchesInView = NO;
+            [tap requireGestureRecognizerToFail:pan];
+            [window addGestureRecognizer:tap];
+            [self.capsuleWindowTaps addObject:tap];
+        }
+    }
+}
+
+/// Window tap detector (fix #16): the capsule's tap was already
+/// forwarded to the native mini player by hitTest, so this only
+/// finds out whether it worked. On fire, wait 0.4s (long enough
+/// for the sheet to present — presentedViewController is set
+/// synchronously at presentation start) and verify: if Now
+/// Playing is open, do nothing; if not, run the existing fallback
+/// chain (openNowPlayingAtPoint: reveal → direct hit → tap
+/// gesture → widest button → accessibility). That keeps the
+/// owner's phone working through the accessibility route even if
+/// the passthrough ever misses on it. A tap must never start
+/// playback or change a track — the fallback only ever opens Now
+/// Playing.
+- (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    if (![self isPortraitInterface]) return;
+    if (self.passthroughFallbackPending) return;
+    if (self.revealRetryPending) return;
+    UIWindow *window = (UIWindow *)tap.view;
+    if (![window isKindOfClass:[UIWindow class]]) window = [self hostWindow];
+    if (!window) return;
+    CGPoint pointInWindow = [tap locationInView:window];
+    [self diagLog:@"TAP passthrough tap at (%.0f,%.0f) style=safari acc=%p",
+        pointInWindow.x, pointInWindow.y, self.accessoryView];
+    self.passthroughFallbackPending = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.passthroughFallbackPending = NO;
+        UITabBarController *tabs = strongSelf.tabBarController;
+        if (!tabs) return;
+        BOOL open = [strongSelf isNowPlayingOpen];
+        UIViewController *top = [strongSelf topViewController];
+        [strongSelf diagLog:@"TAP verify nowPlaying=%d top=%@ presented=%@",
+            (int)open,
+            top ? CodaShortClassName([top class]) : @"-",
+            tabs.presentedViewController ? CodaShortClassName([tabs.presentedViewController class]) : @"-"];
+        if (open) return;
+        if (![[strongSelf readStyle] isEqualToString:kStyleSafari]) return;
+        if (![strongSelf isPortraitInterface]) return;
+        [strongSelf diagLog:@"TAP passthrough no open, fallback"];
+        [strongSelf openNowPlayingAtPoint:pointInWindow];
+    });
 }
 
 - (void)swipeUpToExplore {
@@ -4829,8 +5106,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 ///  v9 (self-check — see the v9 header note): the tap was never
 ///  DETECTED, so all of the above was moot. The capsule now has a
 ///  dedicated UITapGestureRecognizer (handleCapsuleTap:) that calls
-///  openNowPlayingAtPoint: with the tap's window point. Route 0
-///  below is reworked to hit-test the WINDOW at the accessory's
+///  openNowPlayingAtPoint: with the tap's window point. v1.27 fix
+///  #16: that recognizer is gone — the capsule's touches are
+///  forwarded to the native mini player (passthrough), and this
+///  method is now only the FALLBACK, called by the window tap's
+///  0.4s verify when the passthrough did not open Now Playing.
+///  Route 0 below is reworked to hit-test the WINDOW at the accessory's
 ///  track-summary point (converted to window coordinates) with
 ///  UIKit's real hitTest — the real front-to-back order — instead
 ///  of hit-testing the accessory's own subtree. The older routes
