@@ -31,7 +31,8 @@ jobs:
             -o CodaTweak.dylib src/CodaTweak.m \
             -framework UIKit -framework Foundation \
             -framework CoreGraphics -framework QuartzCore \
-            -framework MediaPlayer -framework AVFoundation
+            -framework MediaPlayer -framework AVFoundation \
+            -framework CoreMotion
           file CodaTweak.dylib
           otool -L CodaTweak.dylib
           otool -l CodaTweak.dylib | grep -A2 LC_ID_DYLIB

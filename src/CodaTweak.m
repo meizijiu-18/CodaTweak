@@ -909,6 +909,7 @@
 
 #import <UIKit/UIKit.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <CoreMotion/CoreMotion.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -940,6 +941,8 @@ static NSString * const kStyleDefaultsKey = @"settings.bottomBarStyle";
 // v1.26 (thirteenth pass): diagnostic-log on/off switch, persisted
 // separately from the style so the switch survives restarts.
 static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
+// v1.29: landscape CoverFlow gravity scroll toggle (default OFF).
+static NSString * const kGravityFlowEnabledDefaultsKey = @"CodaTweakGravityFlowEnabled";
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -2044,6 +2047,26 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) NSTimer *traceShowNowPlayingTimer;
 @property (nonatomic, assign) BOOL traceShowNowPlayingKnown;
 @property (nonatomic, assign) BOOL traceLastShowNowPlaying;
+// v1.29: landscape CoverFlow gravity scroll. gravityEnabled is the
+// persisted toggle (default OFF). gravityMotion is the CoreMotion
+// manager (created lazily, only while the feature is active).
+// gravityHost is the CoverFlow host view (weak — the app owns it;
+// re-located when it leaves the window). gravityCardLayers caches
+// the card layers found under the host (strong refs so a SwiftUI
+// rebuild cannot drop them mid-shift). gravityRollBaseline is the
+// attitude.roll captured when motion starts (tilt is measured as a
+// delta from it, so the reference frame does not matter).
+// gravityLastStepTime throttles the visual steps; gravityRunning
+// tracks whether motion updates are live.
+@property (nonatomic, assign) BOOL gravityEnabled;
+@property (nonatomic, strong) CMMotionManager *gravityMotion;
+@property (nonatomic, weak) UIView *gravityHost;
+@property (nonatomic, strong) NSArray<CALayer *> *gravityCardLayers;
+@property (nonatomic, assign) double gravityRollBaseline;
+@property (nonatomic, assign) BOOL gravityRollBaselineKnown;
+@property (nonatomic, assign) CFAbsoluteTime gravityLastStepTime;
+@property (nonatomic, assign) BOOL gravityRunning;
+@property (nonatomic, assign) BOOL gravityHostLogged;
 // v23: TWO-finger long-press entry (a UILongPressGestureRecognizer
 // with numberOfTouchesRequired = 2, ~0.6s). This is NOT the v9
 // single-finger long-press (capsule / native tab bar) that the user
@@ -2156,6 +2179,23 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc;
 - (void)writeAccessoryBreadcrumb:(UIView *)view;
 - (void)setDiagLogEnabled:(BOOL)enabled;
+- (void)setGravityEnabled:(BOOL)enabled;
+// v1.29: landscape CoverFlow gravity scroll — 1s lifecycle tick
+// (called from the settings-entry heartbeat), CoreMotion start/stop,
+// CoverFlow locator, and the visual step that shifts the card
+// layers. The step is VISUAL-ONLY (see gravityStepBy:): the app's
+// own selection does not follow, because the carousel is a SwiftUI
+// @State object (CoverFlowMotion/CoverFlowFlip) with no ObjC-visible
+// entry point — see the header comment on gravityStepBy:.
+- (void)gravityTick;
+- (void)gravityStart;
+- (void)gravityStop;
+- (BOOL)gravityLocateCoverFlow;
+- (void)gravityCollectCardLayersInLayer:(CALayer *)layer into:(NSMutableArray<CALayer *> *)out depth:(NSInteger)depth;
+- (BOOL)gravityLayerHasCoverFlowCard:(CALayer *)layer depth:(NSInteger)depth;
+- (void)gravityWalkView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea;
+- (void)gravityMotionHandler:(CMDeviceMotion *)motion error:(NSError *)error;
+- (void)gravityStepBy:(NSInteger)direction rollDelta:(double)rollDelta;
 // TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
 // and run the report-only symbol scan once. Additive only.
 - (void)traceStart;
@@ -2190,8 +2230,8 @@ static NSString *CodaShortClassName(Class cls) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.28" (v1.28: this build
-/// renames it from v1.27 so the installed version is visible), a segmented picker
+/// section exactly: title "CodaTweak v1.29" (v1.29: this build
+/// renames it from v1.28 so the installed version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
 /// The section header above the picker stays "底栏样式" — only the
@@ -2215,7 +2255,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.28";
+    self.title = @"CodaTweak v1.29";
     return self;
 }
 
@@ -2228,13 +2268,17 @@ static NSString *CodaShortClassName(Class cls) {
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
+    // v1.29: the gravity-scroll on/off switch row.
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaGravitySwitchCell"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self refreshSegmentedControl];
     // v1.26 (eighth pass): the log is current when the page opens.
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+    // v1.29: the diagnostic-log section is now section 2 (the
+    // gravity section sits above it at section 1).
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
 }
 
 - (void)refreshSegmentedControl {
@@ -2256,21 +2300,26 @@ static NSString *CodaShortClassName(Class cls) {
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    // v1.29: section 1 is the gravity-scroll toggle (1 row);
+    // the diagnostic-log section moved to section 2 (still 4 rows);
+    // section 3 is the repo link row, the very bottom of the panel.
     // v1.26 (thirteenth pass): section 1 is now 4 rows — log text,
     // log switch, clear, copy to clipboard.
     // v1.26 (repo link): section 2 is the repo link row, the very
     // bottom of the panel.
     if (section == 0) return 1;
-    if (section == 1) return 4;
+    if (section == 1) return 1;
+    if (section == 2) return 4;
     return 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"底栏样式";
-    if (section == 1) return @"诊断日志";
+    if (section == 1) return @"重力滚动";
+    if (section == 2) return @"诊断日志";
     return nil;
 }
 
@@ -2279,6 +2328,10 @@ static NSString *CodaShortClassName(Class cls) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
     }
     if (section == 1) {
+        // v1.29: gravity scroll caption — what the toggle does.
+        return @"横屏打开专辑或歌单的 CoverFlow 时，左右倾斜手机可以滚动唱片；回到水平就停下。只在横屏 CoverFlow 页面生效。";
+    }
+    if (section == 2) {
         // v1.26 (thirteenth pass): footer mentions the switch and the
         // copy button, so the section explains itself.
         return @"切后台回来、点胶囊后，打开这里截图发给开发者。关掉“诊断日志”就不再记新日志；“复制到剪贴板”把全部日志复制到剪贴板。";
@@ -2288,6 +2341,21 @@ static NSString *CodaShortClassName(Class cls) {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 1) {
+        // v1.29: gravity-scroll on/off switch. Same switch-row
+        // pattern as the diagnostic-log switch (section 2, row 1).
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaGravitySwitchCell" forIndexPath:indexPath];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = @"横屏 CoverFlow 重力滚动";
+        UISwitch *sw = (UISwitch *)cell.accessoryView;
+        if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+            sw = [[UISwitch alloc] init];
+            [sw addTarget:self action:@selector(gravitySwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+        }
+        sw.on = [[CodaTweakManager sharedManager] gravityEnabled];
+        return cell;
+    }
+    if (indexPath.section == 2) {
         if (indexPath.row == 0) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -2342,7 +2410,7 @@ static NSString *CodaShortClassName(Class cls) {
         cell.textLabel.textColor = [UIColor systemRedColor];
         return cell;
     }
-    if (indexPath.section == 2) {
+    if (indexPath.section == 3) {
         // v1.26 (repo link): the plugin-repo link row, at the very
         // bottom of the panel, below the diagnostic-log section.
         // Same look as the copy/clear rows (centered, blue text);
@@ -2384,26 +2452,26 @@ static NSString *CodaShortClassName(Class cls) {
 }
 
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 1 && indexPath.row == 0) return 300;
+    if (indexPath.section == 2 && indexPath.row == 0) return 300;
     return 56;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 2 && indexPath.row == 0) {
+    if (indexPath.section == 3 && indexPath.row == 0) {
         // v1.26 (repo link): open the plugin repo in Safari. No
         // in-app webview, no confirmation dialog, no long press.
         NSURL *url = [NSURL URLWithString:@"https://github.com/meizijiu-18/CodaTweak"];
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
         return;
     }
-    if (indexPath.section == 1 && indexPath.row == 2) {
+    if (indexPath.section == 2 && indexPath.row == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
         [manager diagLog:@"LOG cleared by user"];
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
     }
-    if (indexPath.section == 1 && indexPath.row == 3) {
+    if (indexPath.section == 2 && indexPath.row == 3) {
         // v1.26 (thirteenth pass): copy the WHOLE log (all lines,
         // not just the last 40 shown) to the system clipboard.
         // No file, no share sheet, no mail. The row flips to
@@ -2414,13 +2482,13 @@ static NSString *CodaShortClassName(Class cls) {
         [[UIPasteboard generalPasteboard] setString:text];
         [manager diagLog:@"LOG copied to clipboard (%lu lines)", (unsigned long)manager.diagLogLines.count];
         self.copyFeedbackShown = YES;
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.copyFeedbackShown = NO;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
         });
     }
 }
@@ -2429,6 +2497,13 @@ static NSString *CodaShortClassName(Class cls) {
 /// new lines (existing lines stay); on resumes recording.
 - (void)diagLogSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setDiagLogEnabled:sender.isOn];
+}
+
+/// v1.29: the gravity-scroll switch. Off stops motion updates
+/// (and the 1s tick no-ops); on lets the tick start them when the
+/// phone is in landscape on a CoverFlow page.
+- (void)gravitySwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setGravityEnabled:sender.isOn];
 }
 
 #pragma mark - Style change
@@ -2483,6 +2558,12 @@ static NSString *CodaShortClassName(Class cls) {
         // is OFF.
         id diagEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kDiagLogEnabledDefaultsKey];
         manager.diagLogEnabled = diagEnabled ? [diagEnabled boolValue] : NO;
+        // v1.29: gravity-scroll switch, OFF unless the user turned
+        // it on (persisted separately from the style). A stored
+        // preference is respected; only the fresh-install default
+        // is OFF.
+        id gravityEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kGravityFlowEnabledDefaultsKey];
+        manager.gravityEnabled = gravityEnabled ? [gravityEnabled boolValue] : NO;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
         manager.lastDiagSelectedIndex = -1;
         manager.lastDiagGetter = -99;
@@ -2921,6 +3002,21 @@ static NSString *CodaShortClassName(Class cls) {
     [[NSUserDefaults standardUserDefaults] synchronize];
     if (enabled) [self traceStart];
     else [self traceStop];
+}
+
+/// v1.29: persist the gravity-scroll switch (settings page).
+/// Manual setter so the value survives restarts. Assigns the ivar
+/// directly — self.gravityEnabled here would recurse into this very
+/// setter. Turning it off stops motion updates immediately; turning
+/// it on lets the 1s tick start them when the phone is in landscape
+/// on a CoverFlow page.
+- (void)setGravityEnabled:(BOOL)enabled {
+    _gravityEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kGravityFlowEnabledDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"GRAVITY toggle %@", enabled ? @"ON" : @"OFF"];
+    if (!enabled) [self gravityStop];
+    else [self gravityTick];
 }
 
 /// The main VERTICAL scroll view of the currently selected tab —
@@ -4527,6 +4623,10 @@ static NSString *CodaShortClassName(Class cls) {
         // the Safari bar staying in force, and a leaked bar row
         // in a non-Safari style being torn down.
         [strongSelf handleOrientationIfChanged];
+        // v1.29: gravity CoverFlow lifecycle (1s tick — start motion
+        // only in landscape on a CoverFlow page with the toggle ON,
+        // stop it otherwise). Additive; no bar method is touched.
+        [strongSelf gravityTick];
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
@@ -7363,6 +7463,340 @@ static void collectAccessibleElementsInView(UIView *view,
             self.dismissalTransitionInFlight = NO;
         }];
     }
+}
+
+#pragma mark - Gravity CoverFlow scroll (v1.29)
+
+/// Landscape CoverFlow gravity scroll (v1.29, built fresh on v1.28 —
+/// the record-player overlay module is gone entirely).
+///
+/// What the video shows: the phone in landscape, a CoverFlow carousel
+/// of album covers; rolling/tilting the phone scrolls the carousel
+/// left/right through the covers. This reproduces that with the
+/// device's gravity vector.
+///
+/// INVESTIGATION (binary, beta3 0.1.6-beta3, 317,019 symbols) — where
+/// the carousel lives and how it is driven:
+///  * The carousel is a SwiftUI view (PhoneCoverFlow) in the ROOT /
+///    landscape-chrome layer (beside GlassTabBar / IOSMiniPlayerBar /
+///    LandscapeChromeBar), NOT inside the album page's NavigationStack
+///    view. That is why the old walk of top.view (which only looked
+///    inside the album page) never found it (cf=NONE in every log) —
+///    it was looking in the wrong tree.
+///    This locator walks ALL windows from their root views.
+///  * The carousel is drawn by Core Animation: CoverFlowFlipHost (a
+///    plain UIView) hosts flip.root (CALayer), whose sublayers are
+///    CoverFlowCardLayers. The engine is CodaCore.CoverFlowFlip
+///    (root: CALayer, card(at:geometry:), arrive(row:index:),
+///    slideIn(row:index:), resting: CoverFlowItem?) plus
+///    CodaCore.CoverFlowMotion (tick(count:), presented/target:
+///    CGFloat, ticker: CoverFlowTicker, a UISelectionFeedbackGenerator).
+///    Both are @State objects inside SwiftUI views.
+///  * There is NO ObjC-visible entry point to drive the carousel's
+///    own selection: no CoverFlow selector exists in the ObjC runtime,
+///    the Swift methods (tick / arrive / slideIn) need a @State
+///    instance that is not reachable from ObjC, and the carousel is
+///    driven by a SwiftUI DragGesture — synthesised UITouch via
+///    [window sendEvent:] was PROVEN ignored by SwiftUI (v1.27 fixes
+///    9 and 11). Coda already links CoreMotion, but only for
+///    ShakeOrientationController / ShakeDetector (shake detection),
+///    not for CoverFlow scrolling.
+///  * So the drive here is VISUAL-ONLY (gravityStepBy:): it shifts
+///    each CoverFlowCardLayer to its neighbour's pose (position +
+///    transform + zPosition + opacity), animated. The app's own
+///    selection (CoverFlowMotion presented/target, CoverFlowFlip
+///    resting) does NOT change. Tapping a card still hits the
+///    visually-centred card (hit-testing uses the layer's visual
+///    position), so the app converges on tap; and the app re-asserts
+///    its own layout on the next drag / state change (snap-back).
+///    This is stated plainly in the log on every step
+///    ("visual-only") and in the delivery report — it is not
+///    presented as driving the app's selection.
+///
+/// Tilt measurement: the phone is rolled in-plane (about the screen
+/// normal, device Z) — the video shows the phone rotating like a
+/// steering wheel. That rotation moves the gravity vector inside the
+/// device X-Y plane, so the tilt is atan2(gravity.y, gravity.x),
+/// measured as a DELTA from a baseline captured when motion starts
+/// (so the attitude reference frame and the landscapeLeft/
+/// landscapeRight flip do not matter — the delta is + when the
+/// right edge goes down in either orientation). A dead zone kills
+/// jitter; more tilt steps faster; level stops. The handler also
+/// requires the gravity X-Y magnitude > 0.3 (the phone is not
+/// face-up/face-down, where the in-plane angle is noise).
+///
+/// Lifecycle: the 1s heartbeat calls gravityTick, which starts
+/// motion only when (toggle ON + landscape + a CoverFlow host with
+/// cards is on screen) and stops it otherwise — so no motion updates
+/// run in portrait, on non-CoverFlow pages, or with the toggle OFF
+/// (battery + no side effects). The bottom bar, mini player and
+/// portrait mode are never touched.
+- (void)gravityTick {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self gravityTick]; });
+        return;
+    }
+    if (!self.enabled || !self.tabBarController) { [self gravityStop]; return; }
+    if (!self.gravityEnabled) { [self gravityStop]; return; }
+    if ([self isPortraitInterface]) { [self gravityStop]; return; }
+    // Landscape + toggle ON: is a CoverFlow actually on screen?
+    if (![self gravityLocateCoverFlow]) {
+        [self gravityStop];
+        return;
+    }
+    if (!self.gravityRunning) [self gravityStart];
+}
+
+- (void)gravityStart {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self gravityStart]; });
+        return;
+    }
+    if (self.gravityRunning) return;
+    if (!self.gravityMotion) self.gravityMotion = [[CMMotionManager alloc] init];
+    CMMotionManager *motion = self.gravityMotion;
+    if (!motion.deviceMotionAvailable) {
+        [self diagLog:@"GRAVITY no device motion (unavailable)"];
+        return;
+    }
+    self.gravityRollBaselineKnown = NO;
+    self.gravityLastStepTime = 0;
+    motion.deviceMotionUpdateInterval = 1.0 / 30.0;
+    __weak typeof(self) weakSelf = self;
+    [motion startDeviceMotionUpdatesToQueue:[NSOperationQueue mainQueue]
+                               withHandler:^(CMDeviceMotion *motionData, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf gravityMotionHandler:motionData error:error];
+    }];
+    self.gravityRunning = YES;
+    [self diagLog:@"GRAVITY motion started"];
+}
+
+- (void)gravityStop {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self gravityStop]; });
+        return;
+    }
+    if (self.gravityMotion) [self.gravityMotion stopDeviceMotionUpdates];
+    if (self.gravityRunning) [self diagLog:@"GRAVITY motion stopped"];
+    self.gravityRunning = NO;
+    self.gravityRollBaselineKnown = NO;
+    self.gravityHost = nil;
+    self.gravityCardLayers = nil;
+    self.gravityHostLogged = NO;
+}
+
+/// Find the CoverFlow host view + card layers. Walks ALL windows
+/// from their root views (the carousel lives in the root /
+/// landscape-chrome layer, not in the top VC's view). Caches the
+/// host (weak) + card layers; re-validates the host is still in a
+/// window on each call. Returns YES when a host with >= 1 card
+/// layer is cached. Logs the host once per appearance (class, frame,
+/// card count, gesture recognisers) and a missing-host line once
+/// per missing stretch, so the 1s tick does not flood the ring.
+- (BOOL)gravityLocateCoverFlow {
+    if (self.gravityHost && self.gravityHost.window) {
+        NSMutableArray<CALayer *> *cards = [NSMutableArray array];
+        [self gravityCollectCardLayersInLayer:self.gravityHost.layer into:cards depth:0];
+        if (cards.count > 0) {
+            self.gravityCardLayers = [cards copy];
+            self.gravityHostLogged = NO;
+            return YES;
+        }
+        self.gravityHost = nil;
+        self.gravityCardLayers = nil;
+    }
+    UIView *bestHost = nil;
+    CGFloat bestArea = 0;
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (!window) continue;
+        NSInteger remaining = 4000;
+        UIView *host = nil;
+        CGFloat area = 0;
+        [self gravityWalkView:window depth:0 remaining:&remaining host:&host hostArea:&area];
+        if (host && area > bestArea) { bestHost = host; bestArea = area; }
+    }
+    if (!bestHost) {
+        if (!self.gravityHostLogged) {
+            [self diagLog:@"GRAVITY no CoverFlow host (all windows searched)"];
+            self.gravityHostLogged = YES;
+        }
+        self.gravityCardLayers = nil;
+        return NO;
+    }
+    NSMutableArray<CALayer *> *cards = [NSMutableArray array];
+    [self gravityCollectCardLayersInLayer:bestHost.layer into:cards depth:0];
+    if (cards.count == 0) {
+        if (!self.gravityHostLogged) {
+            [self diagLog:@"GRAVITY host found but 0 card layers class=%@", NSStringFromClass([bestHost class])];
+            self.gravityHostLogged = YES;
+        }
+        self.gravityCardLayers = nil;
+        return NO;
+    }
+    BOOL isNewHost = (bestHost != self.gravityHost);
+    self.gravityHost = bestHost;
+    self.gravityCardLayers = [cards copy];
+    self.gravityHostLogged = NO;
+    if (isNewHost) {
+        NSArray *recogs = bestHost.gestureRecognizers ?: @[];
+        NSMutableArray *recogNames = [NSMutableArray array];
+        for (UIGestureRecognizer *r in recogs) [recogNames addObject:NSStringFromClass([r class])];
+        [self diagLog:@"GRAVITY host %@ %@ cards=%lu recogs=[%@]", NSStringFromClass([bestHost class]), NSStringFromCGRect(bestHost.frame), (unsigned long)cards.count, [recogNames componentsJoinedByString:@","]];
+    }
+    return YES;
+}
+
+/// Walk a view subtree (depth <= 20, bounded) looking for the
+/// outermost view whose layer subtree contains a CoverFlowCardLayer.
+/// Returns the LARGEST such view (the host, not a card's own view).
+- (void)gravityWalkView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea {
+    if (!view || *remaining <= 0 || depth > 20) return;
+    (*remaining)--;
+    if ([self gravityLayerHasCoverFlowCard:view.layer depth:6]) {
+        CGFloat area = view.bounds.size.width * view.bounds.size.height;
+        if (area > *outArea) { *outArea = area; *outHost = view; }
+        return;
+    }
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        [self gravityWalkView:sub depth:depth + 1 remaining:remaining host:outHost hostArea:outArea];
+    }
+}
+
+/// YES when a CoverFlowCardLayer exists in this layer's subtree
+/// (depth levels below it). The structure is host.layer ->
+/// flip.root -> cards, so depth 2 would suffice; 6 tolerates
+/// intermediate layers.
+- (BOOL)gravityLayerHasCoverFlowCard:(CALayer *)layer depth:(NSInteger)depth {
+    if (!layer || depth < 0) return NO;
+    for (CALayer *sub in layer.sublayers) {
+        if ([NSStringFromClass([sub class]) containsString:@"CoverFlowCardLayer"]) return YES;
+        if (depth > 0 && [self gravityLayerHasCoverFlowCard:sub depth:depth - 1]) return YES;
+    }
+    return NO;
+}
+
+/// Collect every CoverFlowCardLayer under this layer (depth <= 8).
+- (void)gravityCollectCardLayersInLayer:(CALayer *)layer into:(NSMutableArray<CALayer *> *)out depth:(NSInteger)depth {
+    if (!layer || depth > 8) return;
+    for (CALayer *sub in layer.sublayers) {
+        if ([NSStringFromClass([sub class]) containsString:@"CoverFlowCardLayer"]) [out addObject:sub];
+        [self gravityCollectCardLayersInLayer:sub into:out depth:depth + 1];
+    }
+}
+
+/// CoreMotion device-motion handler (main queue, ~30 Hz). Measures
+/// the in-plane tilt as a delta from the baseline captured on the
+/// first sample, and steps the carousel when the tilt is past the
+/// dead zone and the repeat interval (which shrinks with tilt) has
+/// elapsed. Stops are handled by the 1s tick, but the handler also
+/// no-ops immediately if the toggle went off or the phone left
+/// landscape (it can outlive a rotation by one sample).
+- (void)gravityMotionHandler:(CMDeviceMotion *)motion error:(NSError *)error {
+    if (error) {
+        [self diagLog:@"GRAVITY motion error %@", error.localizedDescription ?: @"?"];
+        [self gravityStop];
+        return;
+    }
+    if (!motion) return;
+    if (!self.gravityEnabled || [self isPortraitInterface]) return;
+    CMAcceleration g = motion.gravity;
+    // The phone must not be face-up / face-down: the in-plane angle
+    // is noise when the gravity X-Y magnitude is small.
+    if (hypot(g.x, g.y) < 0.3) return;
+    double tilt = atan2(g.y, g.x);
+    if (!self.gravityRollBaselineKnown) {
+        self.gravityRollBaseline = tilt;
+        self.gravityRollBaselineKnown = YES;
+        [self diagLog:@"GRAVITY baseline tilt=%.3f grav=(%.2f,%.2f,%.2f)", tilt, g.x, g.y, g.z];
+        return;
+    }
+    double delta = tilt - self.gravityRollBaseline;
+    while (delta > M_PI) delta -= 2 * M_PI;
+    while (delta < -M_PI) delta += 2 * M_PI;
+    static const double kGravityDeadZone = 0.12; // ~7 degrees
+    if (fabs(delta) < kGravityDeadZone) return;
+    // Repeat interval: 0.8s just past the dead zone, down to 0.22s
+    // at a hard tilt (~0.6 rad / 34 deg past the dead zone).
+    double excess = fabs(delta) - kGravityDeadZone;
+    double interval = 0.8 - (excess / 0.5) * 0.58;
+    if (interval < 0.22) interval = 0.22;
+    if (interval > 0.8) interval = 0.8;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.gravityLastStepTime > 0 && (now - self.gravityLastStepTime) < interval) return;
+    self.gravityLastStepTime = now;
+    // delta > 0: right edge down -> next card. (Sign is a best
+    // guess from the gravity geometry — the log line on every step
+    // shows rollDelta + direction, so a device test proves whether
+    // it is inverted; flipping it is a one-line change.)
+    NSInteger direction = (delta > 0) ? 1 : -1;
+    [self gravityStepBy:direction rollDelta:delta];
+}
+
+/// ONE visual step of the carousel (see the header comment above:
+/// VISUAL-ONLY — the app's own selection does not follow).
+/// direction +1 (next): every card takes the pose of the card to
+/// its right, so the content moves left and the next cover comes to
+/// centre. direction -1: every card takes the left neighbour.
+/// A card's "pose" is its position + transform + zPosition +
+/// opacity, copied wholesale from its neighbour (no transform math,
+/// so the 3D perspective stays exactly the app's own). The trailing
+/// edge card has no neighbour to copy — it is extrapolated one slot
+/// further in the scroll direction (same position step as its
+/// neighbour, own transform kept). Animated 0.28s ease-in-out.
+/// If the app only creates layers for visible cards, the incoming
+/// slot has no card to fill it and a gap shows at the far edge —
+/// the step log records the card count and the host frame so the
+/// device log reveals whether off-screen cards exist.
+- (void)gravityStepBy:(NSInteger)direction rollDelta:(double)rollDelta {
+    if (!self.gravityHost || !self.gravityHost.window) return;
+    NSArray<CALayer *> *cards = self.gravityCardLayers;
+    if (cards.count < 2) {
+        [self diagLog:@"GRAVITY step skipped cards=%lu", (unsigned long)cards.count];
+        return;
+    }
+    NSArray<CALayer *> *sorted = [cards sortedArrayUsingComparator:^NSComparisonResult(CALayer *a, CALayer *b) {
+        CGFloat xa = a.position.x, xb = b.position.x;
+        if (xa < xb) return NSOrderedAscending;
+        if (xa > xb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    NSUInteger n = sorted.count;
+    NSMutableArray *poses = [NSMutableArray arrayWithCapacity:n];
+    for (CALayer *card in sorted) {
+        [poses addObject:@{ @"position": [NSValue valueWithCGPoint:card.position],
+                            @"transform": [NSValue valueWithCATransform3D:card.transform],
+                            @"z": @(card.zPosition),
+                            @"opacity": @(card.opacity) }];
+    }
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:0.28];
+    [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
+    for (NSUInteger i = 0; i < n; i++) {
+        NSInteger src = (direction > 0) ? (NSInteger)i + 1 : (NSInteger)i - 1;
+        CALayer *card = sorted[i];
+        if (src >= 0 && src < (NSInteger)n) {
+            NSDictionary *pose = poses[(NSUInteger)src];
+            card.position = [pose[@"position"] CGPointValue];
+            card.transform = [pose[@"transform"] CATransform3DValue];
+            card.zPosition = [pose[@"z"] doubleValue];
+            card.opacity = [pose[@"opacity"] floatValue];
+        } else {
+            // Trailing edge: extrapolate one slot further in the
+            // scroll direction (same position step as the neighbour
+            // on the other side, own transform kept).
+            NSUInteger neighbour = (direction > 0) ? (n - 2) : 1;
+            CGPoint p = [poses[i][@"position"] CGPointValue];
+            CGPoint q = [poses[neighbour][@"position"] CGPointValue];
+            CGPoint own = p;
+            // step = own - neighbour (the slot spacing, signed)
+            card.position = CGPointMake(own.x + (own.x - q.x), own.y + (own.y - q.y));
+        }
+    }
+    [CATransaction commit];
+    [self diagLog:@"GRAVITY step dir=%+ld rollDelta=%.3f cards=%lu (visual-only)", (long)direction, rollDelta, (unsigned long)cards.count];
 }
 
 #pragma mark - Notifications
