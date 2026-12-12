@@ -2272,20 +2272,15 @@ static NSString *CodaShortClassName(Class cls) {
 - (NSString *)gravityOrientationString;
 - (void)gravityMotionHandler:(CMDeviceMotion *)motion error:(NSError *)error;
 - (void)gravityStepBy:(NSInteger)direction rollDelta:(double)rollDelta;
-// v1.29 drag test: the swipe that replaces the visual step.
-// gravityDragStepInDirection: is called from the motion handler
-// instead of gravityStepBy: — it starts / advances / ends a
-// synthesised drag whose speed follows the tilt. The event /
-// touch construction (gravityEventForTouch:, gravityNewDragTouch…)
-// is the v1.27 fix 10/11 construction rebuilt from the fix-10
-// notes (fix 11's commit is orphaned): prefer UITouchesEvent,
-// attach by writing the touch set / by-window dict directly into
-// the event's touch ivars — NEVER -_addTouch: on a bare event
-// (fix 10 crashed: NULL touches dictionary). Every send is
-// verified with -allTouches first. gravityCentreCard /
-// gravityLogCardDetails / gravityLogCentreCard: are the
-// observables for the drag test (the centre card must move if
-// the app's gesture recognised the drag).
+// v1.29 drag test — HARD-DISABLED 2026-12-12 (see the DRAG
+// DISABLED note in the gravity header comment and gravitySendTouch:):
+// the synthesised drag crashed UIKit (.ips 121922), so no drag is
+// ever started or sent. These methods remain only as no-ops /
+// state resets; do NOT re-enable them. gravityDragStepInDirection:
+// is called from the motion handler and returns immediately;
+// gravityDragEndAtPoint: / gravityDragDropWithReason: only reset
+// state (no send). gravityCentreCard / gravityLogCardDetails /
+// gravityLogCentreCard: remain as diagnostics.
 - (void)gravityDragStepInDirection:(NSInteger)direction rollDelta:(double)rollDelta;
 - (void)gravityDragBeginInDirection:(NSInteger)direction rollDelta:(double)rollDelta;
 - (void)gravityDragAdvance;
@@ -7671,9 +7666,22 @@ static void collectAccessibleElementsInView(UIView *view,
 ///    (NSDictionary copies keys; UIWindow has no copyWithZone:).
 ///    Fixed in gravityEventForTouch: (retain-only CFDictionary,
 ///    strict ivar matching, whole construction in @try/@catch,
-///    verified with -allTouches and -touchesForWindow:). The
-///    drag stays ENABLED; any verification failure aborts the
-///    drag and logs it, so a rotation can never crash.
+///    verified with -allTouches and -touchesForWindow:).
+///  * DRAG DISABLED (2026-12-12, .ips CodaIOS-2026-12-12-121922.ips):
+///    the fixed build crashed AGAIN, differently — UIKit itself
+///    crashed processing the sent event: [UITouchesEvent
+///    _gestureRecognizersForWindow:] does CFDictionaryGetValue on
+///    the event's internal by-window gesture-recogniser map, which
+///    only the real touch pipeline builds (NULL -> EXC_BAD_ACCESS).
+///    The plugin cannot populate that map (the CoverFlow's
+///    DragGesture recognisers are SwiftUI-internal), so the drag
+///    route is CLOSED — it either crashes or is ignored. Do NOT
+///    patch the event further or hunt for that ivar. The drag is
+///    hard-disabled in code (gravitySendTouch: returns NO;
+///    gravityDragStep/Begin/Advance return immediately); the
+///    gravity toggle now only drives diagnostic logging / probe.
+///    The visual step stays dormant too (proven not visible), so
+///    gravity scrolling via these routes is not achievable.
 ///
 /// Tilt measurement: the phone is rolled in-plane (about the screen
 /// normal, device Z) — the video shows the phone rotating like a
@@ -8347,12 +8355,11 @@ static void collectAccessibleElementsInView(UIView *view,
 /// slot has no card to fill it and a gap shows at the far edge —
 /// the step log records the card count and the host frame so the
 /// device log reveals whether off-screen cards exist.
-/// DORMANT in the v1.29 drag-test build (2026-12-12): the user saw
-/// no scrolling from this step, so the drag drive
-/// (gravityDragStepInDirection:) is the active mechanism and this
+/// DORMANT (2026-12-12): the user saw no scrolling from this step,
+/// and the drag drive that replaced it was then proven to crash
+/// UIKit and hard-disabled. Both scroll routes are closed, so this
 /// method is not called from the motion handler. Kept in the file
-/// so it can be re-enabled if the drag test fails — do not delete
-/// it in this build.
+/// for reference — do not re-enable it in this build.
 - (void)gravityStepBy:(NSInteger)direction rollDelta:(double)rollDelta {
     if (!self.gravityHost || !self.gravityHost.window) return;
     NSArray<CALayer *> *cards = self.gravityCardLayers;
@@ -8411,6 +8418,11 @@ static void collectAccessibleElementsInView(UIView *view,
 /// step: 0.8s just past the dead zone, down to 0.22s at a hard
 /// tilt — more tilt = faster swipes = faster scrolling).
 - (void)gravityDragStepInDirection:(NSInteger)direction rollDelta:(double)rollDelta {
+    // HARD-DISABLED (2026-12-12): the synthesised drag crashes
+    // UIKit (see gravitySendTouch:). No drag is ever started.
+    static BOOL dragDisabledLogged = NO;
+    if (!dragDisabledLogged) { dragDisabledLogged = YES; [self diagLog:@"GRAVITY drag DISABLED (synthesised touch crashes UIKit) — no scrolling"]; }
+    return;
     if (!self.gravityHost || !self.gravityHost.window) { [self gravityDragDropWithReason:@"no-host"]; return; }
     if (self.gravityDragState == 1) {
         [self gravityDragAdvance];
@@ -8436,6 +8448,8 @@ static void collectAccessibleElementsInView(UIView *view,
 /// the touch (a recogniser gets touches for its own view and
 /// descendants, so the view must be the hit view, not the host).
 - (void)gravityDragBeginInDirection:(NSInteger)direction rollDelta:(double)rollDelta {
+    // HARD-DISABLED (2026-12-12): never start a synthesised drag.
+    return;
     if (self.gravityDragState == 1) return;
     UIView *host = self.gravityHost;
     UIWindow *window = host.window;
@@ -8492,6 +8506,8 @@ static void collectAccessibleElementsInView(UIView *view,
 /// the swipe reaches its end point. A failed send drops the drag
 /// (no half-open gesture left behind).
 - (void)gravityDragAdvance {
+    // HARD-DISABLED (2026-12-12): never advance a synthesised drag.
+    return;
     if (self.gravityDragState != 1 || !self.gravityDragTouch) return;
     UIView *host = self.gravityHost;
     UIWindow *window = host.window;
@@ -8736,6 +8752,18 @@ static void collectAccessibleElementsInView(UIView *view,
 /// (logged inside gravityEventForTouch:) — the caller drops the
 /// drag instead of sending a half-built event.
 - (BOOL)gravitySendTouch:(UITouch *)touch {
+    // HARD-DISABLED (2026-12-12, .ips CodaIOS-2026-12-12-121922.ips):
+    // the first crash fix let the event be built, verified and
+    // sent, but UIKit itself crashed processing it:
+    // [UITouchesEvent _gestureRecognizersForWindow:] does
+    // CFDictionaryGetValue on the event's internal by-window
+    // gesture-recogniser map, which only the real touch pipeline
+    // builds (NULL dictionary -> EXC_BAD_ACCESS). The plugin
+    // cannot populate that map (the CoverFlow's DragGesture
+    // recognisers are SwiftUI-internal), so the drag route is
+    // closed — it either crashes or would be ignored. Never
+    // send a synthesised touch event again.
+    return NO;
     UIWindow *window = self.gravityHost.window;
     if (!touch || !window) return NO;
     UIEvent *event = [self gravityEventForTouch:touch inWindow:window];
