@@ -2051,22 +2051,42 @@ static NSString *CodaShortClassName(Class cls) {
 // persisted toggle (default OFF). gravityMotion is the CoreMotion
 // manager (created lazily, only while the feature is active).
 // gravityHost is the CoverFlow host view (weak — the app owns it;
-// re-located when it leaves the window). gravityCardLayers caches
-// the card layers found under the host (strong refs so a SwiftUI
-// rebuild cannot drop them mid-shift). gravityRollBaseline is the
-// attitude.roll captured when motion starts (tilt is measured as a
-// delta from it, so the reference frame does not matter).
-// gravityLastStepTime throttles the visual steps; gravityRunning
-// tracks whether motion updates are live.
+// re-located when it leaves the window). gravityHostByName is YES
+// when the host was found by a "CoverFlow" class name — its card
+// layers may not exist yet (lazy creation), so motion may start
+// with 0 cards and pick them up when they appear (the tick
+// re-collects every second and logs the 0 -> N transition).
+// gravityCardLayers caches the card layers found under the host
+// (strong refs so a SwiftUI rebuild cannot drop them mid-shift).
+// gravityRollBaseline is the tilt captured when motion starts
+// (tilt is measured as a delta from it, so the reference frame
+// does not matter). gravityLastStepTime throttles the visual
+// steps; gravityRunning tracks whether motion updates are live.
+// gravityProbeMode is YES while motion runs only to prove the tilt
+// is being read (toggle ON + landscape, no host yet) — no steps
+// happen in probe mode. gravityLastGravity / gravityLastGravityKnown
+// hold the latest device-motion sample for the probe log line.
+// gravityLastNoHostLogTime + gravityNoHostLogKey throttle the
+// "no host" line (at most once every 5s, or when orientation /
+// top page / tilt-known changes) — gravityStop deliberately does
+// NOT reset them, so the 1s tick cannot flood the ring (the first
+// v1.29 build logged the line every second because gravityStop
+// cleared the once-flag).
 @property (nonatomic, assign) BOOL gravityEnabled;
 @property (nonatomic, strong) CMMotionManager *gravityMotion;
 @property (nonatomic, weak) UIView *gravityHost;
+@property (nonatomic, assign) BOOL gravityHostByName;
+@property (nonatomic, assign) BOOL gravityHadCards;
 @property (nonatomic, strong) NSArray<CALayer *> *gravityCardLayers;
 @property (nonatomic, assign) double gravityRollBaseline;
 @property (nonatomic, assign) BOOL gravityRollBaselineKnown;
 @property (nonatomic, assign) CFAbsoluteTime gravityLastStepTime;
 @property (nonatomic, assign) BOOL gravityRunning;
-@property (nonatomic, assign) BOOL gravityHostLogged;
+@property (nonatomic, assign) BOOL gravityProbeMode;
+@property (nonatomic, assign) CMAcceleration gravityLastGravity;
+@property (nonatomic, assign) BOOL gravityLastGravityKnown;
+@property (nonatomic, assign) CFAbsoluteTime gravityLastNoHostLogTime;
+@property (nonatomic, strong) NSString *gravityNoHostLogKey;
 // v23: TWO-finger long-press entry (a UILongPressGestureRecognizer
 // with numberOfTouchesRequired = 2, ~0.6s). This is NOT the v9
 // single-finger long-press (capsule / native tab bar) that the user
@@ -2187,13 +2207,28 @@ static NSString *CodaShortClassName(Class cls) {
 // own selection does not follow, because the carousel is a SwiftUI
 // @State object (CoverFlowMotion/CoverFlowFlip) with no ObjC-visible
 // entry point — see the header comment on gravityStepBy:.
+// Probe mode (gravityStartProbe): when the toggle is ON and the
+// phone is in landscape but no host is found yet, motion still
+// runs so the "no host" log line can carry the live tilt — that
+// proves CoreMotion is alive before the host is found.
 - (void)gravityTick;
 - (void)gravityStart;
+- (void)gravityStartProbe;
 - (void)gravityStop;
+- (BOOL)gravityBeginMotionUpdates;
 - (BOOL)gravityLocateCoverFlow;
 - (void)gravityCollectCardLayersInLayer:(CALayer *)layer into:(NSMutableArray<CALayer *> *)out depth:(NSInteger)depth;
-- (BOOL)gravityLayerHasCoverFlowCard:(CALayer *)layer depth:(NSInteger)depth;
-- (void)gravityWalkView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea;
+- (CALayer *)gravityFindCoverFlowLayerInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining;
+- (UIView *)gravityHostViewForCoverFlowLayer:(CALayer *)layer;
+- (void)gravityWalkViewForCoverFlowClass:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea;
+- (void)gravityWalkViewForGeometry:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostCards:(NSArray<CALayer *> **)outCards;
+- (NSArray<CALayer *> *)gravityGeometryCardsInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining;
+- (void)gravityCollectSquareImageLayersInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining into:(NSMutableArray<CALayer *> *)out;
+- (void)gravityLogNoHostThrottled;
+- (void)gravityDumpLayerClasses;
+- (void)gravityCollectLayerClassNamesInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining into:(NSMutableSet<NSString *> *)out;
+- (void)gravityCollectCoverViewNamesInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining into:(NSMutableSet<NSString *> *)out;
+- (NSString *)gravityOrientationString;
 - (void)gravityMotionHandler:(CMDeviceMotion *)motion error:(NSError *)error;
 - (void)gravityStepBy:(NSInteger)direction rollDelta:(double)rollDelta;
 // TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
@@ -7483,7 +7518,22 @@ static void collectAccessibleElementsInView(UIView *view,
 ///    view. That is why the old walk of top.view (which only looked
 ///    inside the album page) never found it (cf=NONE in every log) —
 ///    it was looking in the wrong tree.
-///    This locator walks ALL windows from their root views.
+///    This locator walks ALL windows from their root views, and
+///    matches ANY class name containing "CoverFlow" (view class,
+///    layer class, or any layer class in the subtree, any depth) —
+///    the first v1.29 build only looked for "CoverFlowCardLayer"
+///    at depth <= 6 and still found nothing on the device
+///    ("GRAVITY no CoverFlow host" every second), so either the
+///    class name differs on beta4 (only beta3's binary was ever
+///    analysed) or the layers sit deeper than 6. A geometry
+///    fallback (a wide row of large square image layers) covers
+///    the case where no CoverFlow class name exists at all, and a
+///    host found by name counts even with 0 card layers (the
+///    layers may be created lazily — motion starts and picks them
+///    up when they appear). When no host is found at all, the
+///    throttled log line carries the live tilt + orientation +
+///    top page + a layer-class dump, so the next device log proves
+///    what is actually on screen.
 ///  * The carousel is drawn by Core Animation: CoverFlowFlipHost (a
 ///    plain UIView) hosts flip.root (CALayer), whose sublayers are
 ///    CoverFlowCardLayers. The engine is CodaCore.CoverFlowFlip
@@ -7526,10 +7576,15 @@ static void collectAccessibleElementsInView(UIView *view,
 /// face-up/face-down, where the in-plane angle is noise).
 ///
 /// Lifecycle: the 1s heartbeat calls gravityTick, which starts
-/// motion only when (toggle ON + landscape + a CoverFlow host with
-/// cards is on screen) and stops it otherwise — so no motion updates
-/// run in portrait, on non-CoverFlow pages, or with the toggle OFF
-/// (battery + no side effects). The bottom bar, mini player and
+/// motion only when (toggle ON + landscape + a CoverFlow host is on
+/// screen) and stops it otherwise — so no motion updates run in
+/// portrait, on non-CoverFlow pages, or with the toggle OFF
+/// (battery + no side effects). Exception: PROBE mode — with the
+/// toggle ON in landscape but no host found yet, motion still runs
+/// so the "no host" log line can carry the live tilt (that proves
+/// CoreMotion is alive before the carousel is found); no steps
+/// happen in probe mode, and the tick switches to active mode the
+/// moment a host is located. The bottom bar, mini player and
 /// portrait mode are never touched.
 - (void)gravityTick {
     if (![NSThread isMainThread]) {
@@ -7541,23 +7596,37 @@ static void collectAccessibleElementsInView(UIView *view,
     if ([self isPortraitInterface]) { [self gravityStop]; return; }
     // Landscape + toggle ON: is a CoverFlow actually on screen?
     if (![self gravityLocateCoverFlow]) {
-        [self gravityStop];
+        // No host yet — but keep motion running in PROBE mode so
+        // the "no host" log line can carry the live tilt (that
+        // proves CoreMotion is alive and the tilt is being read
+        // even before the carousel is found). The probe line is
+        // throttled inside gravityLogNoHostThrottled.
+        [self gravityStartProbe];
+        [self gravityLogNoHostThrottled];
         return;
     }
-    if (!self.gravityRunning) [self gravityStart];
+    if (!self.gravityRunning) {
+        [self gravityStart];
+    } else if (self.gravityProbeMode) {
+        // Motion was already live in probe mode and the host just
+        // appeared: switch to active mode and re-capture the
+        // baseline fresh, so the first step is measured from the
+        // attitude at the moment the carousel was found.
+        self.gravityProbeMode = NO;
+        self.gravityRollBaselineKnown = NO;
+        [self diagLog:@"GRAVITY probe -> active (host found)"];
+    }
 }
 
-- (void)gravityStart {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self gravityStart]; });
-        return;
-    }
-    if (self.gravityRunning) return;
+/// Start motion updates (shared setup for active + probe mode).
+/// Returns YES when updates are live.
+- (BOOL)gravityBeginMotionUpdates {
+    if (self.gravityRunning) return YES;
     if (!self.gravityMotion) self.gravityMotion = [[CMMotionManager alloc] init];
     CMMotionManager *motion = self.gravityMotion;
     if (!motion.deviceMotionAvailable) {
         [self diagLog:@"GRAVITY no device motion (unavailable)"];
-        return;
+        return NO;
     }
     self.gravityRollBaselineKnown = NO;
     self.gravityLastStepTime = 0;
@@ -7570,7 +7639,45 @@ static void collectAccessibleElementsInView(UIView *view,
         [strongSelf gravityMotionHandler:motionData error:error];
     }];
     self.gravityRunning = YES;
-    [self diagLog:@"GRAVITY motion started"];
+    return YES;
+}
+
+- (void)gravityStart {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self gravityStart]; });
+        return;
+    }
+    if (self.gravityRunning) {
+        // Already live (possibly probe mode — gravityTick's
+        // probeMode branch owns that transition and its log).
+        self.gravityProbeMode = NO;
+        self.gravityRollBaselineKnown = NO;
+        return;
+    }
+    self.gravityProbeMode = NO;
+    if ([self gravityBeginMotionUpdates]) {
+        [self diagLog:@"GRAVITY motion started"];
+    }
+}
+
+/// Probe mode: motion runs only so the live tilt can be logged
+/// while no CoverFlow host is found yet (toggle ON + landscape).
+/// No steps happen in probe mode — gravityMotionHandler returns
+/// early when there is no host. The next tick switches to active
+/// mode (via gravityTick's probeMode branch) the moment a host is
+/// located.
+- (void)gravityStartProbe {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self gravityStartProbe]; });
+        return;
+    }
+    if (self.gravityRunning) return;
+    self.gravityProbeMode = YES;
+    if ([self gravityBeginMotionUpdates]) {
+        [self diagLog:@"GRAVITY motion started (probe — no host yet)"];
+    } else {
+        self.gravityProbeMode = NO;
+    }
 }
 
 - (void)gravityStop {
@@ -7581,101 +7688,175 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.gravityMotion) [self.gravityMotion stopDeviceMotionUpdates];
     if (self.gravityRunning) [self diagLog:@"GRAVITY motion stopped"];
     self.gravityRunning = NO;
+    self.gravityProbeMode = NO;
     self.gravityRollBaselineKnown = NO;
+    self.gravityLastGravityKnown = NO;
     self.gravityHost = nil;
+    self.gravityHostByName = NO;
+    self.gravityHadCards = NO;
     self.gravityCardLayers = nil;
-    self.gravityHostLogged = NO;
+    // NOTE: gravityLastNoHostLogTime / gravityNoHostLogKey are
+    // deliberately NOT reset here — the "no host" throttle must
+    // survive the 1s tick's stop/start cycle, or the line floods
+    // the ring once per second (first-build bug: gravityStop
+    // cleared the once-flag, so the line repeated every tick).
 }
 
 /// Find the CoverFlow host view + card layers. Walks ALL windows
 /// from their root views (the carousel lives in the root /
 /// landscape-chrome layer, not in the top VC's view). Caches the
 /// host (weak) + card layers; re-validates the host is still in a
-/// window on each call. Returns YES when a host with >= 1 card
-/// layer is cached. Logs the host once per appearance (class, frame,
-/// card count, gesture recognisers) and a missing-host line once
-/// per missing stretch, so the 1s tick does not flood the ring.
+/// window on each call. Returns YES when a host is known:
+///  * a host found by a "CoverFlow" class name counts even with 0
+///    card layers — the layers may be created lazily, so motion
+///    may start and pick the cards up when they appear (the tick
+///    re-collects every second and logs the 0 -> N transition);
+///  * a host found only by geometry (a wide row of large square
+///    image layers) counts only with >= 3 cards, by construction.
+/// The "no host" line is NOT logged here — gravityTick logs it
+/// (throttled, with live tilt + orientation + top VC + layer dump)
+/// via gravityLogNoHostThrottled.
 - (BOOL)gravityLocateCoverFlow {
     if (self.gravityHost && self.gravityHost.window) {
         NSMutableArray<CALayer *> *cards = [NSMutableArray array];
         [self gravityCollectCardLayersInLayer:self.gravityHost.layer into:cards depth:0];
-        if (cards.count > 0) {
-            self.gravityCardLayers = [cards copy];
-            self.gravityHostLogged = NO;
+        BOOL hadCards = self.gravityHadCards;
+        self.gravityCardLayers = [cards copy];
+        self.gravityHadCards = (cards.count > 0);
+        if (self.gravityHostByName) {
+            // Named host: layers may appear lazily — keep the host
+            // even with 0 cards; the tick logs the transition.
+            if (cards.count > 0 && !hadCards) {
+                [self diagLog:@"GRAVITY host %@ cards=%lu (cards appeared)", NSStringFromClass([self.gravityHost class]), (unsigned long)cards.count];
+            } else if (cards.count == 0 && hadCards) {
+                [self diagLog:@"GRAVITY host %@ cards=0 (cards gone)", NSStringFromClass([self.gravityHost class])];
+            }
             return YES;
         }
+        if (cards.count > 0) return YES;
+        // Geometry host whose cards vanished: drop it and search again.
         self.gravityHost = nil;
         self.gravityCardLayers = nil;
+        self.gravityHadCards = NO;
     }
+    // Full search across all windows: layer scan first (a
+    // CoverFlow-named layer maps back to its owning view), then
+    // a view-class walk (a PhoneCoverFlow view).
     UIView *bestHost = nil;
     CGFloat bestArea = 0;
     for (UIWindow *window in [UIApplication sharedApplication].windows) {
         if (!window) continue;
         NSInteger remaining = 4000;
+        CALayer *flowLayer = [self gravityFindCoverFlowLayerInLayer:window.layer depth:20 remaining:&remaining];
+        UIView *host = flowLayer ? [self gravityHostViewForCoverFlowLayer:flowLayer] : nil;
+        if (!host) {
+            remaining = 4000;
+            CGFloat area = 0;
+            [self gravityWalkViewForCoverFlowClass:window depth:0 remaining:&remaining host:&host hostArea:&area];
+        }
+        if (host) {
+            CGFloat area = host.bounds.size.width * host.bounds.size.height;
+            if (area > bestArea) { bestHost = host; bestArea = area; }
+        }
+    }
+    if (bestHost) {
+        NSMutableArray<CALayer *> *cards = [NSMutableArray array];
+        [self gravityCollectCardLayersInLayer:bestHost.layer into:cards depth:0];
+        BOOL isNewHost = (bestHost != self.gravityHost);
+        self.gravityHost = bestHost;
+        self.gravityHostByName = YES;
+        self.gravityCardLayers = [cards copy];
+        self.gravityHadCards = (cards.count > 0);
+        if (isNewHost) {
+            NSArray *recogs = bestHost.gestureRecognizers ?: @[];
+            NSMutableArray *recogNames = [NSMutableArray array];
+            for (UIGestureRecognizer *r in recogs) [recogNames addObject:NSStringFromClass([r class])];
+            [self diagLog:@"GRAVITY host %@ %@ cards=%lu recogs=[%@] (by-name)", NSStringFromClass([bestHost class]), NSStringFromCGRect(bestHost.frame), (unsigned long)cards.count, [recogNames componentsJoinedByString:@","]];
+        }
+        return YES;
+    }
+    // No class-name match: geometry fallback — a wide row of large
+    // square image layers (the carousel's cards) in landscape.
+    UIView *geomHost = nil;
+    NSArray<CALayer *> *geomCards = nil;
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (!window) continue;
+        NSInteger remaining = 4000;
         UIView *host = nil;
-        CGFloat area = 0;
-        [self gravityWalkView:window depth:0 remaining:&remaining host:&host hostArea:&area];
-        if (host && area > bestArea) { bestHost = host; bestArea = area; }
+        NSArray<CALayer *> *cards = nil;
+        [self gravityWalkViewForGeometry:window depth:0 remaining:&remaining host:&host hostCards:&cards];
+        if (host && cards.count >= 3) { geomHost = host; geomCards = cards; break; }
     }
-    if (!bestHost) {
-        if (!self.gravityHostLogged) {
-            [self diagLog:@"GRAVITY no CoverFlow host (all windows searched)"];
-            self.gravityHostLogged = YES;
+    if (geomHost) {
+        BOOL isNewHost = (geomHost != self.gravityHost);
+        self.gravityHost = geomHost;
+        self.gravityHostByName = NO;
+        self.gravityCardLayers = geomCards;
+        self.gravityHadCards = YES;
+        if (isNewHost) {
+            [self diagLog:@"GRAVITY host %@ %@ cards=%lu (geom — no CoverFlow class name found)", NSStringFromClass([geomHost class]), NSStringFromCGRect(geomHost.frame), (unsigned long)geomCards.count];
         }
-        self.gravityCardLayers = nil;
-        return NO;
+        return YES;
     }
-    NSMutableArray<CALayer *> *cards = [NSMutableArray array];
-    [self gravityCollectCardLayersInLayer:bestHost.layer into:cards depth:0];
-    if (cards.count == 0) {
-        if (!self.gravityHostLogged) {
-            [self diagLog:@"GRAVITY host found but 0 card layers class=%@", NSStringFromClass([bestHost class])];
-            self.gravityHostLogged = YES;
+    self.gravityCardLayers = nil;
+    self.gravityHadCards = NO;
+    return NO;
+}
+
+/// First layer in this layer's subtree (depth levels below it,
+/// bounded) whose class name contains "CoverFlow", or nil. One
+/// scan per window — each layer is visited once, so the search
+/// stays bounded even though the tree is large. (The first v1.29
+/// build scanned the layer subtree at EVERY view with a shared
+/// budget, so the root view's scan could eat the whole budget
+/// before the walk reached the carousel.)
+- (CALayer *)gravityFindCoverFlowLayerInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining {
+    if (!layer || depth < 0 || *remaining <= 0) return nil;
+    for (CALayer *sub in layer.sublayers) {
+        if (*remaining <= 0) return nil;
+        (*remaining)--;
+        if ([NSStringFromClass([sub class]) containsString:@"CoverFlow"]) return sub;
+        if (depth > 0) {
+            CALayer *found = [self gravityFindCoverFlowLayerInLayer:sub depth:depth - 1 remaining:remaining];
+            if (found) return found;
         }
-        self.gravityCardLayers = nil;
-        return NO;
     }
-    BOOL isNewHost = (bestHost != self.gravityHost);
-    self.gravityHost = bestHost;
-    self.gravityCardLayers = [cards copy];
-    self.gravityHostLogged = NO;
-    if (isNewHost) {
-        NSArray *recogs = bestHost.gestureRecognizers ?: @[];
-        NSMutableArray *recogNames = [NSMutableArray array];
-        for (UIGestureRecognizer *r in recogs) [recogNames addObject:NSStringFromClass([r class])];
-        [self diagLog:@"GRAVITY host %@ %@ cards=%lu recogs=[%@]", NSStringFromClass([bestHost class]), NSStringFromCGRect(bestHost.frame), (unsigned long)cards.count, [recogNames componentsJoinedByString:@","]];
+    return nil;
+}
+
+/// The UIView that owns a CoverFlow layer: walk up the superlayer
+/// chain to the first layer whose delegate is a UIView (a view's
+/// own layer has the view as its delegate; plain container layers
+/// like flip.root have a nil delegate). The chain always ends at
+/// the window (a UIView), so this returns nil only for a detached
+/// layer.
+- (UIView *)gravityHostViewForCoverFlowLayer:(CALayer *)layer {
+    CALayer *l = layer;
+    while (l) {
+        id delegate = l.delegate;
+        if ([delegate isKindOfClass:[UIView class]]) return (UIView *)delegate;
+        l = l.superlayer;
     }
-    return YES;
+    return nil;
 }
 
 /// Walk a view subtree (depth <= 20, bounded) looking for the
-/// outermost view whose layer subtree contains a CoverFlowCardLayer.
-/// Returns the LARGEST such view (the host, not a card's own view).
-- (void)gravityWalkView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea {
+/// outermost view whose own class name contains "CoverFlow"
+/// (e.g. a PhoneCoverFlow view). Returns the LARGEST such view.
+/// This is the cheap half of the class-name search — it never
+/// touches layers; the layer half is gravityFindCoverFlowLayerInLayer:.
+- (void)gravityWalkViewForCoverFlowClass:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea {
     if (!view || *remaining <= 0 || depth > 20) return;
     (*remaining)--;
-    if ([self gravityLayerHasCoverFlowCard:view.layer depth:6]) {
+    if ([NSStringFromClass([view class]) containsString:@"CoverFlow"]) {
         CGFloat area = view.bounds.size.width * view.bounds.size.height;
         if (area > *outArea) { *outArea = area; *outHost = view; }
         return;
     }
     for (UIView *sub in view.subviews) {
         if (*remaining <= 0) return;
-        [self gravityWalkView:sub depth:depth + 1 remaining:remaining host:outHost hostArea:outArea];
+        [self gravityWalkViewForCoverFlowClass:sub depth:depth + 1 remaining:remaining host:outHost hostArea:outArea];
     }
-}
-
-/// YES when a CoverFlowCardLayer exists in this layer's subtree
-/// (depth levels below it). The structure is host.layer ->
-/// flip.root -> cards, so depth 2 would suffice; 6 tolerates
-/// intermediate layers.
-- (BOOL)gravityLayerHasCoverFlowCard:(CALayer *)layer depth:(NSInteger)depth {
-    if (!layer || depth < 0) return NO;
-    for (CALayer *sub in layer.sublayers) {
-        if ([NSStringFromClass([sub class]) containsString:@"CoverFlowCardLayer"]) return YES;
-        if (depth > 0 && [self gravityLayerHasCoverFlowCard:sub depth:depth - 1]) return YES;
-    }
-    return NO;
 }
 
 /// Collect every CoverFlowCardLayer under this layer (depth <= 8).
@@ -7684,6 +7865,180 @@ static void collectAccessibleElementsInView(UIView *view,
     for (CALayer *sub in layer.sublayers) {
         if ([NSStringFromClass([sub class]) containsString:@"CoverFlowCardLayer"]) [out addObject:sub];
         [self gravityCollectCardLayersInLayer:sub into:out depth:depth + 1];
+    }
+}
+
+/// Geometry fallback: walk a view subtree (depth <= 20, bounded)
+/// looking for a view whose layer subtree holds a row of large
+/// square image layers (the carousel's cards, when no CoverFlow
+/// class name exists at all — beta4 may have renamed the layer
+/// class; only beta3's binary was ever analysed). Returns the
+/// FIRST (outermost in DFS order) such view + its card layers.
+- (void)gravityWalkViewForGeometry:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostCards:(NSArray<CALayer *> **)outCards {
+    if (!view || *remaining <= 0 || depth > 20) return;
+    (*remaining)--;
+    NSArray<CALayer *> *cards = [self gravityGeometryCardsInLayer:view.layer depth:3 remaining:remaining];
+    if (cards.count >= 3) {
+        *outHost = view;
+        *outCards = cards;
+        return;
+    }
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        [self gravityWalkViewForGeometry:sub depth:depth + 1 remaining:remaining host:outHost hostCards:outCards];
+        if (*outHost) return;
+    }
+}
+
+/// Square image layers in a horizontal row under this layer
+/// (depth levels below it). A row needs >= 3 members under one
+/// superlayer (positions are only comparable between siblings)
+/// with y within 50pt and x-span >= 250pt. Returns the row sorted
+/// by x, or an empty array.
+- (NSArray<CALayer *> *)gravityGeometryCardsInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining {
+    if (!layer || depth < 0 || *remaining <= 0) return @[];
+    NSMutableArray<CALayer *> *found = [NSMutableArray array];
+    [self gravityCollectSquareImageLayersInLayer:layer depth:depth remaining:remaining into:found];
+    if (found.count < 3) return @[];
+    // Group by superlayer (positions are only comparable between
+    // siblings), then take the best single row in any group.
+    NSMutableDictionary<NSValue *, NSMutableArray<CALayer *> *> *byParent = [NSMutableDictionary dictionary];
+    for (CALayer *c in found) {
+        NSValue *key = [NSValue valueWithNonretainedObject:c.superlayer ?: (id)[NSNull null]];
+        NSMutableArray *group = byParent[key];
+        if (!group) { group = [NSMutableArray array]; byParent[key] = group; }
+        [group addObject:c];
+    }
+    NSArray<CALayer *> *bestRow = nil;
+    for (NSMutableArray<CALayer *> *group in byParent.allValues) {
+        if (group.count < 3) continue;
+        for (CALayer *anchor in group) {
+            NSMutableArray<CALayer *> *row = [NSMutableArray array];
+            for (CALayer *c in group) {
+                if (fabs(c.position.y - anchor.position.y) <= 50.0) [row addObject:c];
+            }
+            if (row.count >= 3 && (!bestRow || row.count > bestRow.count)) bestRow = row;
+        }
+    }
+    if (!bestRow) return @[];
+    NSArray<CALayer *> *sorted = [bestRow sortedArrayUsingComparator:^NSComparisonResult(CALayer *a, CALayer *b) {
+        if (a.position.x < b.position.x) return NSOrderedAscending;
+        if (a.position.x > b.position.x) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    CGFloat span = sorted.lastObject.position.x - sorted.firstObject.position.x;
+    if (span < 250.0) return @[];
+    return sorted;
+}
+
+/// Collect square image layers (contents != nil, roughly square,
+/// width >= 100pt — track thumbnails are 56pt) in this layer's
+/// subtree (depth levels below it).
+- (void)gravityCollectSquareImageLayersInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining into:(NSMutableArray<CALayer *> *)out {
+    if (!layer || depth < 0 || *remaining <= 0) return;
+    for (CALayer *sub in layer.sublayers) {
+        if (*remaining <= 0) return;
+        (*remaining)--;
+        if (sub.contents) {
+            CGFloat w = sub.bounds.size.width, h = sub.bounds.size.height;
+            if (w >= 100.0 && h >= 100.0) {
+                CGFloat ratio = w / h;
+                if (ratio >= 0.75 && ratio <= 1.33) [out addObject:sub];
+            }
+        }
+        if (depth > 0) [self gravityCollectSquareImageLayersInLayer:sub depth:depth - 1 remaining:remaining into:out];
+    }
+}
+
+/// "L 912x420" / "P 420x912" from the host window's bounds (same
+/// source as isPortraitInterface, so it agrees with the L/P call).
+- (NSString *)gravityOrientationString {
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    if (window) {
+        CGSize size = window.bounds.size;
+        if (size.width > 0 && size.height > 0) {
+            return [NSString stringWithFormat:@"%@ %.0fx%.0f", size.height >= size.width ? @"P" : @"L", size.width, size.height];
+        }
+    }
+    return [self isPortraitInterface] ? @"P ?" : @"L ?";
+}
+
+/// Throttled "no host" line: at most once every 5s, or sooner when
+/// the state key changes (orientation / top page / tilt-known).
+/// Carries the live tilt (probe mode), orientation and top VC, and
+/// — on the same emission — the layer-class dump, so the next log
+/// proves whether a CoverFlow class exists anywhere on the page
+/// and what page/orientation the test was actually in.
+- (void)gravityLogNoHostThrottled {
+    UIViewController *top = [self topViewController];
+    NSString *topName = top ? CodaShortClassName([top class]) : @"-";
+    NSString *orient = [self gravityOrientationString];
+    NSString *tiltPart;
+    if (self.gravityLastGravityKnown) {
+        double tilt = atan2(self.gravityLastGravity.y, self.gravityLastGravity.x);
+        double mag = hypot(self.gravityLastGravity.x, self.gravityLastGravity.y);
+        tiltPart = [NSString stringWithFormat:@"tilt=%+.3f gravMag=%.2f", tilt, mag];
+    } else {
+        tiltPart = @"tilt=-";
+    }
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%d", orient, topName, (int)self.gravityLastGravityKnown];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL due = (self.gravityLastNoHostLogTime == 0) || (now - self.gravityLastNoHostLogTime >= 5.0);
+    if (!due && [key isEqualToString:self.gravityNoHostLogKey ?: @""]) return;
+    self.gravityLastNoHostLogTime = now;
+    self.gravityNoHostLogKey = key;
+    [self diagLog:@"GRAVITY no CoverFlow host %@ orient=%@ top=%@ (all windows searched)", tiltPart, orient, topName];
+    [self gravityDumpLayerClasses];
+}
+
+/// Dump the distinct CALayer class names on the page + any UIView
+/// class names mentioning Cover / Flow / Carousel / Flip / Card.
+/// Runs only when the throttled "no host" line is emitted, so it
+/// cannot flood. Proves whether a CoverFlow class exists anywhere
+/// on the page at all, and under what name.
+- (void)gravityDumpLayerClasses {
+    NSMutableSet<NSString *> *layerNames = [NSMutableSet set];
+    NSMutableSet<NSString *> *coverViewNames = [NSMutableSet set];
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (!window) continue;
+        NSInteger remaining = 3000;
+        [self gravityCollectLayerClassNamesInLayer:window.layer depth:20 remaining:&remaining into:layerNames];
+        remaining = 3000;
+        [self gravityCollectCoverViewNamesInView:window depth:0 remaining:&remaining into:coverViewNames];
+    }
+    NSArray *sortedLayers = [[layerNames allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    if (sortedLayers.count > 16) sortedLayers = [sortedLayers subarrayWithRange:NSMakeRange(0, 16)];
+    NSArray *sortedViews = [[coverViewNames allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    if (sortedViews.count > 8) sortedViews = [sortedViews subarrayWithRange:NSMakeRange(0, 8)];
+    [self diagLog:@"GRAVITY layers=[%@]", sortedLayers.count ? [sortedLayers componentsJoinedByString:@","] : @"-"];
+    [self diagLog:@"GRAVITY coverViews=[%@]", sortedViews.count ? [sortedViews componentsJoinedByString:@","] : @"-"];
+}
+
+/// Collect every distinct CALayer class name in this layer's
+/// subtree (depth levels below it, bounded).
+- (void)gravityCollectLayerClassNamesInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining into:(NSMutableSet<NSString *> *)out {
+    if (!layer || depth < 0 || *remaining <= 0) return;
+    [out addObject:NSStringFromClass([layer class])];
+    if (depth == 0) return;
+    for (CALayer *sub in layer.sublayers) {
+        if (*remaining <= 0) return;
+        (*remaining)--;
+        [self gravityCollectLayerClassNamesInLayer:sub depth:depth - 1 remaining:remaining into:out];
+    }
+}
+
+/// Collect view class names containing Cover / Flow / Carousel /
+/// Flip / Card in this view subtree (depth <= 20, bounded).
+- (void)gravityCollectCoverViewNamesInView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining into:(NSMutableSet<NSString *> *)out {
+    if (!view || *remaining <= 0 || depth > 20) return;
+    (*remaining)--;
+    NSString *vc = NSStringFromClass([view class]);
+    if ([vc containsString:@"Cover"] || [vc containsString:@"Flow"] || [vc containsString:@"Carousel"] || [vc containsString:@"Flip"] || [vc containsString:@"Card"]) {
+        [out addObject:vc];
+    }
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        [self gravityCollectCoverViewNamesInView:sub depth:depth + 1 remaining:remaining into:out];
     }
 }
 
@@ -7703,6 +8058,19 @@ static void collectAccessibleElementsInView(UIView *view,
     if (!motion) return;
     if (!self.gravityEnabled || [self isPortraitInterface]) return;
     CMAcceleration g = motion.gravity;
+    // Always remember the latest sample: the probe "no host" log
+    // line reads the live tilt from it.
+    self.gravityLastGravity = g;
+    self.gravityLastGravityKnown = YES;
+    // Probe mode (no host yet): record the sample and stop — no
+    // baseline, no steps. The tick switches to active mode when a
+    // host is located.
+    if (!self.gravityHost) return;
+    // No cards yet (named host, lazy creation): wait silently —
+    // the tick re-collects every second and logs the 0 -> N
+    // transition when the layers appear. (Logging here would flood:
+    // a step is attempted up to ~4x/s while tilted.)
+    if (self.gravityCardLayers.count < 2) return;
     // The phone must not be face-up / face-down: the in-plane angle
     // is noise when the gravity X-Y magnitude is small.
     if (hypot(g.x, g.y) < 0.3) return;
