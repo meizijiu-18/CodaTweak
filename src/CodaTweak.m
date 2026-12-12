@@ -2132,6 +2132,13 @@ static NSString *CodaShortClassName(Class cls) {
 // session (reset in gravityStopWithReason:).
 @property (nonatomic, assign) CFAbsoluteTime gravityA11yLastScrollTime;
 @property (nonatomic, assign) BOOL gravityA11yNoScrollLogged;
+// v1.29 ivar-dump diagnostic (2026-12-12):
+// gravityIvarDumpedHost is the host whose ivars were already
+// dumped (weak — reset in gravityStopWithReason:, so every
+// motion start dumps once). gravityIvarEngineFound is YES when
+// the dump found a CoverFlowFlip / CoverFlowMotion instance.
+@property (nonatomic, weak) UIView *gravityIvarDumpedHost;
+@property (nonatomic, assign) BOOL gravityIvarEngineFound;
 // v23: TWO-finger long-press entry (a UILongPressGestureRecognizer
 // with numberOfTouchesRequired = 2, ~0.6s). This is NOT the v9
 // single-finger long-press (capsule / native tab bar) that the user
@@ -2266,6 +2273,13 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)gravityCollectCardLayersInLayer:(CALayer *)layer into:(NSMutableArray<CALayer *> *)out depth:(NSInteger)depth remaining:(NSInteger *)remaining;
 - (void)gravityDumpHostLayerTree;
 - (void)gravityLogLayerTree:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining;
+// v1.29 ivar-dump diagnostic (2026-12-12): dump the host
+// UIView's ivars looking for a CoverFlowFlip / CoverFlowMotion
+// engine instance (see the header comment). Reconnaissance only
+// — never calls an engine method.
+- (void)gravityDumpHostIvars;
+- (void)gravityDumpIvarsOfView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining visited:(NSMutableSet<NSValue *> *)visited;
+- (void)gravityDumpIvarsOfObject:(id)obj label:(NSString *)label depth:(NSInteger)depth remaining:(NSInteger *)remaining visited:(NSMutableSet<NSValue *> *)visited;
 - (CALayer *)gravityFindCoverFlowLayerInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining;
 - (UIView *)gravityHostViewForCoverFlowLayer:(CALayer *)layer;
 - (void)gravityWalkViewForCoverFlowClass:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea;
@@ -7715,6 +7729,31 @@ static void collectAccessibleElementsInView(UIView *view,
 ///    says "GRAVITY a11y no accessibilityScroll" and nothing
 ///    happens — a valid negative result.
 ///
+///  * IVAR-DUMP DIAGNOSTIC (2026-12-12): the a11y test returned
+///    "no accessibilityScroll" (no view in the host subtree
+///    overrides it), and the user asked whether the v1.28
+///    publisher-send approach could be borrowed — call the app's
+///    own closure/method instead of faking a gesture. The
+///    closure investigation found the CoverFlow DragGesture
+///    closures (onChanged/onEnded) but they are NOT callable:
+///    their context is the CoverFlowView struct (>=208 bytes)
+///    living in the SwiftUI view graph (AttributeGraph), not a
+///    global and not in the UIView hierarchy — there is no API
+///    to extract it. (Publisher-send worked because its closure
+///    captured PlayerService, a global singleton; the drag
+///    closure captures view-graph @State.) The engine classes
+///    are a more promising target: CoverFlowFlip (arrive/
+///    slideIn, simple arguments) and CoverFlowMotion (tick/
+///    target) are classes — IF an instance is reachable from
+///    the host UIView (via an ivar: a Coordinator / adaptor),
+///    calling those could scroll the carousel directly, with
+///    no fake touch and no gesture closure. This build only
+///    DUMPS the host's ivars (and its subviews', depth <= 4)
+///    looking for a CoverFlowFlip / CoverFlowMotion instance —
+///    it never calls an engine method. If no instance is found
+///    anywhere in the host subtree, gravity scrolling is not
+///    achievable from the plugin (all five routes failed).
+///
 /// Tilt measurement: the phone is rolled in-plane (about the screen
 /// normal, device Z) — the video shows the phone rotating like a
 /// steering wheel. That rotation moves the gravity vector inside the
@@ -7862,6 +7901,8 @@ static void collectAccessibleElementsInView(UIView *view,
     self.gravityHadCards = NO;
     self.gravityCardLayers = nil;
     self.gravityDumpedHost = nil;
+    self.gravityIvarDumpedHost = nil;
+    self.gravityIvarEngineFound = NO;
     self.gravityA11yNoScrollLogged = NO;
     // NOTE: gravityLastNoHostLogTime / gravityNoHostLogKey are
     // deliberately NOT reset here — the "no host" throttle must
@@ -8127,6 +8168,9 @@ static void collectAccessibleElementsInView(UIView *view,
     NSInteger remaining = 60;
     [self diagLog:@"GRAVITY hostlayer dump host=%@ frame=%@", NSStringFromClass([self.gravityHost class]), NSStringFromCGRect(self.gravityHost.frame)];
     [self gravityLogLayerTree:self.gravityHost.layer depth:0 remaining:&remaining];
+    // Ivar-dump diagnostic (same once-per-host trigger): look
+    // for a CoverFlowFlip / CoverFlowMotion engine instance.
+    [self gravityDumpHostIvars];
 }
 
 - (void)gravityLogLayerTree:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining {
@@ -8140,6 +8184,133 @@ static void collectAccessibleElementsInView(UIView *view,
     for (CALayer *sub in layer.sublayers) {
         if (*remaining <= 0) return;
         [self gravityLogLayerTree:sub depth:depth + 1 remaining:remaining];
+    }
+}
+
+/// Ivar-dump diagnostic (see the header comment): when the
+/// CoverFlow host is found, dump the host UIView's ivars (and
+/// its subviews', depth <= 4) looking for a CoverFlowFlip /
+/// CoverFlowMotion engine instance. The publisher-send-style
+/// closure investigation proved the DragGesture closures are NOT
+/// callable (their context is the CoverFlowView struct in the
+/// SwiftUI view graph), but the engine classes are a more
+/// promising target: CoverFlowFlip has arrive/slideIn (simple
+/// arguments), CoverFlowMotion has tick/target — IF an instance
+/// is reachable from the host view, calling those could scroll
+/// the carousel directly. This build only DUMPS (never calls an
+/// engine method) — it answers whether an instance exists and
+/// where it lives. Once per host appearance; cap ~80 lines.
+- (void)gravityDumpHostIvars {
+    if (!self.gravityHost) return;
+    if (self.gravityIvarDumpedHost == self.gravityHost) return;
+    self.gravityIvarDumpedHost = self.gravityHost;
+    self.gravityIvarEngineFound = NO;
+    NSInteger remaining = 80;
+    NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+    @try {
+        [self diagLog:@"GRAVITY ivar dump host=%@ frame=%@", NSStringFromClass([self.gravityHost class]), NSStringFromCGRect(self.gravityHost.frame)];
+        [self gravityDumpIvarsOfView:self.gravityHost depth:0 remaining:&remaining visited:visited];
+    } @catch (NSException *e) {
+        [self diagLog:@"GRAVITY ivar dump threw %@ %@", e.name, e.reason ?: @""];
+    }
+    if (self.gravityIvarEngineFound) {
+        [self diagLog:@"GRAVITY ivar dump DONE — CoverFlowFlip/CoverFlowMotion instance FOUND (see *** ENGINE *** lines above)"];
+    } else if (remaining <= 0) {
+        [self diagLog:@"GRAVITY ivar dump truncated at 80 lines — no engine instance seen so far"];
+    } else {
+        [self diagLog:@"GRAVITY ivar dump DONE — no CoverFlowFlip/CoverFlowMotion instance in host subtree"];
+    }
+}
+
+/// Dump one view's ivars (via gravityDumpIvarsOfObject), then
+/// recurse into its subviews (depth <= 4). `visited` holds
+/// non-retained pointers already dumped, so a back-reference
+/// (e.g. an adaptor holding its host view) cannot loop. Note:
+/// the view is NOT added to `visited` here — gravityDumpIvarsOfObject
+/// adds it, and would otherwise see it already visited and skip
+/// the dump.
+- (void)gravityDumpIvarsOfView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining visited:(NSMutableSet<NSValue *> *)visited {
+    if (!view || depth > 4 || *remaining <= 0) return;
+    NSValue *key = [NSValue valueWithNonretainedObject:view];
+    if ([visited containsObject:key]) return;
+    @try {
+        [self gravityDumpIvarsOfObject:view label:NSStringFromClass([view class]) depth:depth remaining:remaining visited:visited];
+    } @catch (NSException *e) {
+        [self diagLog:@"GRAVITY ivar dump view %@ threw %@", NSStringFromClass([view class]), e.name];
+    }
+    if (*remaining <= 0) return;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        [self gravityDumpIvarsOfView:sub depth:depth + 1 remaining:remaining visited:visited];
+    }
+}
+
+/// Dump the object-typed ivars of one object (its class and up
+/// to 3 superclasses — the interesting ivars live in the Swift
+/// class itself, not in UIView/NSObject). Only non-nil object
+/// ivars are logged (nil and scalar ivars carry no engine, and
+/// the 80-line budget is for the interesting ones): each line
+/// carries the ivar name, the value's class name, and the
+/// pointer. A value whose class name contains CoverFlowFlip or
+/// CoverFlowMotion is flagged *** ENGINE ***. A value whose
+/// class looks like a Coordinator / representable adaptor is
+/// itself dumped (depth + 1, capped by the same depth limit and
+/// the visited set) — the engine may live behind the adaptor,
+/// not on the view. Fully guarded: every object_getIvar and
+/// every class-name read is @try/@catch'ed, and only '@'-typed
+/// ivars are ever read (never a scalar or struct slot, never a
+/// nil pointer).
+- (void)gravityDumpIvarsOfObject:(id)obj label:(NSString *)label depth:(NSInteger)depth remaining:(NSInteger *)remaining visited:(NSMutableSet<NSValue *> *)visited {
+    if (!obj || depth > 4 || *remaining <= 0) return;
+    NSValue *key = [NSValue valueWithNonretainedObject:obj];
+    if ([visited containsObject:key]) return;
+    [visited addObject:key];
+    Class cls = object_getClass(obj);
+    NSInteger levels = 0;
+    while (cls && cls != [NSObject class] && levels < 4) {
+        levels++;
+        unsigned int count = 0;
+        Ivar *ivars = NULL;
+        @try { ivars = class_copyIvarList(cls, &count); } @catch (NSException *e) { ivars = NULL; count = 0; }
+        if (!ivars) { cls = class_getSuperclass(cls); continue; }
+        for (unsigned int i = 0; i < count; i++) {
+            if (*remaining <= 0) break;
+            Ivar iv = ivars[i];
+            const char *nameC = ivar_getName(iv);
+            if (!nameC) continue;
+            const char *typeC = ivar_getTypeEncoding(iv);
+            if (!typeC || typeC[0] != '@') continue; // object ivars only
+            NSString *name = [NSString stringWithUTF8String:nameC];
+            id value = nil;
+            @try { value = object_getIvar(obj, iv); } @catch (NSException *e) { value = nil; }
+            if (!value) continue; // nil ivars carry no engine
+            NSString *valueClass = @"?";
+            @try { valueClass = NSStringFromClass(object_getClass(value)); } @catch (NSException *e) { valueClass = @"?"; }
+            (*remaining)--;
+            BOOL isEngine = ([valueClass rangeOfString:@"CoverFlowFlip" options:0].location != NSNotFound ||
+                             [valueClass rangeOfString:@"CoverFlowMotion" options:0].location != NSNotFound);
+            if (isEngine) self.gravityIvarEngineFound = YES;
+            [self diagLog:@"GRAVITY ivar %@ d=%ld %@ = %@ %p%@", label, (long)depth, name, valueClass, value, isEngine ? @" *** ENGINE ***" : @""];
+            if (*remaining <= 0) break;
+            // Recurse into a Coordinator / representable adaptor:
+            // the engine may live behind it, not on the view.
+            // (Views are handled by the view walk, not here.)
+            if (![value isKindOfClass:[UIView class]] &&
+                ([valueClass rangeOfString:@"CoverFlow" options:0].location != NSNotFound ||
+                 [valueClass rangeOfString:@"Coordinator" options:0].location != NSNotFound ||
+                 [valueClass rangeOfString:@"Adaptor" options:0].location != NSNotFound ||
+                 [valueClass rangeOfString:@"Adapter" options:0].location != NSNotFound ||
+                 [valueClass rangeOfString:@"Representable" options:0].location != NSNotFound ||
+                 [valueClass rangeOfString:@"PlatformView" options:0].location != NSNotFound)) {
+                @try {
+                    [self gravityDumpIvarsOfObject:value label:valueClass depth:depth + 1 remaining:remaining visited:visited];
+                } @catch (NSException *e) {
+                    [self diagLog:@"GRAVITY ivar dump adaptor %@ threw %@", valueClass, e.name];
+                }
+            }
+        }
+        free(ivars);
+        cls = class_getSuperclass(cls);
     }
 }
 
