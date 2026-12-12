@@ -2072,9 +2072,16 @@ static NSString *CodaShortClassName(Class cls) {
 // NOT reset them, so the 1s tick cannot flood the ring (the first
 // v1.29 build logged the line every second because gravityStop
 // cleared the once-flag).
+// gravityDumpedHost is the host whose layer tree was already
+// dumped (weak — reset in gravityStopWithReason:, so every motion start
+// dumps once). The dump proves what the card layers actually
+// are (their real class name, depth, frames): the locator-fix
+// build found the host but 0 cards, so the class name / depth
+// the collector assumed must be wrong on beta4.
 @property (nonatomic, assign) BOOL gravityEnabled;
 @property (nonatomic, strong) CMMotionManager *gravityMotion;
 @property (nonatomic, weak) UIView *gravityHost;
+@property (nonatomic, weak) UIView *gravityDumpedHost;
 @property (nonatomic, assign) BOOL gravityHostByName;
 @property (nonatomic, assign) BOOL gravityHadCards;
 @property (nonatomic, strong) NSArray<CALayer *> *gravityCardLayers;
@@ -2214,10 +2221,13 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)gravityTick;
 - (void)gravityStart;
 - (void)gravityStartProbe;
-- (void)gravityStop;
+- (void)gravityStopWithReason:(NSString *)reason;
 - (BOOL)gravityBeginMotionUpdates;
 - (BOOL)gravityLocateCoverFlow;
-- (void)gravityCollectCardLayersInLayer:(CALayer *)layer into:(NSMutableArray<CALayer *> *)out depth:(NSInteger)depth;
+- (NSArray<CALayer *> *)gravityCardsUnderHost:(UIView *)host;
+- (void)gravityCollectCardLayersInLayer:(CALayer *)layer into:(NSMutableArray<CALayer *> *)out depth:(NSInteger)depth remaining:(NSInteger *)remaining;
+- (void)gravityDumpHostLayerTree;
+- (void)gravityLogLayerTree:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining;
 - (CALayer *)gravityFindCoverFlowLayerInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining;
 - (UIView *)gravityHostViewForCoverFlowLayer:(CALayer *)layer;
 - (void)gravityWalkViewForCoverFlowClass:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea;
@@ -3050,7 +3060,7 @@ static NSString *CodaShortClassName(Class cls) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kGravityFlowEnabledDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self diagLog:@"GRAVITY toggle %@", enabled ? @"ON" : @"OFF"];
-    if (!enabled) [self gravityStop];
+    if (!enabled) [self gravityStopWithReason:@"toggle-off"];
     else [self gravityTick];
 }
 
@@ -7534,6 +7544,18 @@ static void collectAccessibleElementsInView(UIView *view,
 ///    throttled log line carries the live tilt + orientation +
 ///    top page + a layer-class dump, so the next device log proves
 ///    what is actually on screen.
+///    Device result (locator-fix build, b845f47f): the host IS
+///    found by name — CodaCore.CoverFlowFlipHost, full landscape
+///    frame — but the card collector still finds 0 layers while
+///    the covers are visibly on screen. So the card layers sit
+///    under a different class name, deeper than depth 8, or in a
+///    subtree the collector does not reach. The collector now
+///    walks to depth 20 and also accepts any "CoverFlow" layer
+///    with contents plus large square image layers, and a host
+///    layer dump (gravityDumpHostLayerTree, once per host) logs
+///    the real subtree so the next device log proves what the
+///    cards actually are. Every motion stop now logs its reason
+///    (that build stopped after ~4s with no reason in the log).
 ///  * The carousel is drawn by Core Animation: CoverFlowFlipHost (a
 ///    plain UIView) hosts flip.root (CALayer), whose sublayers are
 ///    CoverFlowCardLayers. The engine is CodaCore.CoverFlowFlip
@@ -7591,9 +7613,10 @@ static void collectAccessibleElementsInView(UIView *view,
         dispatch_async(dispatch_get_main_queue(), ^{ [self gravityTick]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) { [self gravityStop]; return; }
-    if (!self.gravityEnabled) { [self gravityStop]; return; }
-    if ([self isPortraitInterface]) { [self gravityStop]; return; }
+    if (!self.enabled) { [self gravityStopWithReason:@"manager-disabled"]; return; }
+    if (!self.tabBarController) { [self gravityStopWithReason:@"no-tabbar"]; return; }
+    if (!self.gravityEnabled) { [self gravityStopWithReason:@"toggle-off"]; return; }
+    if ([self isPortraitInterface]) { [self gravityStopWithReason:@"portrait"]; return; }
     // Landscape + toggle ON: is a CoverFlow actually on screen?
     if (![self gravityLocateCoverFlow]) {
         // No host yet — but keep motion running in PROBE mode so
@@ -7680,13 +7703,20 @@ static void collectAccessibleElementsInView(UIView *view,
     }
 }
 
-- (void)gravityStop {
+/// Stop motion updates. Every stop is logged WITH its reason
+/// (only when motion was actually running — the 1s tick calls
+/// this every second while the conditions are not met, and the
+/// guard keeps that quiet). The reason is what the next device
+/// log needs: the locator-fix build stopped after ~4s with no
+/// reason in the log, so it was impossible to tell whether the
+/// user rotated back, navigated away, or the host vanished.
+- (void)gravityStopWithReason:(NSString *)reason {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self gravityStop]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self gravityStopWithReason:reason]; });
         return;
     }
     if (self.gravityMotion) [self.gravityMotion stopDeviceMotionUpdates];
-    if (self.gravityRunning) [self diagLog:@"GRAVITY motion stopped"];
+    if (self.gravityRunning) [self diagLog:@"GRAVITY motion stopped reason=%@", reason ?: @"?"];
     self.gravityRunning = NO;
     self.gravityProbeMode = NO;
     self.gravityRollBaselineKnown = NO;
@@ -7695,6 +7725,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.gravityHostByName = NO;
     self.gravityHadCards = NO;
     self.gravityCardLayers = nil;
+    self.gravityDumpedHost = nil;
     // NOTE: gravityLastNoHostLogTime / gravityNoHostLogKey are
     // deliberately NOT reset here — the "no host" throttle must
     // survive the 1s tick's stop/start cycle, or the line floods
@@ -7718,8 +7749,7 @@ static void collectAccessibleElementsInView(UIView *view,
 /// via gravityLogNoHostThrottled.
 - (BOOL)gravityLocateCoverFlow {
     if (self.gravityHost && self.gravityHost.window) {
-        NSMutableArray<CALayer *> *cards = [NSMutableArray array];
-        [self gravityCollectCardLayersInLayer:self.gravityHost.layer into:cards depth:0];
+        NSArray<CALayer *> *cards = [self gravityCardsUnderHost:self.gravityHost];
         BOOL hadCards = self.gravityHadCards;
         self.gravityCardLayers = [cards copy];
         self.gravityHadCards = (cards.count > 0);
@@ -7731,9 +7761,10 @@ static void collectAccessibleElementsInView(UIView *view,
             } else if (cards.count == 0 && hadCards) {
                 [self diagLog:@"GRAVITY host %@ cards=0 (cards gone)", NSStringFromClass([self.gravityHost class])];
             }
+            [self gravityDumpHostLayerTree];
             return YES;
         }
-        if (cards.count > 0) return YES;
+        if (cards.count > 0) { [self gravityDumpHostLayerTree]; return YES; }
         // Geometry host whose cards vanished: drop it and search again.
         self.gravityHost = nil;
         self.gravityCardLayers = nil;
@@ -7760,8 +7791,7 @@ static void collectAccessibleElementsInView(UIView *view,
         }
     }
     if (bestHost) {
-        NSMutableArray<CALayer *> *cards = [NSMutableArray array];
-        [self gravityCollectCardLayersInLayer:bestHost.layer into:cards depth:0];
+        NSArray<CALayer *> *cards = [self gravityCardsUnderHost:bestHost];
         BOOL isNewHost = (bestHost != self.gravityHost);
         self.gravityHost = bestHost;
         self.gravityHostByName = YES;
@@ -7773,6 +7803,7 @@ static void collectAccessibleElementsInView(UIView *view,
             for (UIGestureRecognizer *r in recogs) [recogNames addObject:NSStringFromClass([r class])];
             [self diagLog:@"GRAVITY host %@ %@ cards=%lu recogs=[%@] (by-name)", NSStringFromClass([bestHost class]), NSStringFromCGRect(bestHost.frame), (unsigned long)cards.count, [recogNames componentsJoinedByString:@","]];
         }
+        [self gravityDumpHostLayerTree];
         return YES;
     }
     // No class-name match: geometry fallback — a wide row of large
@@ -7796,6 +7827,7 @@ static void collectAccessibleElementsInView(UIView *view,
         if (isNewHost) {
             [self diagLog:@"GRAVITY host %@ %@ cards=%lu (geom — no CoverFlow class name found)", NSStringFromClass([geomHost class]), NSStringFromCGRect(geomHost.frame), (unsigned long)geomCards.count];
         }
+        [self gravityDumpHostLayerTree];
         return YES;
     }
     self.gravityCardLayers = nil;
@@ -7859,12 +7891,107 @@ static void collectAccessibleElementsInView(UIView *view,
     }
 }
 
-/// Collect every CoverFlowCardLayer under this layer (depth <= 8).
-- (void)gravityCollectCardLayersInLayer:(CALayer *)layer into:(NSMutableArray<CALayer *> *)out depth:(NSInteger)depth {
-    if (!layer || depth > 8) return;
+/// Collect the carousel's card layers under this layer.
+/// A layer counts as a card when ANY of:
+///  (a) its class name contains "CoverFlowCardLayer" (the beta3
+///      name — the binary analysis), or
+///  (b) its class name contains "CoverFlow" AND it has image
+///      contents (the card class may have been renamed on beta4
+///      — only beta3's binary was ever analysed; a CoverFlow
+///      layer with contents is almost certainly a card, since
+///      flip.root and the container layers are plain CALayers
+///      with no contents), or
+///  (c) it is a large square image layer (contents, ~square,
+///      >= 100pt — the geometry definition of a card; catches
+///      cards implemented as plain CALayers or as UIViews whose
+///      layer is a plain CALayer).
+/// Depth is 20 (was 8): the locator-fix build found the host but
+/// 0 cards, and the host-finding layer scan already walks to
+/// depth 20 — the cards may sit deeper than 8 in the platform
+/// host's subtree (SwiftUI inserts container layers). Bounded by
+/// a visit budget so the 1s re-collection stays cheap. A
+/// collected card is NOT recursed into (its children are part of
+/// the card, not separate cards), so an image inside a card
+/// cannot double-count.
+- (void)gravityCollectCardLayersInLayer:(CALayer *)layer into:(NSMutableArray<CALayer *> *)out depth:(NSInteger)depth remaining:(NSInteger *)remaining {
+    if (!layer || depth > 20 || *remaining <= 0) return;
     for (CALayer *sub in layer.sublayers) {
-        if ([NSStringFromClass([sub class]) containsString:@"CoverFlowCardLayer"]) [out addObject:sub];
-        [self gravityCollectCardLayersInLayer:sub into:out depth:depth + 1];
+        if (*remaining <= 0) return;
+        (*remaining)--;
+        NSString *cls = NSStringFromClass([sub class]);
+        BOOL isCard = NO;
+        if ([cls containsString:@"CoverFlowCardLayer"]) {
+            isCard = YES;
+        } else if ([cls containsString:@"CoverFlow"] && sub.contents) {
+            isCard = YES;
+        } else if (sub.contents) {
+            CGFloat w = sub.bounds.size.width, h = sub.bounds.size.height;
+            if (w >= 100.0 && h >= 100.0) {
+                CGFloat ratio = w / h;
+                if (ratio >= 0.75 && ratio <= 1.33) isCard = YES;
+            }
+        }
+        if (isCard) {
+            [out addObject:sub];
+            continue;
+        }
+        [self gravityCollectCardLayersInLayer:sub into:out depth:depth + 1 remaining:remaining];
+    }
+}
+
+/// Cards under a host view: class-name collection first; if that
+/// yields fewer than 2, try the geometry row (a row of >= 3 large
+/// square image layers under one superlayer — the same logic the
+/// geometry-host fallback uses). Returns the cards found by
+/// either route (possibly 0). Logs which route produced the
+/// cards when the geometry route is the one that found them, so
+/// the device log says what the cards actually are.
+- (NSArray<CALayer *> *)gravityCardsUnderHost:(UIView *)host {
+    if (!host) return @[];
+    NSMutableArray<CALayer *> *cards = [NSMutableArray array];
+    NSInteger remaining = 4000;
+    [self gravityCollectCardLayersInLayer:host.layer into:cards depth:0 remaining:&remaining];
+    if (cards.count >= 2) return [cards copy];
+    remaining = 4000;
+    NSArray<CALayer *> *geom = [self gravityGeometryCardsInLayer:host.layer depth:6 remaining:&remaining];
+    if (geom.count >= 3) {
+        [self diagLog:@"GRAVITY cards via geometry row cards=%lu under host %@", (unsigned long)geom.count, NSStringFromClass([host class])];
+        return geom;
+    }
+    return [cards copy];
+}
+
+/// Dump the host's layer subtree (class + position + size +
+/// whether it has image contents), depth up to 8, cap 60
+/// entries, once per host appearance. This is the diagnostic
+/// for the cards=0 blocker: the locator-fix build found the
+/// host (CodaCore.CoverFlowFlipHost, full landscape frame) but
+/// 0 cards while the covers were visibly on screen, so the card
+/// layers must live under a different class name, deeper in the
+/// tree, or in a subtree the collector does not reach — the
+/// dump proves which. If the cards turn out not to be CALayers
+/// at all (e.g. UIViews, or drawn by a single layer), the dump
+/// shows that too.
+- (void)gravityDumpHostLayerTree {
+    if (!self.gravityHost) return;
+    if (self.gravityDumpedHost == self.gravityHost) return;
+    self.gravityDumpedHost = self.gravityHost;
+    NSInteger remaining = 60;
+    [self diagLog:@"GRAVITY hostlayer dump host=%@ frame=%@", NSStringFromClass([self.gravityHost class]), NSStringFromCGRect(self.gravityHost.frame)];
+    [self gravityLogLayerTree:self.gravityHost.layer depth:0 remaining:&remaining];
+}
+
+- (void)gravityLogLayerTree:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining {
+    if (!layer || depth > 8 || *remaining <= 0) return;
+    (*remaining)--;
+    [self diagLog:@"GRAVITY hostlayer d=%ld %@ pos=(%.0f,%.0f) size=%.0fx%.0f contents=%@",
+        (long)depth, NSStringFromClass([layer class]),
+        layer.position.x, layer.position.y,
+        layer.bounds.size.width, layer.bounds.size.height,
+        layer.contents ? @"yes" : @"no"];
+    for (CALayer *sub in layer.sublayers) {
+        if (*remaining <= 0) return;
+        [self gravityLogLayerTree:sub depth:depth + 1 remaining:remaining];
     }
 }
 
@@ -8052,7 +8179,7 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)gravityMotionHandler:(CMDeviceMotion *)motion error:(NSError *)error {
     if (error) {
         [self diagLog:@"GRAVITY motion error %@", error.localizedDescription ?: @"?"];
-        [self gravityStop];
+        [self gravityStopWithReason:@"motion-error"];
         return;
     }
     if (!motion) return;
