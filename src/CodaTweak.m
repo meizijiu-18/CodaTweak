@@ -2094,6 +2094,37 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) BOOL gravityLastGravityKnown;
 @property (nonatomic, assign) CFAbsoluteTime gravityLastNoHostLogTime;
 @property (nonatomic, strong) NSString *gravityNoHostLogKey;
+// v1.29 drag test (2026-12-12): the user saw NO scrolling from the
+// visual-only layer step and suggested simulating a finger swipe
+// whose speed follows the tilt. gravityDragTouch is the single
+// UITouch carried across one swipe (down -> moves -> up);
+// gravityDragEventAttachments keeps the NSSet/NSDictionary objects
+// written into each synthetic event's ivars alive for that event's
+// lifetime (the event is built fresh per send). gravityDragState:
+// 0 idle, 1 swiping. gravityDragStartPoint/EndPoint are window
+// coords of the swipe; gravityDragStartTime/Duration drive the
+// interpolation; gravityDragDirection is +1 (next, finger drags
+// left) or -1. gravityDragLastSwipeTime throttles the gap between
+// swipes (same interval curve as the old visual step).
+// gravityDragLastSentPoint is the last point a move event was sent
+// for (the Ended event is sent there). gravityDragEventIvarsLogged
+// records the one-time ivar-layout log. gravityDragCentreBefore /
+// gravityDragCentreBeforeKnown capture the centre card's position
+// at swipe start, so the 0.5s after-check can prove whether the
+// carousel actually moved.
+@property (nonatomic, strong) UITouch *gravityDragTouch;
+@property (nonatomic, strong) NSArray *gravityDragEventAttachments;
+@property (nonatomic, assign) NSInteger gravityDragState;
+@property (nonatomic, assign) CGPoint gravityDragStartPoint;
+@property (nonatomic, assign) CGPoint gravityDragEndPoint;
+@property (nonatomic, assign) CFAbsoluteTime gravityDragStartTime;
+@property (nonatomic, assign) double gravityDragDuration;
+@property (nonatomic, assign) NSInteger gravityDragDirection;
+@property (nonatomic, assign) CFAbsoluteTime gravityDragLastSwipeTime;
+@property (nonatomic, assign) CGPoint gravityDragLastSentPoint;
+@property (nonatomic, assign) BOOL gravityDragEventIvarsLogged;
+@property (nonatomic, assign) CGPoint gravityDragCentreBefore;
+@property (nonatomic, assign) BOOL gravityDragCentreBeforeKnown;
 // v23: TWO-finger long-press entry (a UILongPressGestureRecognizer
 // with numberOfTouchesRequired = 2, ~0.6s). This is NOT the v9
 // single-finger long-press (capsule / native tab bar) that the user
@@ -2241,6 +2272,34 @@ static NSString *CodaShortClassName(Class cls) {
 - (NSString *)gravityOrientationString;
 - (void)gravityMotionHandler:(CMDeviceMotion *)motion error:(NSError *)error;
 - (void)gravityStepBy:(NSInteger)direction rollDelta:(double)rollDelta;
+// v1.29 drag test: the swipe that replaces the visual step.
+// gravityDragStepInDirection: is called from the motion handler
+// instead of gravityStepBy: — it starts / advances / ends a
+// synthesised drag whose speed follows the tilt. The event /
+// touch construction (gravityEventForTouch:, gravityNewDragTouch…)
+// is the v1.27 fix 10/11 construction rebuilt from the fix-10
+// notes (fix 11's commit is orphaned): prefer UITouchesEvent,
+// attach by writing the touch set / by-window dict directly into
+// the event's touch ivars — NEVER -_addTouch: on a bare event
+// (fix 10 crashed: NULL touches dictionary). Every send is
+// verified with -allTouches first. gravityCentreCard /
+// gravityLogCardDetails / gravityLogCentreCard: are the
+// observables for the drag test (the centre card must move if
+// the app's gesture recognised the drag).
+- (void)gravityDragStepInDirection:(NSInteger)direction rollDelta:(double)rollDelta;
+- (void)gravityDragBeginInDirection:(NSInteger)direction rollDelta:(double)rollDelta;
+- (void)gravityDragAdvance;
+- (void)gravityDragEndAtPoint:(CGPoint)point reason:(NSString *)reason afterCheck:(BOOL)afterCheck;
+- (void)gravityDragDropWithReason:(NSString *)reason;
+- (void)gravityScheduleCentreAfterCheck;
+- (UITouch *)gravityNewDragTouchAtPoint:(CGPoint)point phase:(UITouchPhase)phase inView:(UIView *)view;
+- (BOOL)gravityUpdateDragTouch:(UITouch *)touch point:(CGPoint)point previousPoint:(CGPoint)prev phase:(UITouchPhase)phase;
+- (UIEvent *)gravityEventForTouch:(UITouch *)touch inWindow:(UIWindow *)window;
+- (BOOL)gravitySendTouch:(UITouch *)touch;
+- (void)gravityLogTouchEventIvars;
+- (CALayer *)gravityCentreCard;
+- (void)gravityLogCardDetails;
+- (void)gravityLogCentreCard:(NSString *)tag;
 // TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
 // and run the report-only symbol scan once. Additive only.
 - (void)traceStart;
@@ -7585,6 +7644,27 @@ static void collectAccessibleElementsInView(UIView *view,
 ///    ("visual-only") and in the delivery report — it is not
 ///    presented as driving the app's selection.
 ///
+///  * v1.29 drag test (2026-12-12): the user saw NO scrolling from
+///    the visual step and suggested simulating a finger swipe whose
+///    speed follows the tilt. That changes the mechanism: the plugin
+///    now synthesises a drag (UITouch down / moves / up via [window
+///    sendEvent:]) so the app's own DragGesture scrolls the
+///    carousel — the app's selection would follow and there would
+///    be no snap-back, and the drive no longer depends on the card
+///    layers existing (one device test: 0 cards in 14s of
+///    landscape, so the layer route is unreliable even when it
+///    works). NOTE on the history: v1.27 fixes 9/11 proved a
+///    synthesised TAP is ignored, but that tap had no tap
+///    recogniser to receive it (fix 12's dump: only hover +
+///    action-less tap recognisers on the mini player), so it does
+///    NOT prove a DRAG is ignored — the CoverFlow does have a
+///    DragGesture. This build TESTS the drag; the log (centre card
+///    before/after + the user's eyes) proves whether it scrolls.
+///    The visual step (gravityStepBy:) is kept in the file but
+///    dormant in this build; if the drag is ignored too, the
+///    report must say so plainly with the log evidence instead of
+///    iterating on the layer route again.
+///
 /// Tilt measurement: the phone is rolled in-plane (about the screen
 /// normal, device Z) — the video shows the phone rotating like a
 /// steering wheel. That rotation moves the gravity vector inside the
@@ -7715,6 +7795,11 @@ static void collectAccessibleElementsInView(UIView *view,
         dispatch_async(dispatch_get_main_queue(), ^{ [self gravityStopWithReason:reason]; });
         return;
     }
+    // End any in-progress drag FIRST, while the host is still
+    // known (so the Ended event can still be sent); the drag end
+    // is a no-op when no swipe is in progress. No after-check
+    // here — the carousel is going away.
+    [self gravityDragEndAtPoint:self.gravityDragLastSentPoint reason:[NSString stringWithFormat:@"stop-%@", reason ?: @"?"] afterCheck:NO];
     if (self.gravityMotion) [self.gravityMotion stopDeviceMotionUpdates];
     if (self.gravityRunning) [self diagLog:@"GRAVITY motion stopped reason=%@", reason ?: @"?"];
     self.gravityRunning = NO;
@@ -7758,6 +7843,12 @@ static void collectAccessibleElementsInView(UIView *view,
             // even with 0 cards; the tick logs the transition.
             if (cards.count > 0 && !hadCards) {
                 [self diagLog:@"GRAVITY host %@ cards=%lu (cards appeared)", NSStringFromClass([self.gravityHost class]), (unsigned long)cards.count];
+                // Drag-test observable: what the "cards" actually are
+                // (class / position / size / opacity / contents) —
+                // the previous build's 9 cards scrolled nothing, so
+                // the log must prove whether they are the visible
+                // covers or some other layers.
+                [self gravityLogCardDetails];
             } else if (cards.count == 0 && hadCards) {
                 [self diagLog:@"GRAVITY host %@ cards=0 (cards gone)", NSStringFromClass([self.gravityHost class])];
             }
@@ -7830,6 +7921,11 @@ static void collectAccessibleElementsInView(UIView *view,
         [self gravityDumpHostLayerTree];
         return YES;
     }
+    // Full search found nothing: the cached host (if any) is stale
+    // (not in a window) — clear it so the motion handler's host
+    // check is reliable instead of trusting a dead view.
+    self.gravityHost = nil;
+    self.gravityHostByName = NO;
     self.gravityCardLayers = nil;
     self.gravityHadCards = NO;
     return NO;
@@ -8183,21 +8279,22 @@ static void collectAccessibleElementsInView(UIView *view,
         return;
     }
     if (!motion) return;
-    if (!self.gravityEnabled || [self isPortraitInterface]) return;
+    if (!self.gravityEnabled || [self isPortraitInterface]) { [self gravityDragDropWithReason:@"disabled-or-portrait"]; return; }
     CMAcceleration g = motion.gravity;
     // Always remember the latest sample: the probe "no host" log
     // line reads the live tilt from it.
     self.gravityLastGravity = g;
     self.gravityLastGravityKnown = YES;
     // Probe mode (no host yet): record the sample and stop — no
-    // baseline, no steps. The tick switches to active mode when a
+    // baseline, no drag. The tick switches to active mode when a
     // host is located.
-    if (!self.gravityHost) return;
-    // No cards yet (named host, lazy creation): wait silently —
-    // the tick re-collects every second and logs the 0 -> N
-    // transition when the layers appear. (Logging here would flood:
-    // a step is attempted up to ~4x/s while tilted.)
-    if (self.gravityCardLayers.count < 2) return;
+    if (!self.gravityHost || !self.gravityHost.window) { [self gravityDragDropWithReason:@"no-host"]; return; }
+    // The drag drive does NOT need card layers: the app's own
+    // gesture scrolls the carousel whether or not its layers are
+    // in the tree (the cards are created lazily and unreliably —
+    // one device test: 0 cards in 14s of landscape). Card layers
+    // are only the OBSERVABLE for the drag test (centre card
+    // before/after, logged by the drag methods).
     // The phone must not be face-up / face-down: the in-plane angle
     // is noise when the gravity X-Y magnitude is small.
     if (hypot(g.x, g.y) < 0.3) return;
@@ -8212,22 +8309,17 @@ static void collectAccessibleElementsInView(UIView *view,
     while (delta > M_PI) delta -= 2 * M_PI;
     while (delta < -M_PI) delta += 2 * M_PI;
     static const double kGravityDeadZone = 0.12; // ~7 degrees
-    if (fabs(delta) < kGravityDeadZone) return;
-    // Repeat interval: 0.8s just past the dead zone, down to 0.22s
-    // at a hard tilt (~0.6 rad / 34 deg past the dead zone).
-    double excess = fabs(delta) - kGravityDeadZone;
-    double interval = 0.8 - (excess / 0.5) * 0.58;
-    if (interval < 0.22) interval = 0.22;
-    if (interval > 0.8) interval = 0.8;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (self.gravityLastStepTime > 0 && (now - self.gravityLastStepTime) < interval) return;
-    self.gravityLastStepTime = now;
+    if (fabs(delta) < kGravityDeadZone) {
+        // Level again: lift the finger — end any in-progress swipe.
+        [self gravityDragEndAtPoint:self.gravityDragLastSentPoint reason:@"level" afterCheck:YES];
+        return;
+    }
     // delta > 0: right edge down -> next card. (Sign is a best
-    // guess from the gravity geometry — the log line on every step
+    // guess from the gravity geometry — the log line on every drag
     // shows rollDelta + direction, so a device test proves whether
     // it is inverted; flipping it is a one-line change.)
     NSInteger direction = (delta > 0) ? 1 : -1;
-    [self gravityStepBy:direction rollDelta:delta];
+    [self gravityDragStepInDirection:direction rollDelta:delta];
 }
 
 /// ONE visual step of the carousel (see the header comment above:
@@ -8245,6 +8337,12 @@ static void collectAccessibleElementsInView(UIView *view,
 /// slot has no card to fill it and a gap shows at the far edge —
 /// the step log records the card count and the host frame so the
 /// device log reveals whether off-screen cards exist.
+/// DORMANT in the v1.29 drag-test build (2026-12-12): the user saw
+/// no scrolling from this step, so the drag drive
+/// (gravityDragStepInDirection:) is the active mechanism and this
+/// method is not called from the motion handler. Kept in the file
+/// so it can be re-enabled if the drag test fails — do not delete
+/// it in this build.
 - (void)gravityStepBy:(NSInteger)direction rollDelta:(double)rollDelta {
     if (!self.gravityHost || !self.gravityHost.window) return;
     NSArray<CALayer *> *cards = self.gravityCardLayers;
@@ -8292,6 +8390,378 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     [CATransaction commit];
     [self diagLog:@"GRAVITY step dir=%+ld rollDelta=%.3f cards=%lu (visual-only)", (long)direction, rollDelta, (unsigned long)cards.count];
+}
+
+/// Drag drive (v1.29 drag test): one swipe per tilt-threshold
+/// crossing, speed following the tilt angle. Called from the
+/// motion handler instead of the visual step. If a swipe is in
+/// progress, advances it (next move event, or the up event at
+/// its end point); otherwise starts a new swipe once the repeat
+/// interval has elapsed (same interval curve as the old visual
+/// step: 0.8s just past the dead zone, down to 0.22s at a hard
+/// tilt — more tilt = faster swipes = faster scrolling).
+- (void)gravityDragStepInDirection:(NSInteger)direction rollDelta:(double)rollDelta {
+    if (!self.gravityHost || !self.gravityHost.window) { [self gravityDragDropWithReason:@"no-host"]; return; }
+    if (self.gravityDragState == 1) {
+        [self gravityDragAdvance];
+        return;
+    }
+    double excess = fabs(rollDelta) - 0.12;
+    double interval = 0.8 - (excess / 0.5) * 0.58;
+    if (interval < 0.22) interval = 0.22;
+    if (interval > 0.8) interval = 0.8;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.gravityDragLastSwipeTime > 0 && (now - self.gravityDragLastSwipeTime) < interval) return;
+    [self gravityDragBeginInDirection:direction rollDelta:rollDelta];
+}
+
+/// Start one swipe: a 200pt drag across the host centre, in the
+/// tilt direction, whose duration shortens with the tilt (0.5s
+/// just past the dead zone, down to 0.18s at a hard tilt — a
+/// faster tilt is a faster swipe). direction +1 (next): the
+/// finger drags LEFT (content moves left). direction -1: the
+/// finger drags RIGHT. The touch's view is the deepest view at
+/// the start point (hit test), so the DragGesture's recogniser —
+/// which lives on a carousel subview, not on the host — receives
+/// the touch (a recogniser gets touches for its own view and
+/// descendants, so the view must be the hit view, not the host).
+- (void)gravityDragBeginInDirection:(NSInteger)direction rollDelta:(double)rollDelta {
+    if (self.gravityDragState == 1) return;
+    UIView *host = self.gravityHost;
+    UIWindow *window = host.window;
+    if (!host || !window) { [self diagLog:@"GRAVITY drag begin FAILED no host/window"]; return; }
+    CGPoint centre = [host convertPoint:CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds)) toView:nil];
+    CGFloat len = 200.0;
+    CGPoint start, end;
+    if (direction > 0) {
+        start = CGPointMake(centre.x + len / 2, centre.y);
+        end = CGPointMake(centre.x - len / 2, centre.y);
+    } else {
+        start = CGPointMake(centre.x - len / 2, centre.y);
+        end = CGPointMake(centre.x + len / 2, centre.y);
+    }
+    UIView *hitView = nil;
+    @try { hitView = [window hitTest:start withEvent:nil]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag hitTest threw %@", e.name]; }
+    if (!hitView) hitView = host;
+    double excess = fabs(rollDelta) - 0.12;
+    double duration = 0.5 - (excess / 0.5) * 0.32;
+    if (duration < 0.18) duration = 0.18;
+    if (duration > 0.5) duration = 0.5;
+    UITouch *touch = [self gravityNewDragTouchAtPoint:start phase:UITouchPhaseBegan inView:hitView];
+    if (!touch) { [self diagLog:@"GRAVITY drag begin FAILED touch"]; return; }
+    self.gravityDragTouch = touch;
+    self.gravityDragLastSentPoint = start;
+    if (![self gravitySendTouch:touch]) {
+        [self diagLog:@"GRAVITY drag begin FAILED send"];
+        self.gravityDragTouch = nil;
+        self.gravityDragEventAttachments = nil;
+        return;
+    }
+    self.gravityDragState = 1;
+    self.gravityDragStartPoint = start;
+    self.gravityDragEndPoint = end;
+    self.gravityDragStartTime = CFAbsoluteTimeGetCurrent();
+    self.gravityDragDuration = duration;
+    self.gravityDragDirection = direction;
+    CALayer *centreCard = [self gravityCentreCard];
+    if (centreCard) {
+        self.gravityDragCentreBefore = centreCard.position;
+        self.gravityDragCentreBeforeKnown = YES;
+    } else {
+        self.gravityDragCentreBeforeKnown = NO;
+    }
+    [self diagLog:@"GRAVITY drag began dir=%+ld from=(%.0f,%.0f) to=(%.0f,%.0f) dur=%.2f hit=%@ centre=%@ cards=%lu",
+        (long)direction, start.x, start.y, end.x, end.y, duration,
+        NSStringFromClass([hitView class]),
+        centreCard ? [NSString stringWithFormat:@"%@(%.0f,%.0f)", NSStringFromClass([centreCard class]), centreCard.position.x, centreCard.position.y] : @"-",
+        (unsigned long)self.gravityCardLayers.count];
+}
+
+/// Advance the in-progress swipe: send the next move event at the
+/// interpolated point (30Hz motion samples), or the up event when
+/// the swipe reaches its end point. A failed send drops the drag
+/// (no half-open gesture left behind).
+- (void)gravityDragAdvance {
+    if (self.gravityDragState != 1 || !self.gravityDragTouch) return;
+    UIView *host = self.gravityHost;
+    UIWindow *window = host.window;
+    if (!host || !window) { [self gravityDragDropWithReason:@"no-window"]; return; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double progress = (now - self.gravityDragStartTime) / self.gravityDragDuration;
+    if (progress >= 1.0) {
+        [self gravityDragEndAtPoint:self.gravityDragEndPoint reason:@"swipe-complete" afterCheck:YES];
+        self.gravityDragLastSwipeTime = now;
+        return;
+    }
+    CGPoint current = CGPointMake(
+        self.gravityDragStartPoint.x + (self.gravityDragEndPoint.x - self.gravityDragStartPoint.x) * progress,
+        self.gravityDragStartPoint.y + (self.gravityDragEndPoint.y - self.gravityDragStartPoint.y) * progress);
+    if (![self gravityUpdateDragTouch:self.gravityDragTouch point:current previousPoint:self.gravityDragLastSentPoint phase:UITouchPhaseMoved]) {
+        [self gravityDragDropWithReason:@"update-failed"];
+        return;
+    }
+    if (![self gravitySendTouch:self.gravityDragTouch]) {
+        [self diagLog:@"GRAVITY drag move FAILED send"];
+        [self gravityDragDropWithReason:@"send-failed"];
+        return;
+    }
+    self.gravityDragLastSentPoint = current;
+}
+
+/// End the in-progress swipe with an up event at `point`
+/// (the swipe's end point when it completed, the last sent point
+/// when the user levelled or motion stopped). Logs whether the
+/// up event was sent. Optionally schedules the 0.5s centre-card
+/// check that proves whether the carousel moved.
+- (void)gravityDragEndAtPoint:(CGPoint)point reason:(NSString *)reason afterCheck:(BOOL)afterCheck {
+    if (self.gravityDragState != 1 || !self.gravityDragTouch) return;
+    UIWindow *window = self.gravityHost.window;
+    BOOL sent = NO;
+    if (window) {
+        if ([self gravityUpdateDragTouch:self.gravityDragTouch point:point previousPoint:self.gravityDragLastSentPoint phase:UITouchPhaseEnded]) {
+            sent = [self gravitySendTouch:self.gravityDragTouch];
+        } else {
+            [self diagLog:@"GRAVITY drag end update FAILED"];
+        }
+    }
+    [self diagLog:@"GRAVITY drag ended reason=%@ sent=%d dir=%+ld", reason ?: @"?", (int)sent, (long)self.gravityDragDirection];
+    self.gravityDragState = 0;
+    self.gravityDragTouch = nil;
+    self.gravityDragEventAttachments = nil;
+    if (afterCheck) [self gravityScheduleCentreAfterCheck];
+}
+
+/// Drop an in-progress swipe without sending anything (the window
+/// is gone, or a send already failed — a further send would fail
+/// the same way). Only logs when a swipe was actually in progress.
+- (void)gravityDragDropWithReason:(NSString *)reason {
+    if (self.gravityDragState != 1 && !self.gravityDragTouch) return;
+    [self diagLog:@"GRAVITY drag dropped reason=%@", reason ?: @"?"];
+    self.gravityDragState = 0;
+    self.gravityDragTouch = nil;
+    self.gravityDragEventAttachments = nil;
+}
+
+/// 0.5s after a swipe ends, log the centre card again — compared
+/// with the position captured at swipe start, this proves whether
+/// the carousel moved (and in which direction).
+- (void)gravityScheduleCentreAfterCheck {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf gravityLogCentreCard:@"after-drag"];
+    });
+}
+
+/// One synthetic UITouch (down / move / up share the same object
+/// across the swipe). Built with KVC (private setters / ivars),
+/// each key tried separately so one missing key does not abort
+/// the rest; failures are logged. The essentials are verified
+/// (view + window actually stuck) — a touch with a nil view
+/// would be dropped by the window. Timestamps use systemUptime,
+/// the clock UITouch uses.
+- (UITouch *)gravityNewDragTouchAtPoint:(CGPoint)point phase:(UITouchPhase)phase inView:(UIView *)view {
+    UIWindow *window = self.gravityHost.window;
+    if (!view || !window) return nil;
+    UITouch *touch = [[UITouch alloc] init];
+    if (!touch) return nil;
+    NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+    @try { [touch setValue:view forKey:@"view"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC view failed %@", e.name]; }
+    @try { [touch setValue:window forKey:@"window"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC window failed %@", e.name]; }
+    @try { [touch setValue:@(phase) forKey:@"phase"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC phase failed %@", e.name]; }
+    @try { [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"locationInWindow"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC locationInWindow failed %@", e.name]; }
+    @try { [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"previousLocationInWindow"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC previousLocationInWindow failed %@", e.name]; }
+    @try { [touch setValue:@(now) forKey:@"timestamp"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC timestamp failed %@", e.name]; }
+    @try { [touch setValue:@(1) forKey:@"tapCount"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC tapCount failed %@", e.name]; }
+    @try { [touch setValue:@(UITouchTypeDirect) forKey:@"type"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC type failed %@", e.name]; }
+    @try { [touch setValue:@(5.0) forKey:@"majorRadius"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC majorRadius failed %@", e.name]; }
+    if (touch.view != view || touch.window != window) {
+        [self diagLog:@"GRAVITY drag touch verify FAILED view=%@ window=%@", touch.view, touch.window];
+        return nil;
+    }
+    return touch;
+}
+
+/// Move the drag's touch to a new point / phase (same object,
+/// new timestamp). Returns NO when a KVC set fails — the caller
+/// drops the drag rather than sending a half-updated touch.
+- (BOOL)gravityUpdateDragTouch:(UITouch *)touch point:(CGPoint)point previousPoint:(CGPoint)prev phase:(UITouchPhase)phase {
+    if (!touch) return NO;
+    NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+    @try { [touch setValue:@(phase) forKey:@"phase"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC phase failed %@", e.name]; return NO; }
+    @try { [touch setValue:[NSValue valueWithCGPoint:point] forKey:@"locationInWindow"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC location failed %@", e.name]; return NO; }
+    @try { [touch setValue:[NSValue valueWithCGPoint:prev] forKey:@"previousLocationInWindow"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC prevLocation failed %@", e.name]; return NO; }
+    @try { [touch setValue:@(now) forKey:@"timestamp"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC timestamp failed %@", e.name]; return NO; }
+    return YES;
+}
+
+/// Build a UIEvent carrying this touch. Prefer the private
+/// UITouchesEvent; attach by writing the touch set / by-window
+/// dict directly into the event's touch ivars (enumerated at
+/// runtime — no hard-coded ivar name), because -_addTouch: on a
+/// bare event CRASHED (v1.27 fix 10: NULL touches dictionary).
+/// Object ivars are set with object_setIvar; C-pointer ivars
+/// (^{__CFSet=} / ^{__CFDictionary=}) are written at the ivar
+/// offset with the bridged pointer — the NS objects stay alive in
+/// gravityDragEventAttachments for the event's lifetime. Set vs
+/// dict is decided from the type encoding's struct name when
+/// present ("Set" / "Dictionary"), falling back to the ivar name
+/// ("window" -> dict). Verified with -allTouches before
+/// returning; a failure returns nil and the drag is aborted
+/// (logged), never sent half-built.
+- (UIEvent *)gravityEventForTouch:(UITouch *)touch inWindow:(UIWindow *)window {
+    if (!touch || !window) return nil;
+    [self gravityLogTouchEventIvars];
+    Class eventClass = NSClassFromString(@"UITouchesEvent");
+    if (!eventClass) eventClass = [UIEvent class];
+    UIEvent *event = [[eventClass alloc] init];
+    if (!event) return nil;
+    NSMutableSet *touchSet = [NSMutableSet setWithObject:touch];
+    NSMutableDictionary *byWindow = [NSMutableDictionary dictionaryWithObject:touchSet forKey:window];
+    NSMutableArray *attachments = [NSMutableArray arrayWithObjects:touchSet, byWindow, nil];
+    BOOL attached = NO;
+    Class cls = eventClass;
+    while (cls && cls != [NSObject class]) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            Ivar iv = ivars[i];
+            const char *nameC = ivar_getName(iv);
+            if (!nameC) continue;
+            NSString *name = [NSString stringWithUTF8String:nameC];
+            if ([name rangeOfString:@"touch" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+            const char *typeC = ivar_getTypeEncoding(iv);
+            NSString *type = typeC ? [NSString stringWithUTF8String:typeC] : @"";
+            BOOL isDict = NO;
+            if ([type rangeOfString:@"Dictionary" options:NSCaseInsensitiveSearch].location != NSNotFound) isDict = YES;
+            else if ([type rangeOfString:@"Set" options:NSCaseInsensitiveSearch].location != NSNotFound) isDict = NO;
+            else if ([name rangeOfString:@"window" options:NSCaseInsensitiveSearch].location != NSNotFound) isDict = YES;
+            id value = isDict ? (id)byWindow : (id)touchSet;
+            @try {
+                if ([type hasPrefix:@"@"]) {
+                    object_setIvar(event, iv, value);
+                    attached = YES;
+                } else if ([type hasPrefix:@"^{"]) {
+                    void **slot = (void **)((char *)(__bridge void *)event + ivar_getOffset(iv));
+                    *slot = (__bridge void *)value;
+                    attached = YES;
+                }
+            } @catch (NSException *e) {
+                [self diagLog:@"GRAVITY drag event ivar %@ failed %@", name, e.name];
+            }
+        }
+        free(ivars);
+        cls = class_getSuperclass(cls);
+    }
+    NSSet *all = nil;
+    @try { all = [event allTouches]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag event allTouches threw %@", e.name]; }
+    if (![all containsObject:touch]) {
+        [self diagLog:@"GRAVITY drag event verify FAILED attached=%d allTouches=%@", (int)attached, all];
+        return nil;
+    }
+    self.gravityDragEventAttachments = [attachments copy];
+    return event;
+}
+
+/// Send one drag event (down / move / up) for this touch through
+/// the host window. Returns NO when the event could not be built
+/// (logged inside gravityEventForTouch:) — the caller drops the
+/// drag instead of sending a half-built event.
+- (BOOL)gravitySendTouch:(UITouch *)touch {
+    UIWindow *window = self.gravityHost.window;
+    if (!touch || !window) return NO;
+    UIEvent *event = [self gravityEventForTouch:touch inWindow:window];
+    if (!event) return NO;
+    @try {
+        [window sendEvent:event];
+    } @catch (NSException *e) {
+        [self diagLog:@"GRAVITY drag sendEvent threw %@", e.name];
+        return NO;
+    }
+    return YES;
+}
+
+/// Log the touch ivars of the event class (once per process):
+/// class, ivar name, type encoding. Diagnostic gold if the event
+/// construction fails on the device — it shows the real ivar
+/// layout instead of a guessed name.
+- (void)gravityLogTouchEventIvars {
+    if (self.gravityDragEventIvarsLogged) return;
+    self.gravityDragEventIvarsLogged = YES;
+    Class eventClass = NSClassFromString(@"UITouchesEvent");
+    [self diagLog:@"GRAVITY drag event class %@", eventClass ? NSStringFromClass(eventClass) : @"(no UITouchesEvent)"];
+    Class cls = eventClass ?: [UIEvent class];
+    while (cls && cls != [NSObject class]) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *nameC = ivar_getName(ivars[i]);
+            const char *typeC = ivar_getTypeEncoding(ivars[i]);
+            NSString *name = nameC ? [NSString stringWithUTF8String:nameC] : @"?";
+            NSString *type = typeC ? [NSString stringWithUTF8String:typeC] : @"?";
+            if ([name rangeOfString:@"touch" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                [self diagLog:@"GRAVITY drag event ivar %@.%@ : %@", NSStringFromClass(cls), name, type];
+            }
+        }
+        free(ivars);
+        cls = class_getSuperclass(cls);
+    }
+}
+
+/// The card closest to the host's visual centre (456,210 in the
+/// 912x420 landscape host). That is the cover the user is looking
+/// at; if the carousel moves, this card's position must change.
+- (CALayer *)gravityCentreCard {
+    NSArray<CALayer *> *cards = self.gravityCardLayers;
+    if (cards.count == 0) return nil;
+    CALayer *best = nil;
+    CGFloat bestDist = CGFLOAT_MAX;
+    for (CALayer *card in cards) {
+        CGFloat dx = card.position.x - 456.0;
+        CGFloat dy = card.position.y - 210.0;
+        CGFloat d = dx * dx + dy * dy;
+        if (d < bestDist) { bestDist = d; best = card; }
+    }
+    return best;
+}
+
+/// Log every collected card (class, position, size, opacity,
+/// hidden, contents?, zPosition) once when the cards first
+/// appear. The previous build's 9 cards scrolled nothing, so
+/// the log must prove whether the collector found the visible
+/// covers or some other layers.
+- (void)gravityLogCardDetails {
+    NSArray<CALayer *> *cards = self.gravityCardLayers;
+    CALayer *centre = [self gravityCentreCard];
+    [self diagLog:@"GRAVITY cards=%lu centre=%@", (unsigned long)cards.count, centre ? [NSString stringWithFormat:@"%@(%.0f,%.0f)", NSStringFromClass([centre class]), centre.position.x, centre.position.y] : @"-"];
+    for (CALayer *card in cards) {
+        [self diagLog:@"GRAVITY card %@ pos=(%.0f,%.0f) size=%.0fx%.0f op=%.2f hidden=%d contents=%@ z=%.1f%@",
+            NSStringFromClass([card class]), card.position.x, card.position.y,
+            card.bounds.size.width, card.bounds.size.height,
+            card.opacity, (int)card.hidden, card.contents ? @"yes" : @"no", card.zPosition,
+            (card == centre) ? @" <- centre" : @""];
+    }
+}
+
+/// Log the centre card's position with a tag ("before-drag" is
+/// captured at swipe start; "after-drag" is the 0.5s check). If
+/// the position changed, the carousel moved; if it is identical
+/// (and the user saw nothing), the drag was ignored — or the
+/// "cards" are not the visible covers.
+- (void)gravityLogCentreCard:(NSString *)tag {
+    CALayer *centre = [self gravityCentreCard];
+    if (!centre) {
+        [self diagLog:@"GRAVITY centre %@ cards=0 (no cards to observe)", tag ?: @"?"];
+        return;
+    }
+    NSString *moved = @"";
+    if (self.gravityDragCentreBeforeKnown) {
+        CGFloat dx = centre.position.x - self.gravityDragCentreBefore.x;
+        CGFloat dy = centre.position.y - self.gravityDragCentreBefore.y;
+        moved = [NSString stringWithFormat:@" delta=(%+.0f,%+.0f)%@", dx, dy, (fabs(dx) + fabs(dy) > 1.0) ? @" MOVED" : @" (same)"];
+    }
+    [self diagLog:@"GRAVITY centre %@ %@ pos=(%.0f,%.0f) size=%.0fx%.0f op=%.2f contents=%@%@", tag ?: @"?", NSStringFromClass([centre class]), centre.position.x, centre.position.y, centre.bounds.size.width, centre.bounds.size.height, centre.opacity, centre.contents ? @"yes" : @"no", moved];
 }
 
 #pragma mark - Notifications
