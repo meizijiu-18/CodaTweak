@@ -2139,6 +2139,11 @@ static NSString *CodaShortClassName(Class cls) {
 // the dump found a CoverFlowFlip / CoverFlowMotion instance.
 @property (nonatomic, weak) UIView *gravityIvarDumpedHost;
 @property (nonatomic, assign) BOOL gravityIvarEngineFound;
+// v1.29 ObjC-visibility diagnostic (2026-12-12):
+// gravityObjcDumpedHost is the host whose ObjC check already
+// ran (weak — reset in gravityStopWithReason:, so every motion
+// start checks once).
+@property (nonatomic, weak) UIView *gravityObjcDumpedHost;
 // v23: TWO-finger long-press entry (a UILongPressGestureRecognizer
 // with numberOfTouchesRequired = 2, ~0.6s). This is NOT the v9
 // single-finger long-press (capsule / native tab bar) that the user
@@ -2280,6 +2285,13 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)gravityDumpHostIvars;
 - (void)gravityDumpIvarsOfView:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining visited:(NSMutableSet<NSValue *> *)visited;
 - (void)gravityDumpIvarsOfObject:(id)obj label:(NSString *)label depth:(NSInteger)depth remaining:(NSInteger *)remaining visited:(NSMutableSet<NSValue *> *)visited;
+// v1.29 ObjC-visibility diagnostic (2026-12-12): check whether
+// the CoverFlowFlip / CoverFlowMotion engine classes (and their
+// arrive/slideIn/tick methods) are visible to the ObjC runtime,
+// so the plugin could swizzle a method and capture the live
+// instance when the app uses it. Read-only — never swizzles,
+// never calls an engine method.
+- (void)gravityDumpObjcVisibility;
 - (CALayer *)gravityFindCoverFlowLayerInLayer:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining;
 - (UIView *)gravityHostViewForCoverFlowLayer:(CALayer *)layer;
 - (void)gravityWalkViewForCoverFlowClass:(UIView *)view depth:(NSInteger)depth remaining:(NSInteger *)remaining host:(UIView **)outHost hostArea:(CGFloat *)outArea;
@@ -7754,6 +7766,19 @@ static void collectAccessibleElementsInView(UIView *view,
 ///    anywhere in the host subtree, gravity scrolling is not
 ///    achievable from the plugin (all five routes failed).
 ///
+///  * OBJC-VISIBILITY DIAGNOSTIC (2026-12-12): the ivar dump
+///    found NO engine instance, so the only remaining way to
+///    obtain one is to INTERCEPT it — if the engine classes
+///    are visible to the ObjC runtime, the plugin could swizzle
+///    a method (e.g. arrive or init) and capture the live
+///    instance when the app calls it. This build only CHECKS
+///    visibility (objc_getClass / NSClassFromString, superclass
+///    chain, class_copyMethodList, class_getInstanceMethod for
+///    arrive/slideIn/tick/init) — READ-ONLY, never swizzles,
+///    never calls an engine method. If the classes are pure
+///    Swift (not in the ObjC runtime at all), swizzling is
+///    impossible and the route is definitively closed.
+///
 /// Tilt measurement: the phone is rolled in-plane (about the screen
 /// normal, device Z) — the video shows the phone rotating like a
 /// steering wheel. That rotation moves the gravity vector inside the
@@ -7903,6 +7928,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.gravityDumpedHost = nil;
     self.gravityIvarDumpedHost = nil;
     self.gravityIvarEngineFound = NO;
+    self.gravityObjcDumpedHost = nil;
     self.gravityA11yNoScrollLogged = NO;
     // NOTE: gravityLastNoHostLogTime / gravityNoHostLogKey are
     // deliberately NOT reset here — the "no host" throttle must
@@ -8171,6 +8197,9 @@ static void collectAccessibleElementsInView(UIView *view,
     // Ivar-dump diagnostic (same once-per-host trigger): look
     // for a CoverFlowFlip / CoverFlowMotion engine instance.
     [self gravityDumpHostIvars];
+    // ObjC-visibility diagnostic (same once-per-host trigger):
+    // are the engine classes visible to the ObjC runtime?
+    [self gravityDumpObjcVisibility];
 }
 
 - (void)gravityLogLayerTree:(CALayer *)layer depth:(NSInteger)depth remaining:(NSInteger *)remaining {
@@ -8220,6 +8249,122 @@ static void collectAccessibleElementsInView(UIView *view,
     } else {
         [self diagLog:@"GRAVITY ivar dump DONE — no CoverFlowFlip/CoverFlowMotion instance in host subtree"];
     }
+}
+
+/// ObjC-visibility diagnostic (see the header comment): when the
+/// CoverFlow host is found, check whether the CoverFlowFlip /
+/// CoverFlowMotion engine classes (and their arrive/slideIn/tick
+/// methods) are visible to the ObjC runtime. If they are, the
+/// plugin could swizzle a method (e.g. arrive or init) and
+/// capture the live instance when the app calls it — the only
+/// remaining way to obtain an instance (the ivar dump proved no
+/// ivar points at one, and there is no global). If the classes
+/// are pure Swift (not in the ObjC runtime at all), swizzling is
+/// impossible and the route is definitively closed. READ-ONLY:
+/// this only looks classes/methods up — it never swizzles,
+/// never calls an engine method, never touches an instance.
+/// Once per host appearance; fully guarded. Note on selectors:
+/// Swift exposes `arrive(row:index:)` to ObjC as
+/// `arriveWithRow:index:` (first label gets "With"),
+/// `tick(count:)` as `tickWithCount:` — but a method whose
+/// parameter is a Swift tuple (arrive/slideIn take an (Int, Int)
+/// index) may not be ObjC-exposed at all, so a not-found probe
+/// is informative, not a bug in the probe list. The method
+/// enumeration (cap 40 per class) shows exactly what IS
+/// ObjC-visible, whatever the selectors are.
+- (void)gravityDumpObjcVisibility {
+    if (!self.gravityHost) return;
+    if (self.gravityObjcDumpedHost == self.gravityHost) return;
+    self.gravityObjcDumpedHost = self.gravityHost;
+    // Each entry: display name, then the lookup names to try.
+    // Swift class names in the ObjC runtime are "Module.Class"
+    // (e.g. "CodaCore.CoverFlowFlip"); the mangled name
+    // (_$s8CodaCore13CoverFlowFlipC) is the Swift symbol, not an
+    // ObjC class name, but try it too — the runtime may answer
+    // under it.
+    NSArray<NSArray<NSString *> *> *checks = @[
+        @[@"CoverFlowFlip", @"CodaCore.CoverFlowFlip", @"_$s8CodaCore13CoverFlowFlipC"],
+        @[@"CoverFlowMotion", @"CodaCore.CoverFlowMotion", @"_$s8CodaCore15CoverFlowMotionC"],
+    ];
+    // Selector probes per class (Swift-derived ObjC forms first,
+    // then shorter fallbacks).
+    NSDictionary<NSString *, NSArray<NSString *> *> *probes = @{
+        @"CoverFlowFlip": @[@"arriveWithRow:index:", @"arrive:row:index:", @"arrive", @"slideInWithRow:index:", @"slideIn:row:index:", @"slideIn", @"init"],
+        @"CoverFlowMotion": @[@"tickWithCount:", @"tick:", @"tick", @"init"],
+    };
+    BOOL anySwizzlePossible = NO;
+    for (NSArray<NSString *> *entry in checks) {
+        NSString *display = entry[0];
+        Class found = Nil;
+        NSString *foundVia = nil;
+        for (NSString *name in entry) {
+            @try {
+                Class c = objc_getClass([name UTF8String]);
+                if (c) { found = c; foundVia = [NSString stringWithFormat:@"objc_getClass(%@)", name]; break; }
+                Class c2 = NSClassFromString(name);
+                if (c2) { found = c2; foundVia = [NSString stringWithFormat:@"NSClassFromString(%@)", name]; break; }
+            } @catch (NSException *e) {
+                // Lookup threw — treat as not found, keep trying.
+            }
+        }
+        if (!found) {
+            [self diagLog:@"GRAVITY objc %@ visible=NO (objc_getClass + NSClassFromString all nil)", display];
+            continue;
+        }
+        // Superclass chain (NSObject subclass vs pure Swift).
+        NSMutableString *chain = [NSMutableString string];
+        @try {
+            Class sc = found;
+            NSInteger steps = 0;
+            while (sc && steps < 8) {
+                if (chain.length) [chain appendString:@" -> "];
+                [chain appendString:NSStringFromClass(sc)];
+                sc = class_getSuperclass(sc);
+                steps++;
+            }
+        } @catch (NSException *e) {
+            [chain appendString:@" (chain threw)"];
+        }
+        [self diagLog:@"GRAVITY objc %@ visible=YES via=%@ chain=%@", display, foundVia ?: @"?", chain];
+        // Enumerate instance methods (cap 40 per class).
+        unsigned int count = 0;
+        Method *methods = NULL;
+        @try { methods = class_copyMethodList(found, &count); } @catch (NSException *e) { methods = NULL; count = 0; }
+        if (methods) {
+            unsigned int logged = 0;
+            for (unsigned int i = 0; i < count && logged < 40; i++) {
+                SEL sel = NULL;
+                @try { sel = method_getName(methods[i]); } @catch (NSException *e) { sel = NULL; }
+                if (!sel) continue;
+                const char *n = sel_getName(sel);
+                if (!n) continue;
+                [self diagLog:@"GRAVITY objc %@ method %@", display, [NSString stringWithUTF8String:n]];
+                logged++;
+            }
+            if (count > 40) [self diagLog:@"GRAVITY objc %@ methods=%u (first 40 shown)", display, count];
+            free(methods);
+        } else {
+            count = 0;
+            [self diagLog:@"GRAVITY objc %@ method list unavailable (count=0)", display];
+        }
+        // Probe the engine methods by selector.
+        BOOL hasEngineMethod = NO;
+        for (NSString *selName in probes[display]) {
+            SEL sel = NSSelectorFromString(selName);
+            if (!sel) continue;
+            Method m = NULL;
+            @try { m = class_getInstanceMethod(found, sel); } @catch (NSException *e) { m = NULL; }
+            if (m) {
+                hasEngineMethod = YES;
+                [self diagLog:@"GRAVITY objc %@ selector %@ FOUND", display, selName];
+            } else {
+                [self diagLog:@"GRAVITY objc %@ selector %@ not-found", display, selName];
+            }
+        }
+        if (hasEngineMethod) anySwizzlePossible = YES;
+        [self diagLog:@"GRAVITY objc %@ visible=YES methods=%u engineMethod=%@", display, count, hasEngineMethod ? @"YES" : @"NO"];
+    }
+    [self diagLog:@"GRAVITY objc swizzle-possible=%@", anySwizzlePossible ? @"YES" : @"NO"];
 }
 
 /// Dump one view's ivars (via gravityDumpIvarsOfObject), then
