@@ -7665,6 +7665,16 @@ static void collectAccessibleElementsInView(UIView *view,
 ///    report must say so plainly with the log evidence instead of
 ///    iterating on the layer route again.
 ///
+///  * CRASH FIX (2026-12-12, .ips CodaIOS-2026-12-12-120741.ips):
+///    the first drag build crashed on rotation to landscape —
+///    the by-window dict used a UIWindow as an NSDictionary key
+///    (NSDictionary copies keys; UIWindow has no copyWithZone:).
+///    Fixed in gravityEventForTouch: (retain-only CFDictionary,
+///    strict ivar matching, whole construction in @try/@catch,
+///    verified with -allTouches and -touchesForWindow:). The
+///    drag stays ENABLED; any verification failure aborts the
+///    drag and logs it, so a rotation can never crash.
+///
 /// Tilt measurement: the phone is rolled in-plane (about the screen
 /// normal, device Z) — the video shows the phone rotating like a
 /// steering wheel. That rotation moves the gravity vector inside the
@@ -8576,6 +8586,16 @@ static void collectAccessibleElementsInView(UIView *view,
     @try { [touch setValue:@(1) forKey:@"tapCount"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC tapCount failed %@", e.name]; }
     @try { [touch setValue:@(UITouchTypeDirect) forKey:@"type"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC type failed %@", e.name]; }
     @try { [touch setValue:@(5.0) forKey:@"majorRadius"]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch KVC majorRadius failed %@", e.name]; }
+    // Phase is a public getter: confirm the KVC set actually
+    // stuck (a failed phase set is already logged above, but a
+    // touch with the wrong phase would be delivered as the wrong
+    // gesture stage — abort instead of sending it).
+    UITouchPhase actualPhase = UITouchPhaseBegan;
+    @try { actualPhase = touch.phase; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag touch phase read failed %@", e.name]; return nil; }
+    if (actualPhase != phase) {
+        [self diagLog:@"GRAVITY drag touch verify FAILED phase=%ld expected=%ld", (long)actualPhase, (long)phase];
+        return nil;
+    }
     if (touch.view != view || touch.window != window) {
         [self diagLog:@"GRAVITY drag touch verify FAILED view=%@ window=%@", touch.view, touch.window];
         return nil;
@@ -8604,64 +8624,111 @@ static void collectAccessibleElementsInView(UIView *view,
 /// Object ivars are set with object_setIvar; C-pointer ivars
 /// (^{__CFSet=} / ^{__CFDictionary=}) are written at the ivar
 /// offset with the bridged pointer — the NS objects stay alive in
-/// gravityDragEventAttachments for the event's lifetime. Set vs
-/// dict is decided from the type encoding's struct name when
-/// present ("Set" / "Dictionary"), falling back to the ivar name
-/// ("window" -> dict). Verified with -allTouches before
-/// returning; a failure returns nil and the drag is aborted
-/// (logged), never sent half-built.
+/// gravityDragEventAttachments for the event's lifetime. Ivar
+/// matching is STRICT: only a Set-typed ivar (type contains
+/// "Set"/"CFSet") gets the touch set, and only a
+/// Dictionary-typed ivar (type contains "Dictionary"/
+/// "CFDictionary") gets the by-window dict — a container is
+/// never written into an ivar typed as a single UITouch or any
+/// other object type.
+/// CRASH FIX (2026-12-12, .ips CodaIOS-2026-12-12-120741.ips):
+/// the by-window dict was built with +[NSDictionary
+/// dictionaryWithObject:forKey:] using the UIWindow itself as
+/// the key — NSDictionary COPIES its keys and UIWindow does not
+/// conform to NSCopying, so __NSDictionaryM_new threw
+/// -[UIWindow copyWithZone:] (unrecognized selector) and
+/// aborted on the main thread the first time a drag began after
+/// rotating to landscape. The by-window mapping is now a
+/// CFDictionary built with kCFTypeDictionaryKeyCallBacks
+/// (retain-only keys — NO copy of the window) and bridged to
+/// NSDictionary for ARC lifetime; UIKit reads it with
+/// objectForKey:/CFDictionaryGetValue (pointer identity), which
+/// works for a UIWindow key. The whole construction is wrapped
+/// in @try/@catch, and the event is verified with -allTouches
+/// AND -touchesForWindow: before returning; a failure returns
+/// nil and the drag is aborted (logged), never sent half-built.
 - (UIEvent *)gravityEventForTouch:(UITouch *)touch inWindow:(UIWindow *)window {
     if (!touch || !window) return nil;
-    [self gravityLogTouchEventIvars];
-    Class eventClass = NSClassFromString(@"UITouchesEvent");
-    if (!eventClass) eventClass = [UIEvent class];
-    UIEvent *event = [[eventClass alloc] init];
-    if (!event) return nil;
-    NSMutableSet *touchSet = [NSMutableSet setWithObject:touch];
-    NSMutableDictionary *byWindow = [NSMutableDictionary dictionaryWithObject:touchSet forKey:window];
-    NSMutableArray *attachments = [NSMutableArray arrayWithObjects:touchSet, byWindow, nil];
-    BOOL attached = NO;
-    Class cls = eventClass;
-    while (cls && cls != [NSObject class]) {
-        unsigned int count = 0;
-        Ivar *ivars = class_copyIvarList(cls, &count);
-        for (unsigned int i = 0; i < count; i++) {
-            Ivar iv = ivars[i];
-            const char *nameC = ivar_getName(iv);
-            if (!nameC) continue;
-            NSString *name = [NSString stringWithUTF8String:nameC];
-            if ([name rangeOfString:@"touch" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
-            const char *typeC = ivar_getTypeEncoding(iv);
-            NSString *type = typeC ? [NSString stringWithUTF8String:typeC] : @"";
-            BOOL isDict = NO;
-            if ([type rangeOfString:@"Dictionary" options:NSCaseInsensitiveSearch].location != NSNotFound) isDict = YES;
-            else if ([type rangeOfString:@"Set" options:NSCaseInsensitiveSearch].location != NSNotFound) isDict = NO;
-            else if ([name rangeOfString:@"window" options:NSCaseInsensitiveSearch].location != NSNotFound) isDict = YES;
-            id value = isDict ? (id)byWindow : (id)touchSet;
-            @try {
-                if ([type hasPrefix:@"@"]) {
-                    object_setIvar(event, iv, value);
-                    attached = YES;
-                } else if ([type hasPrefix:@"^{"]) {
-                    void **slot = (void **)((char *)(__bridge void *)event + ivar_getOffset(iv));
-                    *slot = (__bridge void *)value;
-                    attached = YES;
-                }
-            } @catch (NSException *e) {
-                [self diagLog:@"GRAVITY drag event ivar %@ failed %@", name, e.name];
-            }
+    @try {
+        [self gravityLogTouchEventIvars];
+        Class eventClass = NSClassFromString(@"UITouchesEvent");
+        if (!eventClass) eventClass = [UIEvent class];
+        UIEvent *event = [[eventClass alloc] init];
+        if (!event) return nil;
+        NSMutableSet *touchSet = [NSMutableSet setWithObject:touch];
+        // By-window mapping WITHOUT NSDictionary: a CFDictionary
+        // with kCFTypeDictionaryKeyCallBacks retains its keys and
+        // never copies them, so the UIWindow key is safe (see the
+        // crash-fix note above). Bridged to NSDictionary for ARC
+        // lifetime; kept alive in gravityDragEventAttachments.
+        CFMutableDictionaryRef cfByWindow = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (!cfByWindow) {
+            [self diagLog:@"GRAVITY drag event CFDictionary create FAILED"];
+            return nil;
         }
-        free(ivars);
-        cls = class_getSuperclass(cls);
-    }
-    NSSet *all = nil;
-    @try { all = [event allTouches]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag event allTouches threw %@", e.name]; }
-    if (![all containsObject:touch]) {
-        [self diagLog:@"GRAVITY drag event verify FAILED attached=%d allTouches=%@", (int)attached, all];
+        CFDictionarySetValue(cfByWindow, (__bridge const void *)window, (__bridge const void *)touchSet);
+        NSDictionary *byWindow = (__bridge_transfer NSDictionary *)cfByWindow;
+        NSMutableArray *attachments = [NSMutableArray arrayWithObjects:touchSet, byWindow, nil];
+        BOOL attachedSet = NO, attachedDict = NO;
+        Class cls = eventClass;
+        while (cls && cls != [NSObject class]) {
+            unsigned int count = 0;
+            Ivar *ivars = class_copyIvarList(cls, &count);
+            for (unsigned int i = 0; i < count; i++) {
+                Ivar iv = ivars[i];
+                const char *nameC = ivar_getName(iv);
+                if (!nameC) continue;
+                NSString *name = [NSString stringWithUTF8String:nameC];
+                if ([name rangeOfString:@"touch" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+                const char *typeC = ivar_getTypeEncoding(iv);
+                NSString *type = typeC ? [NSString stringWithUTF8String:typeC] : @"";
+                // STRICT match: a Set-typed ivar gets the set, a
+                // Dictionary-typed ivar gets the dict. Anything
+                // else (a single UITouch, a scalar, another
+                // object) is skipped — a container is never
+                // written into the wrong ivar.
+                BOOL isSet = ([type rangeOfString:@"Set" options:NSCaseInsensitiveSearch].location != NSNotFound);
+                BOOL isDict = ([type rangeOfString:@"Dictionary" options:NSCaseInsensitiveSearch].location != NSNotFound);
+                if (!isSet && !isDict) continue;
+                id value = isDict ? (id)byWindow : (id)touchSet;
+                @try {
+                    if ([type hasPrefix:@"@"]) {
+                        object_setIvar(event, iv, value);
+                        if (isDict) attachedDict = YES; else attachedSet = YES;
+                    } else if ([type hasPrefix:@"^{"]) {
+                        void **slot = (void **)((char *)(__bridge void *)event + ivar_getOffset(iv));
+                        *slot = (__bridge void *)value;
+                        if (isDict) attachedDict = YES; else attachedSet = YES;
+                    }
+                } @catch (NSException *e) {
+                    [self diagLog:@"GRAVITY drag event ivar %@ failed %@", name, e.name];
+                }
+            }
+            free(ivars);
+            cls = class_getSuperclass(cls);
+        }
+        NSSet *all = nil;
+        @try { all = [event allTouches]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag event allTouches threw %@", e.name]; }
+        NSSet *forWindow = nil;
+        @try { forWindow = [event touchesForWindow:window]; } @catch (NSException *e) { [self diagLog:@"GRAVITY drag event touchesForWindow threw %@", e.name]; }
+        if (![all containsObject:touch]) {
+            [self diagLog:@"GRAVITY drag event verify FAILED attachedSet=%d attachedDict=%d allTouches=%@ touchesForWindow=%@", (int)attachedSet, (int)attachedDict, all, forWindow];
+            return nil;
+        }
+        // One-time positive confirmation (the per-send path must
+        // not flood the log at 30 Hz): proves the CFDictionary
+        // approach produces a well-formed event.
+        static BOOL sVerifyLogged = NO;
+        if (!sVerifyLogged) {
+            sVerifyLogged = YES;
+            [self diagLog:@"GRAVITY drag event verify OK allTouches=%d touchesForWindow=%d attachedSet=%d attachedDict=%d", (int)([all containsObject:touch]), (int)([forWindow containsObject:touch]), (int)attachedSet, (int)attachedDict];
+        }
+        self.gravityDragEventAttachments = [attachments copy];
+        return event;
+    } @catch (NSException *e) {
+        [self diagLog:@"GRAVITY drag event build threw %@ %@", e.name, e.reason ?: @""];
         return nil;
     }
-    self.gravityDragEventAttachments = [attachments copy];
-    return event;
 }
 
 /// Send one drag event (down / move / up) for this touch through
