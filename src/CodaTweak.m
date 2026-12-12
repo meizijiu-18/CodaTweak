@@ -2125,6 +2125,13 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) BOOL gravityDragEventIvarsLogged;
 @property (nonatomic, assign) CGPoint gravityDragCentreBefore;
 @property (nonatomic, assign) BOOL gravityDragCentreBeforeKnown;
+// v1.29 accessibility-scroll test (2026-12-12):
+// gravityA11yLastScrollTime throttles the scroll attempts (same
+// interval curve as the old drag); gravityA11yNoScrollLogged
+// throttles the "no accessibilityScroll" line to once per motion
+// session (reset in gravityStopWithReason:).
+@property (nonatomic, assign) CFAbsoluteTime gravityA11yLastScrollTime;
+@property (nonatomic, assign) BOOL gravityA11yNoScrollLogged;
 // v23: TWO-finger long-press entry (a UILongPressGestureRecognizer
 // with numberOfTouchesRequired = 2, ~0.6s). This is NOT the v9
 // single-finger long-press (capsule / native tab bar) that the user
@@ -2272,15 +2279,23 @@ static NSString *CodaShortClassName(Class cls) {
 - (NSString *)gravityOrientationString;
 - (void)gravityMotionHandler:(CMDeviceMotion *)motion error:(NSError *)error;
 - (void)gravityStepBy:(NSInteger)direction rollDelta:(double)rollDelta;
+// v1.29 accessibility-scroll test (2026-12-12): ask a scrollable
+// view in the CoverFlow host subtree to scroll via
+// accessibilityScroll: — no synthesised touch, no layer shift.
+// The drag stays HARD-DISABLED; this is the next method to try.
+- (void)gravityA11yScrollInDirection:(NSInteger)direction rollDelta:(double)rollDelta;
+- (UIView *)gravityA11yScrollTargetInView:(UIView *)view depth:(NSInteger)depth;
 // v1.29 drag test — HARD-DISABLED 2026-12-12 (see the DRAG
 // DISABLED note in the gravity header comment and gravitySendTouch:):
 // the synthesised drag crashed UIKit (.ips 121922), so no drag is
 // ever started or sent. These methods remain only as no-ops /
 // state resets; do NOT re-enable them. gravityDragStepInDirection:
-// is called from the motion handler and returns immediately;
-// gravityDragEndAtPoint: / gravityDragDropWithReason: only reset
-// state (no send). gravityCentreCard / gravityLogCardDetails /
-// gravityLogCentreCard: remain as diagnostics.
+// is NO LONGER called from the motion handler (the 2026-12-12
+// accessibility-scroll test calls gravityA11yScrollInDirection:
+// instead); gravityDragEndAtPoint: / gravityDragDropWithReason:
+// only reset state (no send). gravityCentreCard /
+// gravityLogCardDetails / gravityLogCentreCard: remain as
+// diagnostics (the a11y scroll reuses them for before/after).
 - (void)gravityDragStepInDirection:(NSInteger)direction rollDelta:(double)rollDelta;
 - (void)gravityDragBeginInDirection:(NSInteger)direction rollDelta:(double)rollDelta;
 - (void)gravityDragAdvance;
@@ -7683,6 +7698,23 @@ static void collectAccessibleElementsInView(UIView *view,
 ///    The visual step stays dormant too (proven not visible), so
 ///    gravity scrolling via these routes is not achievable.
 ///
+///  * ACCESSIBILITY SCROLL TEST (2026-12-12): the user asked for
+///    other methods after the safe build confirmed no crash but
+///    no scrolling. accessibilityScroll: is the system way to ask
+///    a scrollable view to scroll — it does NOT inject a touch,
+///    it asks the view itself. A UIScrollView-backed view
+///    implements it; a custom SwiftUI carousel may not. The
+///    device test decides. Safe by construction: the call is
+///    guarded by respondsToSelector: and wrapped in @try/@catch,
+///    and no touch event is ever sent and no layer is ever
+///    shifted. The search looks for a view whose class OVERRIDES
+///    accessibilityScroll: (its method implementation differs
+///    from UIView's default, which just returns NO) — a plain
+///    respondsToSelector: check is useless because UIView itself
+///    implements the method. If no view overrides it, the log
+///    says "GRAVITY a11y no accessibilityScroll" and nothing
+///    happens — a valid negative result.
+///
 /// Tilt measurement: the phone is rolled in-plane (about the screen
 /// normal, device Z) — the video shows the phone rotating like a
 /// steering wheel. That rotation moves the gravity vector inside the
@@ -7751,6 +7783,7 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     self.gravityRollBaselineKnown = NO;
     self.gravityLastStepTime = 0;
+    self.gravityA11yLastScrollTime = 0;
     motion.deviceMotionUpdateInterval = 1.0 / 30.0;
     __weak typeof(self) weakSelf = self;
     [motion startDeviceMotionUpdatesToQueue:[NSOperationQueue mainQueue]
@@ -7829,6 +7862,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.gravityHadCards = NO;
     self.gravityCardLayers = nil;
     self.gravityDumpedHost = nil;
+    self.gravityA11yNoScrollLogged = NO;
     // NOTE: gravityLastNoHostLogTime / gravityNoHostLogKey are
     // deliberately NOT reset here — the "no host" throttle must
     // survive the 1s tick's stop/start cycle, or the line floods
@@ -8333,11 +8367,99 @@ static void collectAccessibleElementsInView(UIView *view,
         return;
     }
     // delta > 0: right edge down -> next card. (Sign is a best
-    // guess from the gravity geometry — the log line on every drag
-    // shows rollDelta + direction, so a device test proves whether
-    // it is inverted; flipping it is a one-line change.)
+    // guess from the gravity geometry — the log line on every
+    // a11y scroll shows rollDelta + direction, so a device test
+    // proves whether it is inverted; flipping it is a one-line
+    // change.)
     NSInteger direction = (delta > 0) ? 1 : -1;
-    [self gravityDragStepInDirection:direction rollDelta:delta];
+    [self gravityA11yScrollInDirection:direction rollDelta:delta];
+}
+
+/// Accessibility-scroll drive (see the header comment above):
+/// ask a scrollable view in the CoverFlow host subtree to scroll
+/// via accessibilityScroll:. One scroll per tilt-threshold
+/// crossing, throttled by the same interval curve as the old drag
+/// (0.8s just past the dead zone, down to 0.22s at a hard tilt —
+/// more tilt = faster scrolling). Direction mapping (best guess,
+/// log proves it): direction +1 (next) -> Right (scroll toward
+/// the right = the next cover, which sits to the right, comes to
+/// centre); -1 -> Left. The centre card is captured before the
+/// scroll and re-logged 0.5s later, so the log proves whether the
+/// carousel moved. Safe: the call is guarded by
+/// respondsToSelector: and wrapped in @try/@catch; no touch event
+/// is sent and no layer is shifted.
+- (void)gravityA11yScrollInDirection:(NSInteger)direction rollDelta:(double)rollDelta {
+    if (!self.gravityHost || !self.gravityHost.window) return;
+    double excess = fabs(rollDelta) - 0.12;
+    double interval = 0.8 - (excess / 0.5) * 0.58;
+    if (interval < 0.22) interval = 0.22;
+    if (interval > 0.8) interval = 0.8;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.gravityA11yLastScrollTime > 0 && (now - self.gravityA11yLastScrollTime) < interval) return;
+    self.gravityA11yLastScrollTime = now;
+    UIView *target = [self gravityA11yScrollTargetInView:self.gravityHost depth:0];
+    if (!target) {
+        if (!self.gravityA11yNoScrollLogged) {
+            self.gravityA11yNoScrollLogged = YES;
+            [self diagLog:@"GRAVITY a11y no accessibilityScroll (no view in host subtree overrides it)"];
+        }
+        return;
+    }
+    UIAccessibilityScrollDirection scrollDir = (direction > 0) ? UIAccessibilityScrollDirectionRight : UIAccessibilityScrollDirectionLeft;
+    CALayer *centreCard = [self gravityCentreCard];
+    if (centreCard) {
+        self.gravityDragCentreBefore = centreCard.position;
+        self.gravityDragCentreBeforeKnown = YES;
+    } else {
+        self.gravityDragCentreBeforeKnown = NO;
+    }
+    [self diagLog:@"GRAVITY a11y scroll dir=%+ld (%@) target=%@ centre=%@ cards=%lu",
+        (long)direction, (direction > 0) ? @"Right" : @"Left",
+        NSStringFromClass([target class]),
+        centreCard ? [NSString stringWithFormat:@"%@(%.0f,%.0f)", NSStringFromClass([centreCard class]), centreCard.position.x, centreCard.position.y] : @"-",
+        (unsigned long)self.gravityCardLayers.count];
+    BOOL ok = NO;
+    @try {
+        if ([target respondsToSelector:@selector(accessibilityScroll:)]) {
+            ok = [target accessibilityScroll:scrollDir];
+        }
+    } @catch (NSException *e) {
+        [self diagLog:@"GRAVITY a11y scroll threw %@ on %@", e.name, NSStringFromClass([target class])];
+        return;
+    }
+    [self diagLog:@"GRAVITY a11y scroll returned=%d dir=%+ld", (int)ok, (long)direction];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf gravityLogCentreCard:@"after-a11y"];
+    });
+}
+
+/// Depth-limited search of a view subtree for the first view
+/// whose class OVERRIDES accessibilityScroll: (its method
+/// implementation differs from UIView's default, which just
+/// returns NO). A plain respondsToSelector: check cannot be used
+/// here: UIView itself implements accessibilityScroll:, so every
+/// view would "respond" and the search would stop at the host
+/// without ever reaching a real scrollable subview. Depth 0 is
+/// the host itself. Returns nil when nothing in the subtree
+/// overrides it — that is the "no accessibilityScroll" result.
+- (UIView *)gravityA11yScrollTargetInView:(UIView *)view depth:(NSInteger)depth {
+    if (!view || depth > 6) return nil;
+    @try {
+        IMP impl = class_getMethodImplementation([view class], @selector(accessibilityScroll:));
+        IMP baseImpl = class_getMethodImplementation([UIView class], @selector(accessibilityScroll:));
+        if (impl && impl != baseImpl) return view;
+    } @catch (NSException *e) {
+        // Method lookup should not throw; if it does, treat this
+        // view as not scrollable and keep searching.
+    }
+    for (UIView *sub in view.subviews) {
+        UIView *found = [self gravityA11yScrollTargetInView:sub depth:depth + 1];
+        if (found) return found;
+    }
+    return nil;
 }
 
 /// ONE visual step of the carousel (see the header comment above:
