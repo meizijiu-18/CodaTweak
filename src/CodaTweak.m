@@ -2228,6 +2228,13 @@ static NSString *CodaShortClassName(Class cls) {
 // once; the last verdict is never reset on resume.
 @property (nonatomic, assign) CFAbsoluteTime appearanceResumeStart;
 @property (nonatomic, assign) CFAbsoluteTime appearanceResumeUntil;
+// v1.31 liquidglass22: while a modal (Now Playing) is up or
+// dismissing, the appearance verdict is frozen at its
+// pre-modal value — the modal's own colour must not be
+// sampled (user report 2026-12-14: after leaving Now
+// Playing the bar wore the player page colour, then
+// corrected). Sampling resumes once dismissal completes.
+@property (nonatomic, assign) BOOL appearanceModalFrozen;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -8211,6 +8218,33 @@ static void collectAccessibleElementsInView(UIView *view,
     UIUserInterfaceStyle tabStyle = tabs ?
         tabs.tabBar.traitCollection.userInterfaceStyle :
         UIUserInterfaceStyleUnspecified;
+    // liquidglass22 modal freeze: any presented modal on the
+    // tab controller or the selected tab's stack (Now
+    // Playing, settings, ...) freezes the verdict at the
+    // pre-modal value. presentedViewController stays
+    // non-nil through the whole dismissal, so the exit
+    // animation is covered too; sampling resumes on the
+    // first resolve after it clears, with the sample cache
+    // invalidated so the page underneath is re-read at once.
+    BOOL modalUp = tabs.presentedViewController != nil ||
+        tabs.selectedViewController.presentedViewController != nil;
+    if (modalUp && current != UIUserInterfaceStyleUnspecified) {
+        if (!self.appearanceModalFrozen) {
+            self.appearanceModalFrozen = YES;
+            [self diagLog:@"FG appearance modal-freeze keep=%ld",
+                (long)current];
+        }
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        if (outDetail) *outDetail = @"src=modal-freeze";
+        return current;
+    }
+    if (!modalUp && self.appearanceModalFrozen) {
+        self.appearanceModalFrozen = NO;
+        self.appearanceSampleTime = 0;
+        [self diagLog:@"FG appearance modal-freeze end keep=%ld",
+            (long)current];
+    }
     BOOL sampled = NO;
     CGFloat lum = [self pageLuminanceSampled:&sampled];
     BOOL resuming =
