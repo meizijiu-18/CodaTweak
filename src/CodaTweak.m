@@ -2474,6 +2474,8 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)maintainDrawnBar;
 - (void)teardownDrawnStyleWithReason:(NSString *)reason;
 - (void)removeAllPluginHostsForLandscape:(NSString *)reason;
+- (void)removeAllPluginHostsForLandscape:(NSString *)reason force:(BOOL)force;
+- (BOOL)deviceIsLandscape;
 - (void)landscapeDiagDump:(NSString *)reason;
 - (void)drawnStopDisplayLink;
 - (void)restoreHiddenBottomViews;
@@ -4119,6 +4121,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// signal — it tracks the interface orientation on iPhone
 /// reliably, including during rotation — with statusBarOrientation
 /// as a cross-check.
+- (BOOL)deviceIsLandscape {
+    UIDeviceOrientation d = [UIDevice currentDevice].orientation;
+    return d == UIDeviceOrientationLandscapeLeft ||
+           d == UIDeviceOrientationLandscapeRight;
+}
+
 - (BOOL)isPortraitInterface {
     // v1.32 hard landscape sweep: on foreground return the
     // window bounds can still carry the pre-background
@@ -4172,6 +4180,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
+    if (!portrait) {
+        // Direct rotation: dump BEFORE teardown so the log
+        // names the overlapping bottom element (the previous
+        // dump only ran on foreground return, so rotation
+        // overlap was invisible in logs).
+        [self landscapeDiagDump:@"rotation-begin"];
+    }
     if (portrait && !wasPortrait) {
         // Rotated back to portrait: SwiftUI may have rebuilt the
         // accessory (a new view) — drop the cached reference so
@@ -4183,6 +4198,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.passthroughTargetView = nil;
     }
     [self applyCurrentStyle];
+    if (!portrait) {
+        [self landscapeDiagDump:@"rotation-apply"];
+        __weak typeof(self) weakRot = self;
+        for (NSNumber *d in @[@0.15, @0.4, @0.8]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(d.doubleValue * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                __strong typeof(weakRot) s2 = weakRot;
+                if (s2 && ![s2 isPortraitInterface]) {
+                    [s2 removeAllPluginHostsForLandscape:
+                        [NSString stringWithFormat:@"rotation+%@", d]];
+                    [s2 landscapeDiagDump:@"rotation-settled"];
+                }
+            });
+        }
+    }
     if (portrait && !wasPortrait) {
         // v1.30 flash fix: the immediate apply above can run while
         // SwiftUI is still re-laying out the portrait accessory
@@ -4221,6 +4252,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// so face-up / face-down device rotations are free).
 - (void)orientationDidChange:(NSNotification *)note {
     (void)note;
+    // Hard rule (user 2026-12-14): landscape adds NOTHING at
+    // the bottom — hide/remove everything plugin there. The
+    // device-orientation signal arrives BEFORE the interface
+    // rotation animation, while statusBarOrientation/window
+    // aspect still read portrait, so waiting for
+    // handleOrientationIfChanged left the plugin bar in the
+    // rotation transition snapshot overlapping the native
+    // landscape bar. Tear down now, before the animation.
+    if ([self deviceIsLandscape] && [self isPortraitInterface] &&
+        (self.drawnActive || self.barHost.superview ||
+         self.drawnHost.superview)) {
+        [self landscapeDiagDump:@"rotation-pre"];
+        [self removeAllPluginHostsForLandscape:@"rotation-pre" force:YES];
+        [self diagLog:@"FG landscape rotation-pre teardown device-landscape"];
+    }
     [self handleOrientationIfChanged];
 }
 
@@ -4340,6 +4386,40 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (int)(acc.layer.mask != nil),
         NSStringFromCGAffineTransform(acc.transform),
         (unsigned long)self.hiddenBottomViews.count];
+    [self landscapeBottomDump:reason];
+}
+
+- (void)landscapeBottomDump:(NSString *)reason {
+    // Every visible view in the bottom region, recursively,
+    // in window coordinates — the overlapping bottom element
+    // was not in the top-level dump (tabBar + nil accessory
+    // only), so name it here: class/frame/alpha/super.
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        CGFloat winH = w.bounds.size.height;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+        NSInteger budget = 6000, logged = 0;
+        while (stack.count && budget-- > 0 && logged < 140) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (v != w) {
+                CGRect f = [v convertRect:v.bounds toView:w];
+                BOOL bottom = CGRectGetMaxY(f) > winH - 190 &&
+                              f.size.height > 4 && f.size.height < 220 &&
+                              f.size.width > 20;
+                if (bottom && !v.hidden && v.alpha > 0.01) {
+                    [self diagLog:@"FG landscape-bottom %@ %@ frame=%.0f,%.0f %.0fx%.0f alpha=%.2f super=%@ subs=%lu",
+                        reason, NSStringFromClass([v class]),
+                        f.origin.x, f.origin.y, f.size.width, f.size.height,
+                        v.alpha,
+                        v.superview ? NSStringFromClass([v.superview class]) : @"-",
+                        (unsigned long)v.subviews.count];
+                    logged++;
+                }
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+        [self diagLog:@"FG landscape-bottom %@ window=%.0fx%.0f logged=%ld",
+            reason, w.bounds.size.width, winH, (long)logged];
+    }
 }
 
 - (void)restoreNativeChromeForLandscape {
@@ -4357,12 +4437,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // hide left alpha-0, transformed or masked: restore it.
         NSMutableArray<UIView *> *stack =
             [NSMutableArray arrayWithObject:tabs.view];
-        NSInteger budget = 4000;
+        // The accessory container may live outside tabs.view
+        // (transition/container wrappers) — scan every window.
+        [stack addObjectsFromArray:
+            [UIApplication sharedApplication].windows];
+        NSInteger budget = 12000;
         while (stack.count && budget-- > 0) {
             UIView *v = stack.lastObject;
             [stack removeLastObject];
             NSString *name = NSStringFromClass([v class]);
             if ([name containsString:@"TabAccessory"] ||
+                [name containsString:@"AccessoryContainer"] ||
+                [name containsString:@"MiniPlayer"] ||
                 v == self.accessoryView ||
                 v == self.drawnHiddenAccessory ||
                 v == self.passthroughTargetView) {
@@ -4385,6 +4471,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         }
     }
     [self restoreHiddenBottomViews];
+    // Force native chrome to re-layout for landscape NOW:
+    // restoring alpha/transform alone left the accessory at
+    // its portrait frame overlapping the landscape tab bar
+    // (bottom overlap on rotation AND foreground return).
+    if (tabs) {
+        [tabs.tabBar setNeedsLayout];
+        [tabs.view setNeedsLayout];
+        if (tabs.view.window) [tabs.view layoutIfNeeded];
+    }
     self.accessoryView = nil;
     self.passthroughTargetView = nil;
     self.drawnHiddenAccessory = nil;
@@ -4392,7 +4487,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)removeAllPluginHostsForLandscape:(NSString *)reason {
-    if ([self isPortraitInterface]) return;
+    [self removeAllPluginHostsForLandscape:reason force:NO];
+}
+
+- (void)removeAllPluginHostsForLandscape:(NSString *)reason force:(BOOL)force {
+    if (!force && [self isPortraitInterface]) return;
     BOOL wasDrawnActive = self.drawnActive;
     if (wasDrawnActive) {
         [self teardownDrawnStyleWithReason:
@@ -4615,7 +4714,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - Safari style
 
 - (void)applySafariStyle {
-    if (![self isPortraitInterface]) {
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) {
         [self removeAllPluginHostsForLandscape:@"apply-safari"];
         return;
     }
@@ -11543,8 +11642,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self applyDrawnStyle]; });
         return;
     }
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"apply-drawn"];
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) {
+        [self removeAllPluginHostsForLandscape:@"apply-drawn" force:YES];
         return;
     }
     UITabBarController *tabs = self.tabBarController;
@@ -11621,8 +11720,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"maintain-drawn"];
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) {
+        [self removeAllPluginHostsForLandscape:@"maintain-drawn" force:YES];
         return;
     }
     if (!self.drawnActive) {
