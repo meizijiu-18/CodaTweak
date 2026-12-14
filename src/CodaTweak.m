@@ -7935,7 +7935,19 @@ static void collectAccessibleElementsInView(UIView *view,
         }
     }
     if (!count) return -1;
-    self.appearanceLuminance = (CGFloat)(sum / count);
+    CGFloat result = (CGFloat)(sum / count);
+    // liquidglass20: a black sample (lum < 0.10) taken
+    // during the resume window is the window rendered
+    // before its first real frame (user log 2026-12-14:
+    // resume lum=0.04 -> dark, then lum=0.93 -> light).
+    // Do not cache it, so the next burst phase re-samples
+    // instead of the throttle replaying the black frame.
+    if (result < 0.10 &&
+        now < self.appearanceResumeUntil) {
+        if (outOK) *outOK = YES;
+        return result;
+    }
+    self.appearanceLuminance = result;
     self.appearanceSampleTime = now;
     if (outOK) *outOK = YES;
     return self.appearanceLuminance;
@@ -7971,18 +7983,40 @@ static void collectAccessibleElementsInView(UIView *view,
     CGFloat lum = [self pageLuminanceSampled:&sampled];
     BOOL resuming =
         CFAbsoluteTimeGetCurrent() < self.appearanceResumeUntil;
+    // liquidglass20: black/unrendered samples must never
+    // flip the verdict. During resume the window can
+    // render black before its first real frame
+    // (lum ~0.04 in the user log), and liquidglass19
+    // applied that instantly as a dark verdict, so in
+    // light mode the bar flashed dark then light. Same
+    // guard when the window is hidden or a modal covers
+    // the page. A genuinely near-black page sampled
+    // normally (visible, no modal, not resuming) still
+    // counts as dark.
+    BOOL blackIgnored = NO;
+    if (sampled && lum < 0.10 &&
+        (resuming || !window || window.hidden ||
+         tabs.presentedViewController != nil)) {
+        sampled = NO;
+        blackIgnored = YES;
+        [self diagLog:@"FG appearance black-sample ignored "
+            "lum=%.2f resuming=%d keep=%ld",
+            lum, resuming, (long)current];
+    }
     UIUserInterfaceStyle verdict = current;
-    NSString *src = @"keep";
+    NSString *src = blackIgnored ? @"black-ignore" : @"keep";
     if (sampled && lum >= 0.60) {
         verdict = UIUserInterfaceStyleLight; src = @"lum";
     } else if (sampled && lum <= 0.40) {
         verdict = UIUserInterfaceStyleDark; src = @"lum";
-    } else if (!sampled && resuming &&
-               current != UIUserInterfaceStyleUnspecified) {
+    } else if (!sampled &&
+               current != UIUserInterfaceStyleUnspecified &&
+               (resuming || blackIgnored)) {
         // Resume with no sample yet (window not rendered):
         // keep the preserved verdict, never flip to the
         // trait/system default for the first frames.
-        verdict = current; src = @"resume-keep";
+        verdict = current;
+        src = blackIgnored ? @"black-ignore" : @"resume-keep";
     } else if (!sampled) {
         // Trait fallback: page-light beats window-dark
         // (dark-mode light page), page-dark beats
@@ -8061,7 +8095,10 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)appearanceResumeBurst {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     self.appearanceResumeStart = now;
-    self.appearanceResumeUntil = now + 0.6;
+    // liquidglass20: window covers the 0.5s retry phase
+    // so black samples stay ignored until a valid one
+    // lands.
+    self.appearanceResumeUntil = now + 0.8;
     self.appearancePendingStyle = UIUserInterfaceStyleUnspecified;
     [self appearanceResumeSample:@"0"];
     __weak typeof(self) weakSelf = self;
@@ -8076,6 +8113,12 @@ static void collectAccessibleElementsInView(UIView *view,
         dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf) [strongSelf appearanceResumeSample:@"0.25"];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.5 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf appearanceResumeSample:@"0.5"];
     });
 }
 
