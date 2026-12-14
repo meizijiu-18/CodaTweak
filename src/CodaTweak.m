@@ -9100,6 +9100,17 @@ static void collectAccessibleElementsInView(UIView *view,
     edgeLight.opacity = 0.0;
     [highlight.contentView.layer addSublayer:edgeLight];
     self.drawnTabHighlightEdgeLight = edgeLight;
+    // liquidglass15: no implicit animations on any
+    // highlight sublayer ever (see UpdateEdgeLayers).
+    for (CALayer *sub in highlight.contentView.layer.sublayers) {
+        sub.actions = @{@"frame": [NSNull null],
+                        @"bounds": [NSNull null],
+                        @"position": [NSNull null],
+                        @"opacity": [NSNull null],
+                        @"path": [NSNull null],
+                        @"cornerRadius": [NSNull null],
+                        @"backgroundColor": [NSNull null]};
+    }
     [tabGlass.contentView addSubview:highlight];
     self.drawnTabHighlight = highlight;
     self.drawnTabButtons = [NSMutableArray array];
@@ -10878,6 +10889,17 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// so press/settle crossfade with the spring, no pop.
 - (void)drawnTabHighlightUpdateEdgeLayers {
     if (!self.drawnTabHighlight) return;
+    // liquidglass15 shadow audit: edge layers are plain
+    // CALayers added to contentView.layer; setting
+    // frame/opacity/path per jelly tick without disabling
+    // actions gave each an implicit ~0.25s CABasicAnimation,
+    // so BottomShade (black0.28) and friends chased the
+    // lens with delay — the grey capsule slowly emerging
+    // behind the drag (device video 2026-12-14, frost
+    // proven hidden, no drop shadow, Custom buttons).
+    // All layer writes are instant now.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     CGRect b = self.drawnTabHighlight.bounds;
     CGFloat lift = MIN(MAX(self.drawnTabJellyLift, 0.0), 1.0);
     self.drawnTabHighlightGloss.frame = b;
@@ -10947,6 +10969,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnTabHighlightEdgeLight.path = lightPath.CGPath;
     // No drop shadow under the pill (liquidglass12 user
     // verdict on 8: shadow blob lagged behind the drag).
+    [CATransaction commit];
 }
 
 /// Press: lift the pill into the host overlay as liquid
@@ -11019,6 +11042,25 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         "alpha=0 sublayers=%lu src=%@",
         (unsigned long)self.drawnTabHighlight.contentView
             .layer.sublayers.count, source];
+    // liquidglass15 drag layer enumeration: every
+    // highlight sublayer class/frame/opacity/hidden so
+    // any remaining grey capsule can be named from log.
+    for (CALayer *sub in self.drawnTabHighlight.contentView
+             .layer.sublayers) {
+        [self diagLog:@"FG DRAWN drag-layer %@ "
+            "frame=%.0f,%.0f,%.0fx%.0f opacity=%.2f hidden=%d",
+            NSStringFromClass([sub class]),
+            sub.frame.origin.x, sub.frame.origin.y,
+            sub.frame.size.width, sub.frame.size.height,
+            sub.opacity, (int)sub.hidden];
+    }
+    [self diagLog:@"FG DRAWN drag-host subviews=%lu "
+        "highlightFrame=%.0f,%.0f,%.0fx%.0f",
+        (unsigned long)self.drawnHost.subviews.count,
+        self.drawnTabHighlight.frame.origin.x,
+        self.drawnTabHighlight.frame.origin.y,
+        self.drawnTabHighlight.frame.size.width,
+        self.drawnTabHighlight.frame.size.height];
     [self drawnTabJellyStart];
 }
 - (void)drawnTabJellyStart {
