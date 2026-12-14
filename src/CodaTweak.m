@@ -2214,6 +2214,13 @@ static NSString *CodaShortClassName(Class cls) {
 // appearance for the Safari host, same any-Dark-wins rule as
 // the drawn bar. Unspecified until first resolve.
 @property (nonatomic, assign) UIUserInterfaceStyle safariAppearanceStyle;
+// v1.31 liquidglass18: page-luminance appearance verdict
+// shared by drawn + Safari hosts (dark-mode light pages).
+@property (nonatomic, assign) CGFloat appearanceLuminance;
+@property (nonatomic, assign) CFAbsoluteTime appearanceSampleTime;
+@property (nonatomic, assign) UIUserInterfaceStyle appearancePendingStyle;
+@property (nonatomic, assign) CFAbsoluteTime appearancePendingSince;
+@property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
 // and reconciles on the next sync. playPauseShowsPlaying is what the
@@ -7851,6 +7858,160 @@ static void collectAccessibleElementsInView(UIView *view,
     return CGRectZero;
 }
 
+
+#pragma mark - Page luminance appearance (liquidglass18)
+
+/// Sample the page's own luminance (window rendered at
+/// 6% scale with both plugin hosts hidden, rows 5%-85%
+/// so chrome/accessory areas do not vote). Native iOS 26
+/// chrome adapts to content luminance; trait sources do
+/// not: in system dark on a light page (user video
+/// 2026-12-14, beige playlist page) window/scroll/tab
+/// traits flip-flopped dark/light and any-Dark-wins kept
+/// both plugin bars dark grey with white icons while the
+/// original bar went light. Luminance is the page
+/// verdict; traits are only the fallback when sampling
+/// fails. Throttled to one render per 0.4s.
+- (CGFloat)pageLuminanceSampled:(BOOL *)outOK {
+    if (outOK) *outOK = NO;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.appearanceSampleTime > 0 &&
+        now - self.appearanceSampleTime < 0.4) {
+        if (outOK) *outOK = YES;
+        return self.appearanceLuminance;
+    }
+    UIWindow *window = [self hostWindow];
+    if (!window || window.bounds.size.width < 10) return -1;
+    CGFloat scale = 0.06;
+    CGSize size = CGSizeMake(window.bounds.size.width * scale,
+                             window.bounds.size.height * scale);
+    BOOL barHidden = self.barHost.layer.hidden;
+    BOOL drawnHidden = self.drawnHost.layer.hidden;
+    self.barHost.layer.hidden = YES;
+    self.drawnHost.layer.hidden = YES;
+    UIGraphicsBeginImageContextWithOptions(size, YES, 1.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextScaleCTM(ctx, scale, scale);
+    [window.layer renderInContext:ctx];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    self.barHost.layer.hidden = barHidden;
+    self.drawnHost.layer.hidden = drawnHidden;
+    CGImageRef cg = img.CGImage;
+    if (!cg) return -1;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (w < 4 || h < 4) return -1;
+    NSMutableData *data = [NSMutableData dataWithLength:w * h * 4];
+    CGContextRef bmp = CGBitmapContextCreate(
+        data.mutableBytes, w, h, 8, w * 4,
+        CGColorSpaceCreateDeviceRGB(),
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    if (!bmp) return -1;
+    CGContextDrawImage(bmp, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(bmp);
+    const uint8_t *px = data.bytes;
+    double sum = 0; long count = 0;
+    size_t y0 = (size_t)(h * 0.05), y1 = (size_t)(h * 0.85);
+    for (size_t y = y0; y < y1; y++) {
+        for (size_t x = 0; x < w; x++) {
+            const uint8_t *p = px + (y * w + x) * 4;
+            sum += (0.2126 * p[0] + 0.7152 * p[1] +
+                    0.0722 * p[2]) / 255.0;
+            count++;
+        }
+    }
+    if (!count) return -1;
+    self.appearanceLuminance = (CGFloat)(sum / count);
+    self.appearanceSampleTime = now;
+    if (outOK) *outOK = YES;
+    return self.appearanceLuminance;
+}
+
+/// Shared appearance verdict for drawn + Safari hosts.
+/// Luminance first (light >= 0.60, dark <= 0.40, middle
+/// band keeps the current style — hysteresis), traits
+/// only as fallback. A flip must persist 0.25s before it
+/// applies (navigation transitions flip traits and
+/// content briefly; logs showed dark/light flip-flop).
+/// First resolve (current unspecified) applies at once.
+- (UIUserInterfaceStyle)resolvePageAppearanceCurrent:
+        (UIUserInterfaceStyle)current
+        scroll:(UIScrollView *)scroll
+        accessory:(UIView *)accessory
+        detail:(NSString **)outDetail {
+    UITabBarController *tabs = self.tabBarController;
+    UIWindow *window = [self hostWindow];
+    UIUserInterfaceStyle winStyle = window ?
+        window.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle scrollStyle = scroll ?
+        scroll.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle accStyle = accessory ?
+        accessory.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    UIUserInterfaceStyle tabStyle = tabs ?
+        tabs.tabBar.traitCollection.userInterfaceStyle :
+        UIUserInterfaceStyleUnspecified;
+    BOOL sampled = NO;
+    CGFloat lum = [self pageLuminanceSampled:&sampled];
+    UIUserInterfaceStyle verdict = current;
+    NSString *src = @"keep";
+    if (sampled && lum >= 0.60) {
+        verdict = UIUserInterfaceStyleLight; src = @"lum";
+    } else if (sampled && lum <= 0.40) {
+        verdict = UIUserInterfaceStyleDark; src = @"lum";
+    } else if (!sampled) {
+        // Trait fallback: page-light beats window-dark
+        // (dark-mode light page), page-dark beats
+        // window-light (light-mode dark page).
+        BOOL pageLight = scrollStyle == UIUserInterfaceStyleLight ||
+            accStyle == UIUserInterfaceStyleLight ||
+            tabStyle == UIUserInterfaceStyleLight;
+        BOOL pageDark = scrollStyle == UIUserInterfaceStyleDark ||
+            accStyle == UIUserInterfaceStyleDark ||
+            tabStyle == UIUserInterfaceStyleDark;
+        if (winStyle == UIUserInterfaceStyleDark && pageLight &&
+            tabStyle != UIUserInterfaceStyleDark) {
+            verdict = UIUserInterfaceStyleLight;
+        } else if (pageDark) {
+            verdict = UIUserInterfaceStyleDark;
+        } else if (pageLight) {
+            verdict = UIUserInterfaceStyleLight;
+        } else {
+            verdict = winStyle == UIUserInterfaceStyleDark
+                ? UIUserInterfaceStyleDark
+                : UIUserInterfaceStyleLight;
+        }
+        src = @"trait";
+    }
+    if (outDetail) {
+        *outDetail = [NSString stringWithFormat:
+            @"lum=%.2f src=%@ win=%ld scroll=%ld acc=%ld tab=%ld",
+            sampled ? lum : -1.0, src, (long)winStyle,
+            (long)scrollStyle, (long)accStyle, (long)tabStyle];
+    }
+    if (current == UIUserInterfaceStyleUnspecified ||
+        verdict == current) {
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        return verdict == UIUserInterfaceStyleUnspecified
+            ? UIUserInterfaceStyleLight : verdict;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.appearancePendingStyle != verdict) {
+        self.appearancePendingStyle = verdict;
+        self.appearancePendingSince = now;
+        return current;
+    }
+    if (now - self.appearancePendingSince >= 0.25) {
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        return verdict;
+    }
+    return current;
+}
+
 #pragma mark - Safari appearance mirroring
 
 /// Resolve the interface style the Safari bar should wear:
@@ -7863,35 +8024,9 @@ static void collectAccessibleElementsInView(UIView *view,
 /// Page-side sources: current tab's main scroll view, the
 /// located native accessory, the native tab bar.
 - (UIUserInterfaceStyle)safariResolveAppearanceStyle:(NSString **)outDetail {
-    UITabBarController *tabs = self.tabBarController;
-    UIWindow *window = [self hostWindow];
-    UIUserInterfaceStyle winStyle = window ?
-        window.traitCollection.userInterfaceStyle :
-        UIUserInterfaceStyleUnspecified;
-    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
-    UIUserInterfaceStyle scrollStyle = scroll ?
-        scroll.traitCollection.userInterfaceStyle :
-        UIUserInterfaceStyleUnspecified;
-    UIUserInterfaceStyle accStyle = self.accessoryView ?
-        self.accessoryView.traitCollection.userInterfaceStyle :
-        UIUserInterfaceStyleUnspecified;
-    UIUserInterfaceStyle tabStyle = tabs ?
-        tabs.tabBar.traitCollection.userInterfaceStyle :
-        UIUserInterfaceStyleUnspecified;
-    UIUserInterfaceStyle resolved = UIUserInterfaceStyleLight;
-    if (winStyle == UIUserInterfaceStyleDark ||
-        scrollStyle == UIUserInterfaceStyleDark ||
-        accStyle == UIUserInterfaceStyleDark ||
-        tabStyle == UIUserInterfaceStyleDark) {
-        resolved = UIUserInterfaceStyleDark;
-    }
-    if (outDetail) {
-        *outDetail = [NSString stringWithFormat:
-            @"win=%ld scroll=%ld acc=%ld tab=%ld",
-            (long)winStyle, (long)scrollStyle,
-            (long)accStyle, (long)tabStyle];
-    }
-    return resolved;
+    return [self resolvePageAppearanceCurrent:self.safariAppearanceStyle
+        scroll:[self mainScrollViewForSelectedTab]
+        accessory:self.accessoryView detail:outDetail];
 }
 
 /// Border CGColors do not re-resolve on trait change; walk
@@ -7928,14 +8063,16 @@ static void collectAccessibleElementsInView(UIView *view,
     self.safariAppearanceStyle = style;
     self.barHost.overrideUserInterfaceStyle = style;
     BOOL dark = (style == UIUserInterfaceStyleDark);
-    BOOL pageDarkInLight = dark &&
-        [self hostWindow].traitCollection.userInterfaceStyle !=
-            UIUserInterfaceStyleDark;
-    UIColor *primary = pageDarkInLight
-        ? [UIColor whiteColor] : [UIColor labelColor];
-    UIColor *secondary = pageDarkInLight
+    // liquidglass18: foreground follows the resolved page
+    // style both ways (dark page in light mode: white;
+    // light page in dark mode: dark). labelColor under
+    // the host override resolves the same; explicit
+    // white/black keeps it unambiguous.
+    UIColor *primary = dark ? [UIColor whiteColor]
+                            : [UIColor blackColor];
+    UIColor *secondary = dark
         ? [UIColor colorWithWhite:1.0 alpha:0.65]
-        : [UIColor secondaryLabelColor];
+        : [UIColor colorWithWhite:0.0 alpha:0.55];
     self.titleMarquee.textColor = primary;
     self.subtitleMarquee.textColor = secondary;
     self.playPauseButton.tintColor = primary;
@@ -7960,12 +8097,13 @@ static void collectAccessibleElementsInView(UIView *view,
     // unselected side icons go white like native over dark
     // glass. Light pages and system dark mode keep the
     // original secondary colour exactly.
-    BOOL pageDarkInLight =
-        self.safariAppearanceStyle == UIUserInterfaceStyleDark &&
-        [self hostWindow].traitCollection.userInterfaceStyle !=
-            UIUserInterfaceStyleDark;
-    UIColor *unselected = pageDarkInLight
-        ? [UIColor whiteColor] : [UIColor secondaryLabelColor];
+    // liquidglass18: unselected follows resolved page
+    // style (white on dark page, dark grey on light page
+    // even in system dark).
+    UIColor *unselected =
+        self.safariAppearanceStyle == UIUserInterfaceStyleDark
+        ? [UIColor whiteColor]
+        : [UIColor colorWithWhite:0.0 alpha:0.55];
     self.homeButton.tintColor =
         (selected == 0) ? accent : unselected;
     self.libraryButton.tintColor =
@@ -9144,7 +9282,7 @@ static void collectAccessibleElementsInView(UIView *view,
             forControlEvents:UIControlEventTouchUpInside];
         // v1.31 press-and-slide: touch-down lifts the highlight
         // pill (liquid-glass press), the pan below drags it.
-        [button addTarget:self action:@selector(drawnTabTouchDown:)
+        [button addTarget:self action:@selector(drawnTabTouchDown:withEvent:)
             forControlEvents:UIControlEventTouchDown];
         [button addTarget:self action:@selector(drawnTabTouchCancelled:)
             forControlEvents:UIControlEventTouchCancel |
@@ -9311,34 +9449,9 @@ static void collectAccessibleElementsInView(UIView *view,
     /// otherwise light. Safari style is untouched (separate host,
     /// no override applied there).
 - (UIUserInterfaceStyle)drawnResolveAppearanceStyle:(NSString **)outDetail {
-    UITabBarController *tabs = self.tabBarController;
-    UIWindow *window = [self hostWindow];
-    UIUserInterfaceStyle winStyle = window ?
-        window.traitCollection.userInterfaceStyle :
-        UIUserInterfaceStyleUnspecified;
-    UIUserInterfaceStyle scrollStyle = self.drawnScrollView ?
-        self.drawnScrollView.traitCollection.userInterfaceStyle :
-        UIUserInterfaceStyleUnspecified;
-    UIUserInterfaceStyle accStyle = self.drawnHiddenAccessory ?
-        self.drawnHiddenAccessory.traitCollection.userInterfaceStyle :
-        UIUserInterfaceStyleUnspecified;
-    UIUserInterfaceStyle tabStyle = tabs ?
-        tabs.tabBar.traitCollection.userInterfaceStyle :
-        UIUserInterfaceStyleUnspecified;
-    UIUserInterfaceStyle resolved = UIUserInterfaceStyleLight;
-    if (winStyle == UIUserInterfaceStyleDark ||
-        scrollStyle == UIUserInterfaceStyleDark ||
-        accStyle == UIUserInterfaceStyleDark ||
-        tabStyle == UIUserInterfaceStyleDark) {
-        resolved = UIUserInterfaceStyleDark;
-    }
-    if (outDetail) {
-        *outDetail = [NSString stringWithFormat:
-            @"win=%ld scroll=%ld acc=%ld tab=%ld",
-            (long)winStyle, (long)scrollStyle,
-            (long)accStyle, (long)tabStyle];
-    }
-    return resolved;
+    return [self resolvePageAppearanceCurrent:self.drawnAppearanceStyle
+        scroll:self.drawnScrollView
+        accessory:self.drawnHiddenAccessory detail:outDetail];
 }
 
 /// Apply the resolved style to the drawn host (glass + dynamic
@@ -11271,13 +11384,22 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnTabHighlightFrost.alpha = 0.0;
     [self drawnTabJellyStart];
 }
-- (void)drawnTabTouchDown:(UIButton *)sender {
+- (void)drawnTabTouchDown:(UIButton *)sender
+                withEvent:(UIEvent *)event {
     // v1.31 liquidglass6: native lifts into liquid glass
     // on press-HOLD （按住）, not only once dragging. Lift
     // after 0.15s still down; a quick tap releases first
     // and never flashes liquid. Pan Began lifts at once.
     if (![self drawnTabDragAllowed] ||
         self.drawnTabDragLifted) return;
+    // liquidglass18: remember finger x so the hold-lift
+    // frame lands directly under the finger, even when
+    // pressing a tab other than the selected one.
+    UITouch *touch = event.allTouches.anyObject;
+    self.drawnTabPressFingerX = touch
+        ? [touch locationInView:self.drawnHost].x
+        : CGRectGetMidX([self.drawnHost convertRect:sender.frame
+                                           fromView:sender.superview]);
     NSInteger token = ++self.drawnTabPressToken;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -11289,6 +11411,18 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
             strongSelf.drawnTabDragLifted ||
             ![strongSelf drawnTabDragAllowed]) return;
         [strongSelf drawnTabDragLiftWithSource:@"hold"];
+        strongSelf.drawnTabJellyTargetX =
+            [strongSelf drawnTabDragClampedCenterX:
+                strongSelf.drawnTabPressFingerX];
+        NSInteger nearest = [strongSelf
+            drawnTabDragNearestForCenterX:
+                strongSelf.drawnTabJellyTargetX];
+        strongSelf.drawnTabDragNearest = nearest;
+        [strongSelf drawnTabDragApplyTintForNearest:nearest];
+        [strongSelf diagLog:@"FG DRAWN tab-hold finger=%.0f "
+            "target=%.0f nearest=%ld",
+            strongSelf.drawnTabPressFingerX,
+            strongSelf.drawnTabJellyTargetX, (long)nearest];
     });
 }
 - (void)drawnTabTouchCancelled:(UIButton *)sender {
@@ -11314,11 +11448,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
             if (!self.drawnTabDragLifted)
                 [self drawnTabDragLiftWithSource:@"drag"];
             CGPoint loc = [pan locationInView:self.drawnHost];
-            // Preserve where the finger grabbed the pill (no
-            // snap under the finger), capped so a press on a
-            // far tab still pulls the pill most of the way.
-            self.drawnTabDragGrabOffset = MIN(MAX(
-                self.drawnTabJellyCenterX - loc.x, -36.0), 36.0);
+            // liquidglass18 (user): transparent frame sits
+            // DIRECTLY at the finger, not anchored to the
+            // original selected tab. No grab offset; jelly
+            // centre targets finger x (clamped to first/
+            // last item centres).
+            self.drawnTabDragGrabOffset = 0;
+            self.drawnTabJellyTargetX =
+                [self drawnTabDragClampedCenterX:loc.x];
             [self diagLog:@"FG DRAWN tab-drag begin sel=%ld nearest=%ld",
                 (long)self.tabBarController.selectedIndex,
                 (long)self.drawnTabDragNearest];
@@ -11331,8 +11468,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
             // Jelly target only; the spring tick owns the
             // frame, squash and live red tint.
             self.drawnTabJellyTargetX =
-                [self drawnTabDragClampedCenterX:
-                    loc.x + self.drawnTabDragGrabOffset];
+                [self drawnTabDragClampedCenterX:loc.x];
             break;
         }
         case UIGestureRecognizerStateEnded: {
