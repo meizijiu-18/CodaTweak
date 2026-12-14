@@ -1215,6 +1215,44 @@ static UIColor *CodaHighlightWashColor(BOOL dark) {
         : [UIColor colorWithWhite:0.0 alpha:(clear ? 0.02 : 0.05)];
 }
 
+/// v1.31 rework (user video 2026-12-14: dragged pill was a
+/// long flat washed-teal rubber band, icons smeared). While
+/// press-dragging, the pill uses CLEAR glass on every OS —
+/// like native, whose dragged pill is clear liquid glass with
+/// saturated colours through it and a chromatic rim. At rest
+/// iOS 27+ keeps the exact v1.30 regular glass and iOS 26
+/// keeps its clear-glass fix (CodaHighlightGlassEffect).
+static UIVisualEffect *CodaHighlightDragGlassEffect(BOOL dark) {
+    UIColor *tint = dark
+        ? [UIColor colorWithWhite:0.0 alpha:0.10]
+        : [UIColor colorWithWhite:1.0 alpha:0.05];
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (glassClass) {
+        UIVisualEffect *effect = nil;
+        SEL styleSel = NSSelectorFromString(@"glassEffectWithStyle:");
+        if ([glassClass respondsToSelector:styleSel]) {
+            // UIGlassEffectStyleClear = 1.
+            effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
+                glassClass, styleSel, 1);
+        }
+        if (!effect) effect = [[glassClass alloc] init];
+        if ([effect isKindOfClass:[UIVisualEffect class]]) {
+            SEL tintSel = NSSelectorFromString(@"setTintColor:");
+            if ([effect respondsToSelector:tintSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(effect, tintSel, tint);
+            }
+            SEL interactiveSel = NSSelectorFromString(@"setInteractive:");
+            if ([effect respondsToSelector:interactiveSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(
+                    effect, interactiveSel, YES);
+            }
+            return effect;
+        }
+    }
+    return [UIBlurEffect effectWithStyle:
+        UIBlurEffectStyleSystemUltraThinMaterial];
+}
+
 #pragma mark - PlayerService bridge (runtime-resolved addresses)
 
 /// Resolved runtime addresses (vmaddr + slide). 0 = not resolved.
@@ -2277,6 +2315,10 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) UIVisualEffectView *drawnTabGlass;
 @property (nonatomic, weak) UIVisualEffectView *drawnTabHighlight;
 @property (nonatomic, assign) BOOL drawnTabDragging;
+@property (nonatomic, assign) BOOL drawnTabDragLifted;
+@property (nonatomic, assign) BOOL drawnTabDragSettling;
+@property (nonatomic, assign) CGFloat drawnTabDragGrabOffset;
+@property (nonatomic, assign) NSInteger drawnTabDragGeneration;
 @property (nonatomic, assign) NSInteger drawnTabDragNearest;
 @property (nonatomic, weak) UIPanGestureRecognizer *drawnTabDragPan;
 @property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
@@ -9119,16 +9161,26 @@ static void collectAccessibleElementsInView(UIView *view,
     self.drawnTabGlass.layer.borderColor = border;
     self.drawnCapsule.layer.borderColor = border;
     self.drawnPill.layer.borderColor = border;
-    self.drawnTabHighlight.layer.borderColor = border;
+    if (!self.drawnTabDragLifted)
+        self.drawnTabHighlight.layer.borderColor = border;
     // Selected highlight frosted glass: dark-tinted glass over
     // dark pages, light-tinted glass over light pages, with a
     // whisper of wash in the content view so the button shape
     // reads clearly in both appearances (native look). Fresh
     // effect instance per appearance flip — never tint the
     // shared cached glass effect.
-    self.drawnTabHighlight.effect = CodaHighlightGlassEffect(dark);
-    self.drawnTabHighlight.contentView.backgroundColor =
-        CodaHighlightWashColor(dark);
+    if (self.drawnTabDragLifted) {
+        // Mid press-drag: stay on clear drag glass; the settle
+        // restores the at-rest effect for the new appearance.
+        self.drawnTabHighlight.effect =
+            CodaHighlightDragGlassEffect(dark);
+        self.drawnTabHighlight.contentView.backgroundColor =
+            [UIColor clearColor];
+    } else {
+        self.drawnTabHighlight.effect = CodaHighlightGlassEffect(dark);
+        self.drawnTabHighlight.contentView.backgroundColor =
+            CodaHighlightWashColor(dark);
+    }
     [self drawnRefreshTabSelection];
     [self diagLog:@"FG DRAWN appearance %@ %@",
         dark ? @"dark" : @"light", detail ?: @""];
@@ -9469,13 +9521,15 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnCapsuleFrame.size.width - 8.0, converge);
     CGFloat highlightH = CodaDrawnLerp(tabH - 8.0,
         self.drawnCapsuleFrame.size.height - 8.0, converge);
-    self.drawnTabHighlight.frame = CGRectMake(
-        highlightCenterX - highlightW / 2.0,
-        highlightCenterY - highlightH / 2.0, highlightW, highlightH);
-    self.drawnTabHighlight.layer.cornerRadius =
-        CodaDrawnLerp(27.0, 20.0, converge);
-    self.drawnTabHighlight.alpha =
-        1.0 - CodaDrawnSmoothStep(0.50, 0.72, pc);
+    if (!self.drawnTabDragLifted) {
+        self.drawnTabHighlight.frame = CGRectMake(
+            highlightCenterX - highlightW / 2.0,
+            highlightCenterY - highlightH / 2.0, highlightW, highlightH);
+        self.drawnTabHighlight.layer.cornerRadius =
+            CodaDrawnLerp(27.0, 20.0, converge);
+        self.drawnTabHighlight.alpha =
+            1.0 - CodaDrawnSmoothStep(0.50, 0.72, pc);
+    }
 
     CGFloat capW = self.drawnCapsuleFrame.size.width;
     CGFloat capH = self.drawnCapsuleFrame.size.height;
@@ -10463,11 +10517,27 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 }
 
 /// v1.31 press-and-slide liquid glass (expanded tab bar only,
-/// user request 2026-12-14, native reference: pill follows the
-/// finger between tabs, slightly enlarged/stretched, bright
-/// refraction rim, icon+label under it turn red live).
-/// Centre x of tab i inside the tab glass, same formula as
-/// drawnLayoutElements / drawnRefreshTabSelection.
+/// user request 2026-12-14). REWORKED after her device video
+/// the same day ("动效做的不像"): the first version stretched
+/// the pill with drag velocity (+14%) on top of a transform
+/// scale while setting its frame — frame writes under a
+/// non-identity transform compound, so the pill became a long
+/// flat washed-teal rubber band with smeared icons, clipped
+/// inside the tab glass, lagging elastically (heartbeat morph
+/// writes also snapped it back). Native instead: compact
+/// capsule, slightly enlarged, overflowing the bar top/bottom,
+/// clear liquid glass, chromatic rim, crisp icon/label turning
+/// red as it passes, tight finger follow, fluid settle.
+/// Now: NO transform, NO velocity stretch. On press the pill
+/// is reparented to the drawn host (above the tab glass, so it
+/// can overflow), swapped to clear drag glass, and grown to a
+/// fixed drag size (width x1.13, height tabH+8, capsule
+/// radius). During the drag only its frame origin moves,
+/// centre tracking the finger with the grab offset preserved.
+/// On release it springs to the nearest tab's rest rect, then
+/// reparents back behind the buttons with the exact at-rest
+/// effect — no visual jump. Icons/labels are never inside the
+/// pill; only their tint changes.
 - (CGFloat)drawnTabCenterXForIndex:(NSInteger)i tabW:(CGFloat)tabW {
     return tabW * ((CGFloat)i + 0.5) - ((CGFloat)i - 1.0) * 6.0;
 }
@@ -10475,135 +10545,253 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     return [self drawnActionsAllowed] && !self.drawnCollapsed &&
            !self.drawnAnimating && self.drawnMorphProgress <= 0.0 &&
            self.drawnTabGlass && self.drawnTabHighlight &&
-           self.drawnTabFrame.size.width > 0;
+           self.drawnHost && self.drawnTabFrame.size.width > 0;
 }
-/// Finger down on a tab: lift the pill slightly, like the
-/// native press. A plain quick tap still ends in the exact
-/// v1.30 tap path (transform reset there).
-- (void)drawnTabTouchDown:(UIButton *)sender {
-    if (![self drawnTabDragAllowed] || self.drawnTabDragging) return;
+/// Rest rect of the highlight for tab i, in HOST coordinates.
+- (CGRect)drawnTabHighlightRestRectForIndex:(NSInteger)i {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGFloat centerX = CGRectGetMinX(self.drawnTabFrame) +
+        [self drawnTabCenterXForIndex:i tabW:tabW];
+    return CGRectMake(centerX - (tabW - 2.0) / 2.0,
+                      CGRectGetMinY(self.drawnTabFrame) + 4.0,
+                      tabW - 2.0, tabH - 8.0);
+}
+/// Drag size: compact capsule like native — a touch wider
+/// than rest, taller than the bar so it overflows top/bottom.
+- (CGSize)drawnTabHighlightDragSize {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    return CGSizeMake((tabW - 2.0) * 1.13, tabH + 8.0);
+}
+- (CGFloat)drawnTabDragClampedCenterX:(CGFloat)centerX {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat minX = CGRectGetMinX(self.drawnTabFrame) +
+        [self drawnTabCenterXForIndex:0 tabW:tabW];
+    CGFloat maxX = CGRectGetMinX(self.drawnTabFrame) +
+        [self drawnTabCenterXForIndex:2 tabW:tabW];
+    return MIN(MAX(centerX, minX), maxX);
+}
+- (NSInteger)drawnTabDragNearestForCenterX:(CGFloat)centerX {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    NSInteger nearest = 0;
+    CGFloat best = CGFLOAT_MAX;
+    for (NSInteger i = 0; i < 3; i++) {
+        CGFloat cx = CGRectGetMinX(self.drawnTabFrame) +
+            [self drawnTabCenterXForIndex:i tabW:tabW];
+        CGFloat d = fabs(centerX - cx);
+        if (d < best) { best = d; nearest = i; }
+    }
+    return nearest;
+}
+- (void)drawnTabDragApplyTintForNearest:(NSInteger)nearest {
+    UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
+                                       blue:0.286 alpha:1.0];
+    UIColor *grey = [UIColor labelColor];
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabIcons.count; i++) {
+        UIColor *c = (i == nearest) ? accent : grey;
+        self.drawnTabIcons[(NSUInteger)i].tintColor = c;
+        self.drawnTabLabels[(NSUInteger)i].textColor = c;
+    }
+}
+/// Press: lift the pill into the host overlay, clear glass,
+/// grow to drag size around its current centre. Idempotent —
+/// a fresh press during the settle spring just re-grabs it.
+- (void)drawnTabDragLift {
+    if (!self.drawnTabHighlight || !self.drawnHost) return;
+    self.drawnTabDragGeneration++;
+    self.drawnTabDragSettling = NO;
+    [self.drawnTabHighlight.layer removeAllAnimations];
+    self.drawnTabHighlight.transform = CGAffineTransformIdentity;
+    if (!self.drawnTabDragLifted) {
+        CGRect hostRect = [self.drawnHost convertRect:
+            self.drawnTabHighlight.frame
+            fromView:self.drawnTabGlass.contentView];
+        [self.drawnTabHighlight removeFromSuperview];
+        [self.drawnHost addSubview:self.drawnTabHighlight];
+        self.drawnTabHighlight.frame = hostRect;
+        self.drawnTabDragLifted = YES;
+        self.drawnTabDragging = YES;
+        NSInteger sel = self.tabBarController ?
+            self.tabBarController.selectedIndex : 0;
+        if (sel < 0 || sel > 2) sel = 0;
+        self.drawnTabDragNearest = sel;
+        self.drawnTabDragGrabOffset = 0;
+    }
+    BOOL dark = (self.drawnAppearanceStyle ==
+                 UIUserInterfaceStyleDark);
+    self.drawnTabHighlight.effect =
+        CodaHighlightDragGlassEffect(dark);
+    self.drawnTabHighlight.contentView.backgroundColor =
+        [UIColor clearColor];
+    self.drawnTabHighlight.alpha = 1.0;
+    self.drawnTabHighlight.layer.borderWidth = 1.0;
+    self.drawnTabHighlight.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.6].CGColor;
+    CGSize dragSize = [self drawnTabHighlightDragSize];
+    CGPoint center = CGPointMake(
+        CGRectGetMidX(self.drawnTabHighlight.frame),
+        CGRectGetMidY(self.drawnTabFrame));
+    CGRect target = CGRectMake(center.x - dragSize.width / 2.0,
+                               center.y - dragSize.height / 2.0,
+                               dragSize.width, dragSize.height);
     [UIView animateWithDuration:0.18 delay:0
         options:UIViewAnimationOptionCurveEaseOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
-            self.drawnTabHighlight.transform =
-                CGAffineTransformMakeScale(1.06, 1.06);
+            self.drawnTabHighlight.frame = target;
+            self.drawnTabHighlight.layer.cornerRadius =
+                dragSize.height / 2.0;
         } completion:nil];
 }
-- (void)drawnTabTouchCancelled:(UIButton *)sender {
-    if (self.drawnTabDragging) return; // pan owns the pill now
-    [self drawnTabDragRestoreAnimated:YES];
-}
-/// Spring the pill back to rest (identity transform, normal
-/// rim) and re-apply selection tints/position.
-- (void)drawnTabDragRestoreAnimated:(BOOL)animated {
-    self.drawnTabDragging = NO;
-    void (^restore)(void) = ^{
-        self.drawnTabHighlight.transform = CGAffineTransformIdentity;
-        self.drawnTabHighlight.layer.borderWidth = 0.5;
-    };
-    if (animated) {
-        [UIView animateWithDuration:0.45 delay:0
-            usingSpringWithDamping:0.72 initialSpringVelocity:0.4
-            options:UIViewAnimationOptionBeginFromCurrentState
-            animations:restore completion:nil];
-    } else {
-        restore();
+/// Release/cancel/tap: spring the overlay pill to tab i's rest
+/// rect, then reparent it back behind the buttons with the
+/// exact at-rest glass. Generation-guarded so a re-grab
+/// mid-spring never gets its pill yanked back.
+- (void)drawnTabDragSettleToIndex:(NSInteger)index {
+    if (!self.drawnTabDragLifted) {
+        self.drawnTabDragging = NO;
+        [self drawnRefreshTabSelection];
+        return;
     }
+    if (index < 0 || index > 2) index = 0;
+    self.drawnTabDragSettling = YES;
+    self.drawnTabDragNearest = index;
+    NSInteger generation = ++self.drawnTabDragGeneration;
+    CGRect rest = [self drawnTabHighlightRestRectForIndex:index];
+    [self.drawnTabHighlight.layer removeAllAnimations];
+    [UIView animateWithDuration:0.42 delay:0
+        usingSpringWithDamping:0.82 initialSpringVelocity:0.2
+        options:UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
+            self.drawnTabHighlight.frame = rest;
+            self.drawnTabHighlight.layer.cornerRadius = 27.0;
+            self.drawnTabHighlight.layer.borderWidth = 0.5;
+        } completion:^(BOOL finished) {
+            if (generation != self.drawnTabDragGeneration ||
+                !self.drawnTabDragLifted) return;
+            BOOL dark = (self.drawnAppearanceStyle ==
+                         UIUserInterfaceStyleDark);
+            [self.drawnTabHighlight removeFromSuperview];
+            [self.drawnTabGlass.contentView
+                insertSubview:self.drawnTabHighlight atIndex:0];
+            CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+            CGFloat tabH = self.drawnTabFrame.size.height;
+            CGFloat centerX =
+                [self drawnTabCenterXForIndex:index tabW:tabW];
+            self.drawnTabHighlight.frame = CGRectMake(
+                centerX - (tabW - 2.0) / 2.0, 4.0,
+                tabW - 2.0, tabH - 8.0);
+            self.drawnTabHighlight.layer.cornerRadius = 27.0;
+            self.drawnTabHighlight.transform =
+                CGAffineTransformIdentity;
+            self.drawnTabHighlight.alpha = 1.0;
+            self.drawnTabHighlight.effect =
+                CodaHighlightGlassEffect(dark);
+            self.drawnTabHighlight.contentView.backgroundColor =
+                CodaHighlightWashColor(dark);
+            UITraitCollection *traits = [UITraitCollection
+                traitCollectionWithUserInterfaceStyle:
+                    self.drawnAppearanceStyle];
+            self.drawnTabHighlight.layer.borderWidth = 0.5;
+            self.drawnTabHighlight.layer.borderColor =
+                [[UIColor separatorColor]
+                    resolvedColorWithTraitCollection:traits].CGColor;
+            self.drawnTabDragLifted = NO;
+            self.drawnTabDragSettling = NO;
+            self.drawnTabDragging = NO;
+            [self drawnRefreshTabSelection];
+        }];
+}
+- (void)drawnTabTouchDown:(UIButton *)sender {
+    if (![self drawnTabDragAllowed]) return;
+    [self drawnTabDragLift];
+}
+- (void)drawnTabTouchCancelled:(UIButton *)sender {
+    // The pan owns the pill once it has begun (it cancels the
+    // button touch); only settle here for a press that ended
+    // without ever becoming a drag.
+    UIGestureRecognizerState panState = self.drawnTabDragPan.state;
+    if (panState == UIGestureRecognizerStateBegan ||
+        panState == UIGestureRecognizerStateChanged) return;
+    if (!self.drawnTabDragLifted || self.drawnTabDragSettling)
+        return;
+    NSInteger sel = self.tabBarController ?
+        self.tabBarController.selectedIndex : 0;
+    [self drawnTabDragSettleToIndex:sel];
     [self drawnRefreshTabSelection];
 }
 - (void)drawnTabDragPan:(UIPanGestureRecognizer *)pan {
-    if (![self drawnTabDragAllowed] &&
-        pan.state != UIGestureRecognizerStateEnded &&
-        pan.state != UIGestureRecognizerStateCancelled &&
-        pan.state != UIGestureRecognizerStateFailed) {
-        return;
-    }
-    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
-    CGFloat tabH = self.drawnTabFrame.size.height;
-    if (tabW <= 0 || tabH <= 0) return;
-    CGPoint loc = [pan locationInView:self.drawnTabGlass.contentView];
-    CGFloat minX = [self drawnTabCenterXForIndex:0 tabW:tabW];
-    CGFloat maxX = [self drawnTabCenterXForIndex:2 tabW:tabW];
-    CGFloat centerX = MIN(MAX(loc.x, minX), maxX);
-    NSInteger nearest = 0;
-    CGFloat best = CGFLOAT_MAX;
-    for (NSInteger i = 0; i < 3; i++) {
-        CGFloat d = fabs(centerX -
-            [self drawnTabCenterXForIndex:i tabW:tabW]);
-        if (d < best) { best = d; nearest = i; }
-    }
     switch (pan.state) {
         case UIGestureRecognizerStateBegan: {
-            self.drawnTabDragging = YES;
-            self.drawnTabDragNearest = nearest;
+            if (![self drawnTabDragAllowed]) return;
+            if (!self.drawnTabDragLifted) [self drawnTabDragLift];
+            [self.drawnTabHighlight.layer removeAllAnimations];
+            CGPoint loc = [pan locationInView:self.drawnHost];
+            CGFloat centerX = CGRectGetMidX(
+                self.drawnTabHighlight.frame);
+            // Preserve where the finger grabbed the pill (no
+            // snap under the finger), capped so a press on a
+            // far tab still pulls the pill most of the way.
+            self.drawnTabDragGrabOffset =
+                MIN(MAX(centerX - loc.x, -36.0), 36.0);
             [self diagLog:@"FG DRAWN tab-drag begin sel=%ld nearest=%ld",
-                (long)self.tabBarController.selectedIndex, (long)nearest];
+                (long)self.tabBarController.selectedIndex,
+                (long)self.drawnTabDragNearest];
             // fall through to position the pill this frame
         }
         case UIGestureRecognizerStateChanged: {
-            if (!self.drawnTabDragging) return;
-            self.drawnTabDragNearest = nearest;
-            CGFloat vx = [pan velocityInView:
-                self.drawnTabGlass.contentView].x;
-            // Stretch in the drag direction with speed, capped
-            // like native (subtle, ~14% max), pill a touch
-            // taller than at rest. The tab glass clips to its
-            // bounds, so no overflow past the bar (native
-            // overflows slightly; noted for device verdict).
-            CGFloat stretch = MIN(fabs(vx) / 2600.0, 0.14);
-            CGFloat w = (tabW - 2.0) * (1.0 + stretch);
-            CGFloat h = tabH - 4.0;
-            [self.drawnTabHighlight.layer
-                removeAnimationForKey:@"position"];
+            if (!self.drawnTabDragLifted ||
+                self.drawnTabDragSettling) return;
+            CGPoint loc = [pan locationInView:self.drawnHost];
+            CGFloat centerX = [self drawnTabDragClampedCenterX:
+                loc.x + self.drawnTabDragGrabOffset];
+            CGSize dragSize = [self drawnTabHighlightDragSize];
+            // Tight follow: origin only, fixed size, identity
+            // transform, no stretch, no animation lag.
             self.drawnTabHighlight.frame = CGRectMake(
-                centerX - w / 2.0, (tabH - h) / 2.0, w, h);
-            self.drawnTabHighlight.layer.cornerRadius = h / 2.0;
-            self.drawnTabHighlight.transform =
-                CGAffineTransformMakeScale(1.04, 1.04);
-            // Bright refraction rim while sliding.
-            self.drawnTabHighlight.layer.borderWidth = 1.0;
-            self.drawnTabHighlight.layer.borderColor =
-                [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
-            // Live red tint under the pill.
-            UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
-                                               blue:0.286 alpha:1.0];
-            UIColor *grey = [UIColor labelColor];
-            for (NSInteger i = 0; i < 3; i++) {
-                UIColor *c = (i == nearest) ? accent : grey;
-                self.drawnTabIcons[(NSUInteger)i].tintColor = c;
-                self.drawnTabLabels[(NSUInteger)i].textColor = c;
+                centerX - dragSize.width / 2.0,
+                CGRectGetMidY(self.drawnTabFrame) -
+                    dragSize.height / 2.0,
+                dragSize.width, dragSize.height);
+            self.drawnTabHighlight.layer.cornerRadius =
+                dragSize.height / 2.0;
+            NSInteger nearest =
+                [self drawnTabDragNearestForCenterX:centerX];
+            if (nearest != self.drawnTabDragNearest) {
+                self.drawnTabDragNearest = nearest;
+                [self drawnTabDragApplyTintForNearest:nearest];
             }
             break;
         }
         case UIGestureRecognizerStateEnded: {
-            if (!self.drawnTabDragging) return;
+            if (!self.drawnTabDragLifted) return;
+            CGFloat centerX = CGRectGetMidX(
+                self.drawnTabHighlight.frame);
+            NSInteger nearest =
+                [self drawnTabDragNearestForCenterX:centerX];
             [self diagLog:@"FG DRAWN tab-drag end sel=%ld nearest=%ld",
-                (long)self.tabBarController.selectedIndex, (long)nearest];
-            // Release selects the nearest tab through the exact
-            // tap path (switch, or reselect-to-top when it is
-            // the current tab). Clear dragging first so the
-            // refresh inside animates the pill home; the spring
-            // below settles transform/rim.
-            self.drawnTabDragging = NO;
-            [UIView animateWithDuration:0.45 delay:0
-                usingSpringWithDamping:0.72 initialSpringVelocity:0.4
-                options:UIViewAnimationOptionBeginFromCurrentState
-                animations:^{
-                    self.drawnTabHighlight.transform =
-                        CGAffineTransformIdentity;
-                    self.drawnTabHighlight.layer.borderWidth = 0.5;
-                } completion:nil];
+                (long)self.tabBarController.selectedIndex,
+                (long)nearest];
+            // Select through the exact tap path (switch, or
+            // reselect-to-top); settling flag stops the tap
+            // handler settling twice. Then spring home.
+            self.drawnTabDragSettling = YES;
             [self drawnTabButtonTapped:
                 self.drawnTabButtons[(NSUInteger)nearest]];
+            [self drawnTabDragSettleToIndex:nearest];
             break;
         }
         case UIGestureRecognizerStateCancelled:
         case UIGestureRecognizerStateFailed: {
-            if (!self.drawnTabDragging) return;
+            if (!self.drawnTabDragLifted) return;
             [self diagLog:@"FG DRAWN tab-drag cancel sel=%ld",
                 (long)self.tabBarController.selectedIndex];
-            [self drawnTabDragRestoreAnimated:YES];
+            NSInteger sel = self.tabBarController ?
+                self.tabBarController.selectedIndex : 0;
+            [self drawnTabDragSettleToIndex:sel];
+            [self drawnRefreshTabSelection];
             break;
         }
         default:
@@ -10625,18 +10813,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// it; an actively sliding finger may still collapse it.
 - (void)drawnTabButtonTapped:(UIButton *)sender {
     if (![self drawnActionsAllowed]) return;
-    // v1.31: settle the press lift; frame slide is handled by
-    // drawnRefreshTabSelection below.
-    if (!CGAffineTransformIsIdentity(self.drawnTabHighlight.transform)) {
-        [UIView animateWithDuration:0.35 delay:0
-            usingSpringWithDamping:0.75 initialSpringVelocity:0.3
-            options:UIViewAnimationOptionBeginFromCurrentState
-            animations:^{
-                self.drawnTabHighlight.transform =
-                    CGAffineTransformIdentity;
-            } completion:nil];
-    }
     NSInteger index = sender.tag - 2000;
+    // v1.31: a quick tap lifted the pill on touch-down; spring
+    // it to the tapped tab's rest rect (the pan-ended path
+    // pre-sets settling and settles itself). Without a lift,
+    // drawnRefreshTabSelection slides the pill as in v1.30.
+    if (self.drawnTabDragLifted && !self.drawnTabDragSettling) {
+        [self drawnTabDragSettleToIndex:index];
+    }
     UITabBarController *tabs = self.tabBarController;
     if (index < 0 || index >= 3) return;
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
