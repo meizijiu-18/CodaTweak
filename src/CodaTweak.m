@@ -1170,14 +1170,20 @@ static UIVisualEffect *CodaTintedGlassEffect(UIColor *tint) {
 /// the user measured and accepted on 27.3 — do not change
 /// those without her device verdict.
 static BOOL CodaHighlightUsesClearGlass(void) {
-    return [[NSProcessInfo processInfo] operatingSystemVersion]
-        .majorVersion < 27;
+    // v1.31 liquidglass4 (user 2026-12-14, native vs plugin
+    // videos): at rest the selected background is MICRO-FROST
+    // (微毛玻璃) on every OS — never clear/liquid, never
+    // washed white. Native at-rest pill nearly melts into
+    // the bar, colours saturated but diffused; ours (27:
+    // white 22% + wash, 26: clear) read as a bright liquid
+    // capsule. Clear liquid glass is drag-only now.
+    return NO;
 }
 static UIVisualEffect *CodaHighlightGlassEffect(BOOL dark) {
     BOOL clear = CodaHighlightUsesClearGlass();
     UIColor *tint = dark
-        ? [UIColor colorWithWhite:0.0 alpha:(clear ? 0.12 : 0.28)]
-        : [UIColor colorWithWhite:1.0 alpha:(clear ? 0.08 : 0.22)];
+        ? [UIColor colorWithWhite:0.0 alpha:0.14]
+        : [UIColor colorWithWhite:1.0 alpha:0.07];
     Class glassClass = NSClassFromString(@"UIGlassEffect");
     if (glassClass) {
         UIVisualEffect *effect = nil;
@@ -1210,9 +1216,10 @@ static UIVisualEffect *CodaHighlightGlassEffect(BOOL dark) {
 /// iOS 26 much lighter, iOS 27+ exact v1.30 values).
 static UIColor *CodaHighlightWashColor(BOOL dark) {
     BOOL clear = CodaHighlightUsesClearGlass();
+    (void)clear;
     return dark
-        ? [UIColor colorWithWhite:0.0 alpha:(clear ? 0.08 : 0.18)]
-        : [UIColor colorWithWhite:0.0 alpha:(clear ? 0.02 : 0.05)];
+        ? [UIColor colorWithWhite:0.0 alpha:0.05]
+        : [UIColor colorWithWhite:0.0 alpha:0.02];
 }
 
 /// v1.31 rework (user video 2026-12-14: dragged pill was a
@@ -10645,14 +10652,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     BOOL dark = (self.drawnAppearanceStyle ==
                  UIUserInterfaceStyleDark);
-    self.drawnTabHighlight.effect =
-        CodaHighlightDragGlassEffect(dark);
-    self.drawnTabHighlight.contentView.backgroundColor =
-        [UIColor clearColor];
     self.drawnTabHighlight.alpha = 1.0;
-    self.drawnTabHighlight.layer.borderWidth = 1.0;
-    self.drawnTabHighlight.layer.borderColor =
-        [UIColor colorWithWhite:1.0 alpha:0.6].CGColor;
     CGSize dragSize = [self drawnTabHighlightDragSize];
     CGPoint center = CGPointMake(
         CGRectGetMidX(self.drawnTabHighlight.frame),
@@ -10664,6 +10664,15 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         options:UIViewAnimationOptionCurveEaseOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
+            // Crossfade micro-frost -> clear liquid glass
+            // together with the grow; no pop.
+            self.drawnTabHighlight.effect =
+                CodaHighlightDragGlassEffect(dark);
+            self.drawnTabHighlight.contentView.backgroundColor =
+                [UIColor clearColor];
+            self.drawnTabHighlight.layer.borderWidth = 1.0;
+            self.drawnTabHighlight.layer.borderColor =
+                [UIColor colorWithWhite:1.0 alpha:0.6].CGColor;
             self.drawnTabHighlight.frame = target;
             self.drawnTabHighlight.layer.cornerRadius =
                 dragSize.height / 2.0;
@@ -10689,6 +10698,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         usingSpringWithDamping:0.82 initialSpringVelocity:0.2
         options:UIViewAnimationOptionBeginFromCurrentState
         animations:^{
+            // Liquid -> micro-frost as it lands; final state
+            // is exactly the at-rest style, no pop on reparent.
+            BOOL dark = (self.drawnAppearanceStyle ==
+                         UIUserInterfaceStyleDark);
+            self.drawnTabHighlight.effect =
+                CodaHighlightGlassEffect(dark);
+            self.drawnTabHighlight.contentView.backgroundColor =
+                CodaHighlightWashColor(dark);
             self.drawnTabHighlight.frame = rest;
             self.drawnTabHighlight.layer.cornerRadius = 27.0;
             self.drawnTabHighlight.layer.borderWidth = 0.5;
@@ -10729,8 +10746,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         }];
 }
 - (void)drawnTabTouchDown:(UIButton *)sender {
-    if (![self drawnTabDragAllowed]) return;
-    [self drawnTabDragLift];
+    // v1.31 liquidglass4: press alone must NOT turn the pill
+    // into liquid glass (user: 静止微毛玻璃, 拖动才透亮).
+    // The pan recognizer lifts it once a real drag begins;
+    // a quick tap keeps the at-rest micro-frost look and the
+    // v1.30 slide via drawnRefreshTabSelection.
 }
 - (void)drawnTabTouchCancelled:(UIButton *)sender {
     // The pan owns the pill once it has begun (it cancels the
@@ -10751,7 +10771,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         case UIGestureRecognizerStateBegan: {
             if (![self drawnTabDragAllowed]) return;
             if (!self.drawnTabDragLifted) [self drawnTabDragLift];
-            [self.drawnTabHighlight.layer removeAllAnimations];
+            // Do not removeAllAnimations here: it would kill
+            // the micro-frost -> liquid crossfade just started
+            // by the lift. Changed writes the frame directly.
             CGPoint loc = [pan locationInView:self.drawnHost];
             CGFloat centerX = CGRectGetMidX(
                 self.drawnTabHighlight.frame);
