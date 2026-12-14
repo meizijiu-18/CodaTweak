@@ -4272,6 +4272,28 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
+/// Hide/show the native tab bar AND its container ancestors
+/// (class name contains TabBar, below tabs.view). Portrait
+/// restore goes through restoreStockBar (original style);
+/// Safari/drawn portrait keep it hidden as before.
+- (void)setNativeTabBarChromeHidden:(BOOL)hidden {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) return;
+    UIView *v = tabs.tabBar;
+    while (v && v != tabs.view) {
+        if (v == tabs.tabBar ||
+            [NSStringFromClass([v class]) containsString:@"TabBar"]) {
+            if (v.hidden != hidden)
+                [self diagLog:@"FG native-tabbar %@ hidden=%d alpha=%.2f",
+                    NSStringFromClass([v class]), (int)hidden,
+                    hidden ? 0.0 : 1.0];
+            v.hidden = hidden;
+            v.alpha = hidden ? 0.0 : 1.0;
+        }
+        v = v.superview;
+    }
+}
+
 - (void)restoreNativeChromeForLandscape {
     // Original landscape state (Coda 0.1.7 IOSMainWindow:
     // NativeTabBarVisibility hidesBar:isPhoneLandscape —
@@ -4283,9 +4305,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // Coda's (forcing it visible adds a second player).
     UITabBarController *tabs = self.tabBarController;
     if (tabs) {
+        // CodaSetTabBarHidden alone is ineffective here
+        // (log: tabBar hidden=0 alpha=1.00 at 0,356 despite
+        // it — SwiftUI re-shows): actually hide the tab bar
+        // and its container wrapper. Re-asserted on every
+        // sweep (apply/rotation/foreground/heartbeat).
         CodaSetTabBarHidden(tabs, YES);
-        tabs.tabBar.alpha = 1.0;
-        tabs.tabBar.hidden = NO;
+        [self setNativeTabBarChromeHidden:YES];
         tabs.tabBar.transform = CGAffineTransformIdentity;
         tabs.tabBar.overrideUserInterfaceStyle =
             UIUserInterfaceStyleUnspecified;
@@ -4378,6 +4404,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // the bar stayed visible under the capsules. Setting hidden on
     // an already-hidden bar is a visual no-op.
     CodaSetTabBarHidden(tabs, YES);
+    [self setNativeTabBarChromeHidden:YES];
     // v11/v15: retry the accessory hide when it was never located
     // or when the cached view is DETACHED from the window
     // (SwiftUI can rebuild the accessory and keep the old view
@@ -4493,6 +4520,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL landscape = ![self isPortraitInterface] ||
         [self deviceIsLandscape];
     CodaSetTabBarHidden(tabs, landscape ? YES : NO);
+    [self setNativeTabBarChromeHidden:landscape];
     // Move the accessory back on-screen AND visible again (Safari
     // sets alpha 0; the transform is identity since v7).
     // v1.27 fix #17: Safari now moves the accessory to the capsule
