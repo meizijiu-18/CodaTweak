@@ -2235,6 +2235,22 @@ static NSString *CodaShortClassName(Class cls) {
 // Playing the bar wore the player page colour, then
 // corrected). Sampling resumes once dismissal completes.
 @property (nonatomic, assign) BOOL appearanceModalFrozen;
+// v1.32 test1: scroll freeze. iOS 26 report 2026-12-14:
+// scrolling the colourful 推荐 page flipped the bar
+// light/dark repeatedly (iOS 27 normal on the same
+// build — inference: luminance samples taken mid-scroll
+// cross the thresholds as cards pass under the sampled
+// rows, sample/render timing differing by OS). While
+// the page scrolls (drag/decelerate/pan, or the offset
+// is moving between resolves) and for 1.2s after, the
+// verdict is frozen; re-evaluation happens on page /
+// tab change (new scroll view), foreground, modal exit
+// and after scroll settles with a sustained verdict.
+@property (nonatomic, assign) CFAbsoluteTime appearanceScrollFreezeUntil;
+@property (nonatomic, assign) BOOL appearanceScrollFrozen;
+@property (nonatomic, weak) UIScrollView *appearanceLastScroll;
+@property (nonatomic, assign) CGPoint appearanceLastOffset;
+@property (nonatomic, assign) CFAbsoluteTime appearanceLastResolveTime;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -2582,7 +2598,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.31";
+    self.title = @"CodaTweak v1.32";
     return self;
 }
 
@@ -8171,18 +8187,34 @@ static void collectAccessibleElementsInView(UIView *view,
     CGContextDrawImage(bmp, CGRectMake(0, 0, w, h), cg);
     CGContextRelease(bmp);
     const uint8_t *px = data.bytes;
-    double sum = 0; long count = 0;
+    // v1.32 test1: median luminance, not mean. Colourful
+    // cards scrolling through the sampled rows dragged
+    // the mean across the verdict thresholds (iOS 26
+    // flip report); the median tracks the page's own
+    // background and ignores minority card colours.
+    long hist[256] = {0};
+    long count = 0;
     size_t y0 = (size_t)(h * 0.05), y1 = (size_t)(h * 0.85);
     for (size_t y = y0; y < y1; y++) {
         for (size_t x = 0; x < w; x++) {
             const uint8_t *p = px + (y * w + x) * 4;
-            sum += (0.2126 * p[0] + 0.7152 * p[1] +
-                    0.0722 * p[2]) / 255.0;
+            int lumByte = (int)(0.2126 * p[0] +
+                                0.7152 * p[1] +
+                                0.0722 * p[2]);
+            if (lumByte < 0) lumByte = 0;
+            if (lumByte > 255) lumByte = 255;
+            hist[lumByte]++;
             count++;
         }
     }
     if (!count) return -1;
-    CGFloat result = (CGFloat)(sum / count);
+    long half = count / 2, acc = 0;
+    int medianByte = 0;
+    for (int i = 0; i < 256; i++) {
+        acc += hist[i];
+        if (acc > half) { medianByte = i; break; }
+    }
+    CGFloat result = (CGFloat)medianByte / 255.0;
     // liquidglass20: a black sample (lum < 0.10) taken
     // during the resume window is the window rendered
     // before its first real frame (user log 2026-12-14:
@@ -8253,6 +8285,65 @@ static void collectAccessibleElementsInView(UIView *view,
         [self diagLog:@"FG appearance modal-freeze end keep=%ld",
             (long)current];
     }
+    // v1.32 test1 scroll freeze (see property note):
+    // never re-judge colour from content scrolling under
+    // the bar. A new scroll view (page push / tab
+    // switch) is not frozen, so entering a light/dark
+    // page still adapts; foreground resume and modal
+    // exit bypass via their own paths.
+    {
+        CFAbsoluteTime nowF = CFAbsoluteTimeGetCurrent();
+        BOOL resumingF = nowF < self.appearanceResumeUntil;
+        BOOL sameScroll = scroll != nil &&
+            scroll == self.appearanceLastScroll;
+        BOOL offsetMoving = sameScroll &&
+            self.appearanceLastResolveTime > 0 &&
+            nowF - self.appearanceLastResolveTime < 2.0 &&
+            (fabs(scroll.contentOffset.x -
+                  self.appearanceLastOffset.x) > 30.0 ||
+             fabs(scroll.contentOffset.y -
+                  self.appearanceLastOffset.y) > 30.0);
+        BOOL scrolling = scroll != nil &&
+            (scroll.isDragging || scroll.isDecelerating ||
+             scroll.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateBegan ||
+             scroll.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateChanged ||
+             offsetMoving);
+        if (scroll != nil) {
+            self.appearanceLastScroll = scroll;
+            self.appearanceLastOffset = scroll.contentOffset;
+        }
+        self.appearanceLastResolveTime = nowF;
+        if (scrolling && !resumingF &&
+            current != UIUserInterfaceStyleUnspecified) {
+            self.appearanceScrollFreezeUntil = nowF + 1.2;
+        }
+        if (!resumingF &&
+            current != UIUserInterfaceStyleUnspecified &&
+            nowF < self.appearanceScrollFreezeUntil) {
+            if (!self.appearanceScrollFrozen) {
+                self.appearanceScrollFrozen = YES;
+                [self diagLog:@"FG appearance scroll-freeze "
+                    "keep=%ld dragging=%d decel=%d moving=%d",
+                    (long)current,
+                    (int)(scroll && scroll.isDragging),
+                    (int)(scroll && scroll.isDecelerating),
+                    (int)offsetMoving];
+            }
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            if (outDetail)
+                *outDetail = @"src=scroll-freeze";
+            return current;
+        }
+        if (self.appearanceScrollFrozen) {
+            self.appearanceScrollFrozen = NO;
+            self.appearanceSampleTime = 0;
+            [self diagLog:@"FG appearance scroll-freeze end "
+                "keep=%ld", (long)current];
+        }
+    }
     BOOL sampled = NO;
     CGFloat lum = [self pageLuminanceSampled:&sampled];
     BOOL resuming =
@@ -8279,9 +8370,12 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     UIUserInterfaceStyle verdict = current;
     NSString *src = blackIgnored ? @"black-ignore" : @"keep";
-    if (sampled && lum >= 0.60) {
+    // v1.32 test1: wider hysteresis band (was
+    // 0.60/0.40) so colourful pages sit in the keep
+    // band instead of crossing a threshold.
+    if (sampled && lum >= 0.65) {
         verdict = UIUserInterfaceStyleLight; src = @"lum";
-    } else if (sampled && lum <= 0.40) {
+    } else if (sampled && lum <= 0.35) {
         verdict = UIUserInterfaceStyleDark; src = @"lum";
     } else if (!sampled &&
                current != UIUserInterfaceStyleUnspecified &&
@@ -8334,9 +8428,16 @@ static void collectAccessibleElementsInView(UIView *view,
         self.appearancePendingSince = now;
         return current;
     }
-    if (now - self.appearancePendingSince >= 0.25) {
+    // v1.32 test1: 0.8s sustain (was 0.25s) — a flip
+    // must hold after scrolling settles, not just
+    // between two heartbeat samples.
+    if (now - self.appearancePendingSince >= 0.8) {
         self.appearancePendingStyle =
             UIUserInterfaceStyleUnspecified;
+        [self diagLog:@"FG appearance flip %ld->%ld "
+            "lum=%.2f src=%@ sustain=0.8",
+            (long)current, (long)verdict,
+            sampled ? lum : -1.0, src];
         return verdict;
     }
     return current;
