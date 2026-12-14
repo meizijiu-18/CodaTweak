@@ -1159,88 +1159,66 @@ static UIVisualEffect *CodaTintedGlassEffect(UIColor *tint) {
         UIBlurEffectStyleSystemThinMaterial];
 }
 
-/// v1.31: selected-tab highlight glass. iOS 26 feedback
-/// (2026-12-14): the highlight over the already-glass tab bar
-/// rendered far too frosted/washed-out vs native, whose
-/// highlight is nearly clear with saturated colours showing
-/// through. On iOS 26 use the CLEAR glass style (style 1 via
-/// +glassEffectWithStyle:, runtime lookup) with a much lighter
-/// tint and isInteractive, so colours pass through like
-/// native. iOS 27+ keeps the exact v1.30 regular-style values
-/// the user measured and accepted on 27.3 — do not change
-/// those without her device verdict.
-static BOOL CodaHighlightUsesClearGlass(void) {
-    // v1.31 liquidglass4 (user 2026-12-14, native vs plugin
-    // videos): at rest the selected background is MICRO-FROST
-    // (微毛玻璃) on every OS — never clear/liquid, never
-    // washed white. Native at-rest pill nearly melts into
-    // the bar, colours saturated but diffused; ours (27:
-    // white 22% + wash, 26: clear) read as a bright liquid
-    // capsule. Clear liquid glass is drag-only now.
-    return NO;
-}
+/// v1.31 liquidglass5: selected-tab highlight states.
+/// At rest 微毛玻璃 (fill only, no glass effect); drag
+/// 透亮液态玻璃 (regular UIGlassEffect). See below.
 static UIVisualEffect *CodaHighlightGlassEffect(BOOL dark) {
-    BOOL clear = CodaHighlightUsesClearGlass();
-    UIColor *tint = dark
-        ? [UIColor colorWithWhite:0.0 alpha:0.14]
-        : [UIColor colorWithWhite:1.0 alpha:0.07];
-    Class glassClass = NSClassFromString(@"UIGlassEffect");
-    if (glassClass) {
-        UIVisualEffect *effect = nil;
-        if (clear) {
-            SEL styleSel = NSSelectorFromString(@"glassEffectWithStyle:");
-            if ([glassClass respondsToSelector:styleSel]) {
-                // UIGlassEffectStyleClear = 1.
-                effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
-                    glassClass, styleSel, 1);
-            }
-        }
-        if (!effect) effect = [[glassClass alloc] init];
-        if ([effect isKindOfClass:[UIVisualEffect class]]) {
-            SEL tintSel = NSSelectorFromString(@"setTintColor:");
-            if ([effect respondsToSelector:tintSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(effect, tintSel, tint);
-            }
-            SEL interactiveSel = NSSelectorFromString(@"setInteractive:");
-            if (clear && [effect respondsToSelector:interactiveSel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(
-                    effect, interactiveSel, YES);
-            }
-            return effect;
-        }
-    }
-    return [UIBlurEffect effectWithStyle:
-        UIBlurEffectStyleSystemThinMaterial];
+    // v1.31 liquidglass5 (user device verdict 2026-12-14 on
+    // liquidglass4: "静止还是液态玻璃背景，长按变毛玻璃了" —
+    // states perceived INVERTED). Code audit: lift/settle/
+    // appearance writers all applied the intended state, no
+    // swap bug. The styles themselves render opposite to
+    // their names in this double-glass stack: REGULAR
+    // UIGlassEffect is Apple's liquid glass (bright defined
+    // capsule, refractive rim) whatever the tint — lowering
+    // tint 22%->7% changed nothing she could see. CLEAR
+    // style stacked over the tab glass renders milky-white
+    // frosted, washing the icon out. Native at rest is
+    // neither: the pill nearly melts into the bar, a slight
+    // brightening with colours diffused by the bar's own
+    // glass. So at rest there is NO second glass effect at
+    // all — just the translucent fill below over the tab
+    // glass (微毛玻璃). Liquid glass is drag-only, and the
+    // drag uses REGULAR style (see drag effect below).
+    (void)dark;
+    return nil;
 }
-/// Wash paired with CodaHighlightGlassEffect (same OS gating:
-/// iOS 26 much lighter, iOS 27+ exact v1.30 values).
+/// At-rest fill paired with CodaHighlightGlassEffect: slight
+/// white brightening, colours from the page diffused by the
+/// tab glass underneath. Same on iOS 26/27 (no second blur,
+/// so no too-frosted/washed regression on 26).
 static UIColor *CodaHighlightWashColor(BOOL dark) {
-    BOOL clear = CodaHighlightUsesClearGlass();
-    (void)clear;
     return dark
-        ? [UIColor colorWithWhite:0.0 alpha:0.05]
-        : [UIColor colorWithWhite:0.0 alpha:0.02];
+        ? [UIColor colorWithWhite:1.0 alpha:0.13]
+        : [UIColor colorWithWhite:1.0 alpha:0.25];
+}
+/// Soft at-rest rim: native rest pill has no defined bright
+/// edge. Separator colour read as a drawn capsule outline.
+static UIColor *CodaHighlightRestBorderColor(BOOL dark) {
+    return dark
+        ? [UIColor colorWithWhite:1.0 alpha:0.18]
+        : [UIColor colorWithWhite:1.0 alpha:0.35];
 }
 
-/// v1.31 rework (user video 2026-12-14: dragged pill was a
-/// long flat washed-teal rubber band, icons smeared). While
-/// press-dragging, the pill uses CLEAR glass on every OS —
-/// like native, whose dragged pill is clear liquid glass with
-/// saturated colours through it and a chromatic rim. At rest
-/// iOS 27+ keeps the exact v1.30 regular glass and iOS 26
-/// keeps its clear-glass fix (CodaHighlightGlassEffect).
+/// v1.31 liquidglass5: while press-dragging, the pill is
+/// 透亮液态玻璃 like native — REGULAR UIGlassEffect style
+/// (the refractive liquid glass), interactive, near-no tint.
+/// CLEAR style (liquidglass3/4) rendered milky frosted over
+/// the tab glass on device and washed the icon out; regular
+/// is the style that reads liquid. At rest: no glass effect,
+/// translucent fill only (CodaHighlightGlassEffect).
 static UIVisualEffect *CodaHighlightDragGlassEffect(BOOL dark) {
     UIColor *tint = dark
-        ? [UIColor colorWithWhite:0.0 alpha:0.10]
-        : [UIColor colorWithWhite:1.0 alpha:0.05];
+        ? [UIColor colorWithWhite:0.0 alpha:0.08]
+        : [UIColor colorWithWhite:1.0 alpha:0.04];
     Class glassClass = NSClassFromString(@"UIGlassEffect");
     if (glassClass) {
         UIVisualEffect *effect = nil;
         SEL styleSel = NSSelectorFromString(@"glassEffectWithStyle:");
         if ([glassClass respondsToSelector:styleSel]) {
-            // UIGlassEffectStyleClear = 1.
+            // UIGlassEffectStyleRegular = 0 (liquid glass).
             effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
-                glassClass, styleSel, 1);
+                glassClass, styleSel, 0);
         }
         if (!effect) effect = [[glassClass alloc] init];
         if ([effect isKindOfClass:[UIVisualEffect class]]) {
@@ -8941,6 +8919,8 @@ static void collectAccessibleElementsInView(UIView *view,
     highlight.effect = CodaHighlightGlassEffect(NO);
     highlight.contentView.backgroundColor =
         CodaHighlightWashColor(NO);
+    highlight.layer.borderColor =
+        CodaHighlightRestBorderColor(NO).CGColor;
     highlight.userInteractionEnabled = NO;
     [tabGlass.contentView addSubview:highlight];
     self.drawnTabHighlight = highlight;
@@ -9184,7 +9164,8 @@ static void collectAccessibleElementsInView(UIView *view,
     self.drawnCapsule.layer.borderColor = border;
     self.drawnPill.layer.borderColor = border;
     if (!self.drawnTabDragLifted)
-        self.drawnTabHighlight.layer.borderColor = border;
+        self.drawnTabHighlight.layer.borderColor =
+            CodaHighlightRestBorderColor(dark).CGColor;
     // Selected highlight frosted glass: dark-tinted glass over
     // dark pages, light-tinted glass over light pages, with a
     // whisper of wash in the content view so the button shape
@@ -9192,16 +9173,22 @@ static void collectAccessibleElementsInView(UIView *view,
     // effect instance per appearance flip — never tint the
     // shared cached glass effect.
     if (self.drawnTabDragLifted) {
-        // Mid press-drag: stay on clear drag glass; the settle
-        // restores the at-rest effect for the new appearance.
+        // Mid press-drag: stay on liquid drag glass; the settle
+        // restores the at-rest fill for the new appearance.
         self.drawnTabHighlight.effect =
             CodaHighlightDragGlassEffect(dark);
         self.drawnTabHighlight.contentView.backgroundColor =
             [UIColor clearColor];
+        [self diagLog:@"FG DRAWN highlight drag style=regular "
+            "tint=%@ wash=clear dark=%d src=appearance",
+            dark ? @"black0.08" : @"white0.04", (int)dark];
     } else {
         self.drawnTabHighlight.effect = CodaHighlightGlassEffect(dark);
         self.drawnTabHighlight.contentView.backgroundColor =
             CodaHighlightWashColor(dark);
+        [self diagLog:@"FG DRAWN highlight rest style=none-fill "
+            "tint=none wash=%@ dark=%d src=appearance",
+            dark ? @"white0.13" : @"white0.25", (int)dark];
     }
     [self drawnRefreshTabSelection];
     [self diagLog:@"FG DRAWN appearance %@ %@",
@@ -10660,11 +10647,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     CGRect target = CGRectMake(center.x - dragSize.width / 2.0,
                                center.y - dragSize.height / 2.0,
                                dragSize.width, dragSize.height);
+    [self diagLog:@"FG DRAWN highlight drag style=regular "
+        "tint=%@ wash=clear dark=%d src=lift",
+        dark ? @"black0.08" : @"white0.04", (int)dark];
     [UIView animateWithDuration:0.18 delay:0
         options:UIViewAnimationOptionCurveEaseOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
-            // Crossfade micro-frost -> clear liquid glass
+            // Crossfade micro-frost fill -> liquid glass
             // together with the grow; no pop.
             self.drawnTabHighlight.effect =
                 CodaHighlightDragGlassEffect(dark);
@@ -10732,13 +10722,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                 CodaHighlightGlassEffect(dark);
             self.drawnTabHighlight.contentView.backgroundColor =
                 CodaHighlightWashColor(dark);
-            UITraitCollection *traits = [UITraitCollection
-                traitCollectionWithUserInterfaceStyle:
-                    self.drawnAppearanceStyle];
             self.drawnTabHighlight.layer.borderWidth = 0.5;
             self.drawnTabHighlight.layer.borderColor =
-                [[UIColor separatorColor]
-                    resolvedColorWithTraitCollection:traits].CGColor;
+                CodaHighlightRestBorderColor(dark).CGColor;
+            [self diagLog:@"FG DRAWN highlight rest style=none-fill "
+                "tint=none wash=%@ dark=%d src=settle",
+                dark ? @"white0.13" : @"white0.25", (int)dark];
             self.drawnTabDragLifted = NO;
             self.drawnTabDragSettling = NO;
             self.drawnTabDragging = NO;
