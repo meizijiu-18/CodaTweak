@@ -2251,6 +2251,19 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIScrollView *appearanceLastScroll;
 @property (nonatomic, assign) CGPoint appearanceLastOffset;
 @property (nonatomic, assign) CFAbsoluteTime appearanceLastResolveTime;
+// v1.31 page-change refresh (user report 2026-12-14,
+// iOS 27): the scroll-freeze build made page switches
+// change colour too slowly (0.4s sample throttle +
+// 0.8s sustain + freeze tail). Same-page scrolling
+// stays frozen, but a page change (new scroll view,
+// tab switch, push/pop appearance, modal exit,
+// foreground) opens this short window: sampling is
+// unthrottled, scroll-freeze and sustain are bypassed,
+// and the verdict applies at once.
+@property (nonatomic, assign) CFAbsoluteTime appearancePageRefreshUntil;
+@property (nonatomic, assign) NSInteger appearanceLastSelectedIndex;
+@property (nonatomic, assign) BOOL appearancePageIdentityKnown;
+@property (nonatomic, assign) CFAbsoluteTime appearancePageRefreshLastTrigger;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -2473,6 +2486,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)safariUpdateAppearance;
 - (void)drawnUpdateAppearance;
 - (void)appearanceResumeBurst;
+- (void)appearancePageChangeRefresh:(NSString *)reason;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
 // v1.26 (eighth pass, diagnostic only) forward declarations
@@ -8153,7 +8167,8 @@ static void collectAccessibleElementsInView(UIView *view,
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (self.appearanceSampleTime > 0 &&
         now - self.appearanceSampleTime < 0.4 &&
-        now >= self.appearanceResumeUntil) {
+        now >= self.appearanceResumeUntil &&
+        now >= self.appearancePageRefreshUntil) {
         if (outOK) *outOK = YES;
         return self.appearanceLuminance;
     }
@@ -8222,7 +8237,8 @@ static void collectAccessibleElementsInView(UIView *view,
     // Do not cache it, so the next burst phase re-samples
     // instead of the throttle replaying the black frame.
     if (result < 0.10 &&
-        now < self.appearanceResumeUntil) {
+        (now < self.appearanceResumeUntil ||
+         now < self.appearancePageRefreshUntil)) {
         if (outOK) *outOK = YES;
         return result;
     }
@@ -8282,7 +8298,11 @@ static void collectAccessibleElementsInView(UIView *view,
     if (!modalUp && self.appearanceModalFrozen) {
         self.appearanceModalFrozen = NO;
         self.appearanceSampleTime = 0;
-        [self diagLog:@"FG appearance modal-freeze end keep=%ld",
+        self.appearanceScrollFreezeUntil = 0;
+        self.appearancePageRefreshUntil =
+            CFAbsoluteTimeGetCurrent() + 0.6;
+        [self diagLog:@"FG appearance modal-freeze end keep=%ld "
+            "page-change refresh reason=modal-exit",
             (long)current];
     }
     // v1.32 test1 scroll freeze (see property note):
@@ -8294,6 +8314,34 @@ static void collectAccessibleElementsInView(UIView *view,
     {
         CFAbsoluteTime nowF = CFAbsoluteTimeGetCurrent();
         BOOL resumingF = nowF < self.appearanceResumeUntil;
+        // Page change = new scroll-view identity or tab
+        // switch since the last resolve. That refreshes
+        // detection immediately (user: same-page scroll
+        // must not change colour, changing page must
+        // refresh at once); same-scroll scrolling below
+        // stays frozen exactly as before.
+        NSInteger selectedF = tabs ? tabs.selectedIndex : -1;
+        BOOL pageChanged = self.appearancePageIdentityKnown &&
+            ((scroll != nil && self.appearanceLastScroll != nil &&
+              scroll != self.appearanceLastScroll) ||
+             (selectedF >= 0 &&
+              selectedF != self.appearanceLastSelectedIndex));
+        if (selectedF >= 0)
+            self.appearanceLastSelectedIndex = selectedF;
+        if (scroll != nil || selectedF >= 0)
+            self.appearancePageIdentityKnown = YES;
+        if (pageChanged) {
+            self.appearancePageRefreshUntil = nowF + 0.6;
+            self.appearanceScrollFreezeUntil = 0;
+            self.appearanceSampleTime = 0;
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            [self diagLog:@"FG appearance page-change refresh "
+                "reason=identity sel=%ld scroll=%p keep=%ld",
+                (long)selectedF, scroll, (long)current];
+        }
+        BOOL pageRefreshingF =
+            nowF < self.appearancePageRefreshUntil;
         BOOL sameScroll = scroll != nil &&
             scroll == self.appearanceLastScroll;
         BOOL offsetMoving = sameScroll &&
@@ -8315,11 +8363,11 @@ static void collectAccessibleElementsInView(UIView *view,
             self.appearanceLastOffset = scroll.contentOffset;
         }
         self.appearanceLastResolveTime = nowF;
-        if (scrolling && !resumingF &&
+        if (scrolling && !resumingF && !pageRefreshingF &&
             current != UIUserInterfaceStyleUnspecified) {
             self.appearanceScrollFreezeUntil = nowF + 1.2;
         }
-        if (!resumingF &&
+        if (!resumingF && !pageRefreshingF &&
             current != UIUserInterfaceStyleUnspecified &&
             nowF < self.appearanceScrollFreezeUntil) {
             if (!self.appearanceScrollFrozen) {
@@ -8348,6 +8396,9 @@ static void collectAccessibleElementsInView(UIView *view,
     CGFloat lum = [self pageLuminanceSampled:&sampled];
     BOOL resuming =
         CFAbsoluteTimeGetCurrent() < self.appearanceResumeUntil;
+    BOOL pageRefreshing =
+        CFAbsoluteTimeGetCurrent() <
+            self.appearancePageRefreshUntil;
     // liquidglass20: black/unrendered samples must never
     // flip the verdict. During resume the window can
     // render black before its first real frame
@@ -8360,7 +8411,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // counts as dark.
     BOOL blackIgnored = NO;
     if (sampled && lum < 0.10 &&
-        (resuming || !window || window.hidden ||
+        (resuming || pageRefreshing || !window || window.hidden ||
          tabs.presentedViewController != nil)) {
         sampled = NO;
         blackIgnored = YES;
@@ -8379,7 +8430,7 @@ static void collectAccessibleElementsInView(UIView *view,
         verdict = UIUserInterfaceStyleDark; src = @"lum";
     } else if (!sampled &&
                current != UIUserInterfaceStyleUnspecified &&
-               (resuming || blackIgnored)) {
+               (resuming || pageRefreshing || blackIgnored)) {
         // Resume with no sample yet (window not rendered):
         // keep the preserved verdict, never flip to the
         // trait/system default for the first frames.
@@ -8415,8 +8466,16 @@ static void collectAccessibleElementsInView(UIView *view,
             sampled ? lum : -1.0, src, (long)winStyle,
             (long)scrollStyle, (long)accStyle, (long)tabStyle];
     }
-    if (resuming || current == UIUserInterfaceStyleUnspecified ||
+    if (resuming || pageRefreshing ||
+        current == UIUserInterfaceStyleUnspecified ||
         verdict == current) {
+        if (pageRefreshing && verdict != current &&
+            verdict != UIUserInterfaceStyleUnspecified) {
+            [self diagLog:@"FG appearance page-change flip "
+                "%ld->%ld lum=%.2f src=%@ immediate",
+                (long)current, (long)verdict,
+                sampled ? lum : -1.0, src];
+        }
         self.appearancePendingStyle =
             UIUserInterfaceStyleUnspecified;
         return verdict == UIUserInterfaceStyleUnspecified
@@ -8495,6 +8554,51 @@ static void collectAccessibleElementsInView(UIView *view,
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf) [strongSelf appearanceResumeSample:@"0.5"];
     });
+}
+
+/// Page-change appearance refresh: open the immediate
+/// window and re-sample now / +0.15 / +0.35s (push/pop
+/// transitions render the new page over ~0.35s, so the
+/// later phases read the settled page; each phase is
+/// unthrottled and bypasses freeze + sustain in the
+/// resolver). While a modal is up the phases skip, so
+/// Now Playing's own colour is never sampled; modal
+/// exit re-opens the window in the resolver.
+- (void)appearancePageChangeRefresh:(NSString *)reason {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // Coalesce: one push fires willAppear on several
+    // nested controllers; one burst covers them all.
+    if (now - self.appearancePageRefreshLastTrigger < 0.12 &&
+        now < self.appearancePageRefreshUntil) return;
+    self.appearancePageRefreshLastTrigger = now;
+    self.appearancePageRefreshUntil = now + 0.6;
+    self.appearanceScrollFreezeUntil = 0;
+    self.appearancePendingStyle = UIUserInterfaceStyleUnspecified;
+    [self diagLog:@"FG appearance page-change refresh reason=%@",
+        reason ?: @"-"];
+    __weak typeof(self) weakSelf = self;
+    void (^phase)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UITabBarController *tabs = strongSelf.tabBarController;
+        if (tabs.presentedViewController != nil ||
+            tabs.selectedViewController.presentedViewController != nil)
+            return;
+        strongSelf.appearanceSampleTime = 0;
+        NSString *style = [strongSelf readStyle];
+        if ([style isEqualToString:kStyleScrollCollapse]) {
+            [strongSelf drawnUpdateAppearance];
+        } else if ([style isEqualToString:kStyleSafari]) {
+            [strongSelf safariUpdateAppearance];
+        }
+    };
+    phase();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.15 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), phase);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.35 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), phase);
 }
 
 #pragma mark - Safari appearance mirroring
@@ -12262,6 +12366,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // implementation — this call is NOT recursion at runtime.
     [self codaTweak_viewWillAppear:animated];
     [[CodaTweakManager sharedManager] nowPlayingDismissalWillBeginFromViewController:self];
+    // Page change (push/pop/tab): refresh bar colour
+    // detection immediately, not after freeze+sustain.
+    // A modal appearing itself is skipped by the
+    // manager's modal guard in each burst phase.
+    if (self.presentingViewController == nil) {
+        [[CodaTweakManager sharedManager]
+            appearancePageChangeRefresh:@"will-appear"];
+    }
 }
 
 /// TRACE BUILD: log the presentation, then call the original (which
@@ -12299,6 +12411,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (old != selectedIndex) {
         [[CodaTweakManager sharedManager] diagLog:@"TRACE tabs selectedIndex %ld->%ld",
             (long)old, (long)selectedIndex];
+        [[CodaTweakManager sharedManager]
+            appearancePageChangeRefresh:@"tab-switch"];
     }
 }
 
