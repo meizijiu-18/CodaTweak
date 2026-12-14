@@ -2214,6 +2214,13 @@ static NSString *CodaShortClassName(Class cls) {
 // appearance for the Safari host, same any-Dark-wins rule as
 // the drawn bar. Unspecified until first resolve.
 @property (nonatomic, assign) UIUserInterfaceStyle safariAppearanceStyle;
+// v1.32 test (user 2026-12-15): ONE shared verdict, the
+// Safari player colour logic. Safari side buttons +
+// capsule and every scroll-collapse element (expanded
+// player, bottom tab bar, collapsed capsule + pill)
+// wear this single verdict; no element resolves or
+// flips independently while scrolling.
+@property (nonatomic, assign) UIUserInterfaceStyle sharedAppearanceStyle;
 // v1.31 liquidglass18: page-luminance appearance verdict
 // shared by drawn + Safari hosts (dark-mode light pages).
 @property (nonatomic, assign) CGFloat appearanceLuminance;
@@ -2493,6 +2500,9 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)drawnRefreshZOrder;
 - (void)safariUpdateAppearance;
 - (void)drawnUpdateAppearance;
+- (void)updateSharedBarAppearance;
+- (void)applySafariAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
+- (void)applyDrawnAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
 - (void)appearanceResumeBurst;
 - (void)appearancePageChangeRefresh:(NSString *)reason;
 - (void)cancelDismissalShrinkForInteraction:(NSString *)reason;
@@ -8973,7 +8983,10 @@ static void collectAccessibleElementsInView(UIView *view,
 /// Page-side sources: current tab's main scroll view, the
 /// located native accessory, the native tab bar.
 - (UIUserInterfaceStyle)safariResolveAppearanceStyle:(NSString **)outDetail {
-    return [self resolvePageAppearanceCurrent:self.safariAppearanceStyle
+    UIUserInterfaceStyle current = self.sharedAppearanceStyle !=
+        UIUserInterfaceStyleUnspecified ? self.sharedAppearanceStyle
+        : self.safariAppearanceStyle;
+    return [self resolvePageAppearanceCurrent:current
         scroll:[self mainScrollViewForSelectedTab]
         accessory:self.accessoryView detail:outDetail];
 }
@@ -9005,11 +9018,39 @@ static void collectAccessibleElementsInView(UIView *view,
     if (![self isPortraitInterface]) return;
     if (!self.barHost || self.drawnActive) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    [self updateSharedBarAppearance];
+}
+
+/// Single shared verdict (Safari player logic) applied to
+/// every bar element atomically: Safari side buttons +
+/// capsule player, drawn expanded player + bottom tab
+/// bar + collapsed capsule/pill. Resolved once here;
+/// no element re-resolves on its own path/timing, so
+/// same-page scrolling cannot flip one element while
+/// another holds (iOS 26 side-button report), and a
+/// page change flips all together immediately.
+- (void)updateSharedBarAppearance {
+    if (![self isPortraitInterface]) return;
     NSString *detail = nil;
     UIUserInterfaceStyle style =
         [self safariResolveAppearanceStyle:&detail];
-    if (style == self.safariAppearanceStyle &&
-        self.barHost.overrideUserInterfaceStyle == style) return;
+    BOOL changed = style != self.sharedAppearanceStyle;
+    self.sharedAppearanceStyle = style;
+    self.safariAppearanceStyle = style;
+    self.drawnAppearanceStyle = style;
+    if (self.barHost && !self.drawnActive &&
+        [[self readStyle] isEqualToString:kStyleSafari])
+        [self applySafariAppearanceStyle:style detail:detail];
+    if (self.drawnHost)
+        [self applyDrawnAppearanceStyle:style detail:detail];
+    if (changed)
+        [self diagLog:@"FG appearance shared-safari-player "
+            "verdict=%ld %@", (long)style, detail ?: @""];
+}
+
+- (void)applySafariAppearanceStyle:(UIUserInterfaceStyle)style
+                            detail:(NSString *)detail {
+    BOOL changed = self.barHost.overrideUserInterfaceStyle != style;
     self.safariAppearanceStyle = style;
     self.barHost.overrideUserInterfaceStyle = style;
     BOOL dark = (style == UIUserInterfaceStyleDark);
@@ -9032,8 +9073,9 @@ static void collectAccessibleElementsInView(UIView *view,
         resolvedColorWithTraitCollection:traits].CGColor;
     [self safariRefreshGlassBordersInView:self.barRow border:border];
     [self refreshTabButtons];
-    [self diagLog:@"FG SAFARI appearance %@ %@",
-        dark ? @"dark" : @"light", detail ?: @""];
+    if (changed)
+        [self diagLog:@"FG SAFARI appearance %@ %@",
+            dark ? @"dark" : @"light", detail ?: @""];
 }
 
 #pragma mark - Tab button highlight
@@ -9051,7 +9093,9 @@ static void collectAccessibleElementsInView(UIView *view,
     // style (white on dark page, dark grey on light page
     // even in system dark).
     UIColor *unselected =
-        self.safariAppearanceStyle == UIUserInterfaceStyleDark
+        (self.sharedAppearanceStyle != UIUserInterfaceStyleUnspecified
+            ? self.sharedAppearanceStyle
+            : self.safariAppearanceStyle) == UIUserInterfaceStyleDark
         ? [UIColor whiteColor]
         : [UIColor colorWithWhite:0.0 alpha:0.55];
     self.homeButton.tintColor =
@@ -10413,9 +10457,9 @@ static void collectAccessibleElementsInView(UIView *view,
     /// otherwise light. Safari style is untouched (separate host,
     /// no override applied there).
 - (UIUserInterfaceStyle)drawnResolveAppearanceStyle:(NSString **)outDetail {
-    return [self resolvePageAppearanceCurrent:self.drawnAppearanceStyle
-        scroll:self.drawnScrollView
-        accessory:self.drawnHiddenAccessory detail:outDetail];
+    // Bound to the Safari player logic: same inputs, same
+    // shared current verdict — never a drawn-only resolve.
+    return [self safariResolveAppearanceStyle:outDetail];
 }
 
 /// Apply the resolved style to the drawn host (glass + dynamic
@@ -10426,19 +10470,20 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)drawnUpdateAppearance {
     if (![self isPortraitInterface]) return;
     if (!self.drawnHost) return;
-    NSString *detail = nil;
-    UIUserInterfaceStyle style =
-        [self drawnResolveAppearanceStyle:&detail];
-    if (style == self.drawnAppearanceStyle &&
-        self.drawnHost.overrideUserInterfaceStyle == style) return;
+    [self updateSharedBarAppearance];
+}
+
+- (void)applyDrawnAppearanceStyle:(UIUserInterfaceStyle)style
+                           detail:(NSString *)detail {
+    BOOL changed = self.drawnHost.overrideUserInterfaceStyle != style;
     self.drawnAppearanceStyle = style;
     self.drawnHost.overrideUserInterfaceStyle = style;
     BOOL dark = (style == UIUserInterfaceStyleDark);
     UIColor *primary = dark ? [UIColor whiteColor]
-                            : [UIColor labelColor];
+                            : [UIColor blackColor];
     UIColor *secondary = dark ?
         [UIColor colorWithWhite:1.0 alpha:0.65] :
-        [UIColor secondaryLabelColor];
+        [UIColor colorWithWhite:0.0 alpha:0.55];
     self.drawnExpandedTitle.textColor = primary;
     self.drawnPillTitle.textColor = primary;
     self.drawnExpandedSubtitle.textColor = secondary;
@@ -10465,7 +10510,10 @@ static void collectAccessibleElementsInView(UIView *view,
     // reads clearly in both appearances (native look). Fresh
     // effect instance per appearance flip — never tint the
     // shared cached glass effect.
-    if (self.drawnTabDragLifted) {
+    if (!changed) {
+        // Same shared verdict: foregrounds/borders above
+        // re-asserted, highlight state untouched.
+    } else if (self.drawnTabDragLifted) {
         // Mid press-drag: stay 超透明 rim-only; the settle
         // restores the at-rest frost for the new appearance.
         self.drawnTabHighlight.effect = nil;
@@ -10490,8 +10538,9 @@ static void collectAccessibleElementsInView(UIView *view,
             dark ? @"white0.01" : @"black0.01", (int)dark];
     }
     [self drawnRefreshTabSelection];
-    [self diagLog:@"FG DRAWN appearance %@ %@",
-        dark ? @"dark" : @"light", detail ?: @""];
+    if (changed)
+        [self diagLog:@"FG DRAWN appearance %@ %@",
+            dark ? @"dark" : @"light", detail ?: @""];
 }
 
 /// Selected-tab highlight + capsule icon. Selected is Coda red
@@ -10513,7 +10562,10 @@ static void collectAccessibleElementsInView(UIView *view,
     // 2026-12-14: secondary grey was visibly wrong). The drawn
     // host's overrideUserInterfaceStyle makes labelColor
     // resolve for the page appearance in both modes.
-    UIColor *grey = [UIColor labelColor];
+    UIColor *grey = (self.sharedAppearanceStyle !=
+        UIUserInterfaceStyleUnspecified ? self.sharedAppearanceStyle
+        : self.drawnAppearanceStyle) == UIUserInterfaceStyleDark
+        ? [UIColor whiteColor] : [UIColor blackColor];
     for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
         // v1.31: while press-dragging, the drag owns the live
         // red tint (nearest tab under the pill).
