@@ -2238,6 +2238,20 @@ static NSString *CodaShortClassName(Class cls) {
 // refreshNowPlaying).
 @property (nonatomic, assign) BOOL playPauseShowsPlaying;
 @property (nonatomic, assign) BOOL hasOptimisticPlayPause;
+// v1.31 liquidglass21: loading-spinner play state (user request
+// 2026-12-14). Tap-to-play on a slow-loading song used to flip
+// to the pause icon optimistically, then the sync reverted it
+// to play while still buffering. Now tap-to-play (and swipe /
+// prev / next into a new track) enters a loading state: a
+// spinner replaces the icon on all three play buttons (Safari
+// capsule + drawn expanded + drawn pill, shared state) until
+// real playback is detected (rate > 0 AND elapsed advancing),
+// however long that takes. Tapping during loading pauses
+// directly and cancels the spinner.
+@property (nonatomic, assign) BOOL playLoading;
+@property (nonatomic, strong) NSDate *playLoadingSince;
+@property (nonatomic, assign) double playSyncLastElapsed;
+@property (nonatomic, strong) NSTimer *playLoadingPollTimer;
 @property (nonatomic, strong) NSDate *optimisticPlayPauseTime;
 @property (nonatomic, copy) NSString *lastTrackTitle;
 // v10: last known interface orientation (portrait-only rule).
@@ -2414,6 +2428,12 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)teardownDrawnStyleWithReason:(NSString *)reason;
 - (void)drawnForegroundReturn;
 - (void)refreshDrawnNowPlaying;
+- (void)applyPlayButtonState;
+- (void)setPlayLoading:(BOOL)loading reason:(NSString *)reason;
+- (void)notePlaybackSyncRatePlaying:(BOOL)ratePlaying
+                            playing:(BOOL)playing
+                            elapsed:(NSNumber *)elapsedNum
+                       titleChanged:(BOOL)titleChanged;
 - (void)drawnHideAccessoryWithTabs:(UITabBarController *)tabs;
 - (void)drawnRefreshZOrder;
 - (void)safariUpdateAppearance;
@@ -6475,6 +6495,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self.slideNext = left;
     self.slidePending = YES;
     self.slidePendingSince = [NSDate date];
+    // New track may load slowly: spinner until it really plays.
+    self.playPauseShowsPlaying = YES;
+    [self setPlayLoading:YES reason:left ? @"swipe-next" : @"swipe-prev"];
     // Poll early for the new metadata: the info-center title often
     // lags the track change, and the 0.5s post-action refresh / 1s
     // timer would fire the slide late. These one-shot checks are
@@ -6510,31 +6533,175 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [self refreshTabButtons];
 }
 
-- (void)playPauseTapped:(id)sender {
-    // v1.27 optimistic play/pause: flip the icon SYNCHRONOUSLY on
-    // the main thread (UIControl actions are main-thread, and no
-    // dispatch_async here — deferring it would defeat "instant").
-    // The old code left the icon to the 1s timer / 0.5s refresh,
-    // and the rate-based sync lags the toggle, so the button visibly
-    // stayed on "play" after being pressed. The sync in
-    // refreshNowPlaying is the source of truth and reconciles on
-    // the next tick (see there).
-    BOOL nextPlaying = !self.playPauseShowsPlaying;
-    self.playPauseShowsPlaying = nextPlaying;
-    self.hasOptimisticPlayPause = YES;
-    self.optimisticPlayPauseTime = [NSDate date];
-    [self setPlayPauseButtonPlaying:nextPlaying];
-    [self performPlayerAction:0]; // toggle play/pause
+/// Spinner overlay for a play button while loading: a medium
+/// activity indicator centred where the icon sits, coloured
+/// with the button tint (appearance-aware via the same tint
+/// updates that colour the icon). The button stays tappable —
+/// tapping during loading pauses (user requirement).
+- (UIActivityIndicatorView *)playSpinnerForButton:(UIButton *)button {
+    if (!button) return nil;
+    for (UIView *sub in button.subviews) {
+        if ([sub isKindOfClass:[UIActivityIndicatorView class]])
+            return (UIActivityIndicatorView *)sub;
+    }
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.hidesWhenStopped = YES;
+    spinner.userInteractionEnabled = NO;
+    spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [button addSubview:spinner];
+    [NSLayoutConstraint activateConstraints:@[
+        [spinner.centerXAnchor constraintEqualToAnchor:button.centerXAnchor],
+        [spinner.centerYAnchor constraintEqualToAnchor:button.centerYAnchor],
+    ]];
+    return spinner;
 }
 
-/// Set the play/pause button icon for the given state (YES = playing,
-/// pause icon). Synchronous, main thread only — called from the tap
-/// handler and from refreshNowPlaying, both main-thread.
+/// Render the shared play state on all three buttons (Safari
+/// capsule, drawn expanded, drawn pill): loading = spinner,
+/// no icon; playing = pause icon; paused = play icon.
+- (void)applyPlayButtonState {
+    NSArray<UIButton *> *buttons = @[
+        self.playPauseButton ?: (UIButton *)[NSNull null],
+        self.drawnExpandedPlayButton ?: (UIButton *)[NSNull null],
+        self.drawnPillPlayButton ?: (UIButton *)[NSNull null]];
+    for (id obj in buttons) {
+        if (![obj isKindOfClass:[UIButton class]]) continue;
+        UIButton *button = obj;
+        UIActivityIndicatorView *spinner = [self playSpinnerForButton:button];
+        if (self.playLoading) {
+            [button setImage:nil forState:UIControlStateNormal];
+            spinner.color = button.tintColor;
+            [spinner startAnimating];
+        } else {
+            [spinner stopAnimating];
+            BOOL drawn = (button != self.playPauseButton);
+            NSString *symbol = self.playPauseShowsPlaying
+                ? @"pause.fill" : @"play.fill";
+            UIImage *image = [UIImage systemImageNamed:symbol];
+            if (drawn) {
+                UIImageSymbolConfiguration *config =
+                    [UIImageSymbolConfiguration
+                        configurationWithPointSize:20.0
+                                            weight:UIImageSymbolWeightRegular];
+                image = [image imageByApplyingSymbolConfiguration:config];
+            }
+            [button setImage:image forState:UIControlStateNormal];
+        }
+    }
+}
+
+/// Enter/leave the loading state. Entering starts a 0.25s poll
+/// so the spinner hands over to the pause icon promptly once
+/// playback really starts; leaving stops it. No timeout: a
+/// slow song keeps the spinner until it plays or the user
+/// taps to pause (user requirement).
+- (void)setPlayLoading:(BOOL)loading reason:(NSString *)reason {
+    if (self.playLoading == loading) { [self applyPlayButtonState]; return; }
+    self.playLoading = loading;
+    self.playLoadingSince = loading ? [NSDate date] : nil;
+    [self diagLog:@"FG play-state %@ reason=%@",
+        loading ? @"loading" : @"loading-end", reason];
+    [self.playLoadingPollTimer invalidate];
+    self.playLoadingPollTimer = nil;
+    if (loading) {
+        self.playLoadingPollTimer = [NSTimer
+            scheduledTimerWithTimeInterval:0.25
+                                    target:self
+                                  selector:@selector(playLoadingPollTick)
+                                  userInfo:nil
+                                   repeats:YES];
+    }
+    [self applyPlayButtonState];
+}
+
+- (void)playLoadingPollTick {
+    if (!self.playLoading) {
+        [self.playLoadingPollTimer invalidate];
+        self.playLoadingPollTimer = nil;
+        return;
+    }
+    [self refreshNowPlaying];
+    if (self.drawnActive) [self refreshDrawnNowPlaying];
+}
+
+/// Shared sync verdict from refreshNowPlaying /
+/// refreshDrawnNowPlaying. While loading, only REAL playback
+/// (rate > 0 and elapsed advancing between syncs) ends the
+/// spinner — a not-yet-playing sync keeps it, never reverting
+/// to the play icon (the reported flip-flop). Outside loading
+/// the previous grace-window behaviour is unchanged.
+- (void)notePlaybackSyncRatePlaying:(BOOL)ratePlaying
+                            playing:(BOOL)playing
+                            elapsed:(NSNumber *)elapsedNum
+                       titleChanged:(BOOL)titleChanged {
+    double elapsed = elapsedNum ? [elapsedNum doubleValue] : -1;
+    BOOL elapsedAdvanced = NO;
+    if (elapsed >= 0) {
+        if (self.playSyncLastElapsed >= 0 &&
+            elapsed > self.playSyncLastElapsed + 0.02)
+            elapsedAdvanced = YES;
+        self.playSyncLastElapsed = elapsed;
+    }
+    if (self.playLoading) {
+        if (ratePlaying && elapsedAdvanced) {
+            NSTimeInterval waited = self.playLoadingSince ?
+                [[NSDate date] timeIntervalSinceDate:self.playLoadingSince] : 0;
+            [self diagLog:@"FG play-state playing detected waited=%.1fs", waited];
+            self.hasOptimisticPlayPause = NO;
+            self.playPauseShowsPlaying = YES;
+            [self setPlayLoading:NO reason:@"playing"];
+        }
+        // else: still loading — keep the spinner.
+        return;
+    }
+    BOOL graceActive = self.hasOptimisticPlayPause &&
+        self.optimisticPlayPauseTime &&
+        [[NSDate date] timeIntervalSinceDate:self.optimisticPlayPauseTime] < 1.5;
+    if (!graceActive || playing == self.playPauseShowsPlaying) {
+        self.hasOptimisticPlayPause = NO;
+        self.playPauseShowsPlaying = playing;
+        [self applyPlayButtonState];
+    }
+}
+
+/// One tap handler for all three play buttons.
+/// paused -> loading spinner + toggle; loading -> pause
+/// directly (play icon, spinner cancelled); playing -> pause.
+- (void)handlePlayPauseTapWithSource:(NSString *)source {
+    if (self.playLoading) {
+        [self diagLog:@"FG play-state tap-during-loading pause src=%@", source];
+        self.playPauseShowsPlaying = NO;
+        self.hasOptimisticPlayPause = YES;
+        self.optimisticPlayPauseTime = [NSDate date];
+        [self setPlayLoading:NO reason:@"tap-pause"];
+        [self performPlayerAction:0];
+        return;
+    }
+    if (self.playPauseShowsPlaying) {
+        self.playPauseShowsPlaying = NO;
+        self.hasOptimisticPlayPause = YES;
+        self.optimisticPlayPauseTime = [NSDate date];
+        [self applyPlayButtonState];
+        [self performPlayerAction:0];
+        return;
+    }
+    self.playPauseShowsPlaying = YES;
+    self.hasOptimisticPlayPause = YES;
+    self.optimisticPlayPauseTime = [NSDate date];
+    [self setPlayLoading:YES reason:source];
+    [self performPlayerAction:0];
+}
+
+- (void)playPauseTapped:(id)sender {
+    [self handlePlayPauseTapWithSource:@"safari-tap"];
+}
+
+/// Kept for existing callers: icon state now renders through
+/// applyPlayButtonState (spinner wins while loading).
 - (void)setPlayPauseButtonPlaying:(BOOL)playing {
-    if (!self.playPauseButton) return;
-    NSString *symbol = playing ? @"pause.fill" : @"play.fill";
-    [self.playPauseButton setImage:[UIImage systemImageNamed:symbol]
-                          forState:UIControlStateNormal];
+    self.playPauseShowsPlaying = playing;
+    [self applyPlayButtonState];
 }
 
 /// action: 0 = toggle play/pause, 1 = previous, 2 = next.
@@ -8389,15 +8556,11 @@ static void collectAccessibleElementsInView(UIView *view,
     // "pause" again once playback actually starts. After the window
     // the next sync applies the true state, so a failed toggle
     // self-corrects within ~2s.
-    BOOL graceActive = self.hasOptimisticPlayPause && self.optimisticPlayPauseTime &&
-        [[NSDate date] timeIntervalSinceDate:self.optimisticPlayPauseTime] < 1.5;
-    if (!graceActive || playing == self.playPauseShowsPlaying) {
-        self.hasOptimisticPlayPause = NO;
-        self.playPauseShowsPlaying = playing;
-        [self setPlayPauseButtonPlaying:playing];
-    }
-    // else: inside the grace window and the sync disagrees — keep
-    // the optimistic icon for this tick.
+    // liquidglass21: loading spinner / grace handled centrally.
+    [self notePlaybackSyncRatePlaying:ratePlaying
+                              playing:playing
+                              elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+                         titleChanged:trackChanged];
     [self safariUpdateAppearance];
     [self refreshTabButtons];
     [self refreshBarVisibility];
@@ -10904,16 +11067,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 }
 
 - (void)drawnSetPlayButtonsPlaying:(BOOL)playing {
-    NSString *symbol = playing ? @"pause.fill" : @"play.fill";
-    UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration configurationWithPointSize:20.0
-                                                        weight:UIImageSymbolWeightRegular];
-    UIImage *image = [[UIImage systemImageNamed:symbol]
-        imageByApplyingSymbolConfiguration:config];
-    [self.drawnExpandedPlayButton setImage:image
-                                  forState:UIControlStateNormal];
-    [self.drawnPillPlayButton setImage:image
-                              forState:UIControlStateNormal];
+    self.playPauseShowsPlaying = playing;
+    [self applyPlayButtonState];
 }
 
 /// Play/pause (either player): optimistic flip at once on both
@@ -10921,14 +11076,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// styles are exclusive), then the existing playback action.
 - (void)drawnPlayPauseTapped:(id)sender {
     if (![self drawnActionsAllowed]) return;
-    BOOL nextPlaying = !self.playPauseShowsPlaying;
-    [self diagLog:@"FG DRAWN playpause -> playing=%d", (int)nextPlaying];
-    self.playPauseShowsPlaying = nextPlaying;
-    self.hasOptimisticPlayPause = YES;
-    self.optimisticPlayPauseTime = [NSDate date];
-    [self drawnSetPlayButtonsPlaying:nextPlaying];
-    [self setPlayPauseButtonPlaying:nextPlaying];
-    [self performPlayerAction:0];
+    [self diagLog:@"FG DRAWN playpause loading=%d playing=%d",
+        (int)self.playLoading, (int)self.playPauseShowsPlaying];
+    [self handlePlayPauseTapWithSource:@"drawn-tap"];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -10944,6 +11094,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.slideNext = (action == 2);
     self.slidePending = YES;
     self.slidePendingSince = [NSDate date];
+    self.playPauseShowsPlaying = YES;
+    [self setPlayLoading:YES reason:action == 2 ? @"next" : @"prev"];
     [self performPlayerAction:action];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
@@ -11815,14 +11967,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         playing = gCodaSeenRealPlayback;
         gCodaLastRawTitle = [rawTitle copy];
     }
-    BOOL graceActive = self.hasOptimisticPlayPause && self.optimisticPlayPauseTime &&
-        [[NSDate date] timeIntervalSinceDate:self.optimisticPlayPauseTime] < 1.5;
-    if (!graceActive || playing == self.playPauseShowsPlaying) {
-        self.hasOptimisticPlayPause = NO;
-        self.playPauseShowsPlaying = playing;
-        [self drawnSetPlayButtonsPlaying:playing];
-        [self setPlayPauseButtonPlaying:playing];
-    }
+    [self notePlaybackSyncRatePlaying:ratePlaying
+                              playing:playing
+                              elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+                         titleChanged:trackChanged];
 }
 
 
