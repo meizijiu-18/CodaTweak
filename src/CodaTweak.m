@@ -1190,13 +1190,13 @@ static UIColor *CodaHighlightWashColor(BOOL dark) {
     // liquidglass13: white wash read 泛白 on device vs
     // native 浅深色浅毛玻璃 (screenshots 2026-12-14:
     // plugin rest pill ~RGB180, native ~RGB117 over the
-    // same backdrop). Light mode gets a grey/dark wash
-    // over the blur instead; dark mode a slightly
-    // stronger light-grey wash so the pill stays a
-    // readable grey frost over dark pages.
+    // same backdrop). black0.30 then overshot: video
+    // 2026-12-14 rest pill read solid mid-grey, user
+    // "浅深色还是太深了，改成和原版一致". Midway
+    // liquidglass14: black0.15 light / white0.10 dark.
     return dark
-        ? [UIColor colorWithWhite:1.0 alpha:0.14]
-        : [UIColor colorWithWhite:0.0 alpha:0.30];
+        ? [UIColor colorWithWhite:1.0 alpha:0.10]
+        : [UIColor colorWithWhite:0.0 alpha:0.15];
 }
 /// Drag body presence (liquidglass8): rim-only read 太
 /// 透明了没有液态玻璃的边缘效果 vs native lens in the
@@ -1212,9 +1212,10 @@ static UIColor *CodaHighlightDragBodyColor(BOOL dark) {
 static UIColor *CodaHighlightRestBorderColor(BOOL dark) {
     // liquidglass13: rim follows the grey wash — soft
     // dark edge in light mode, not a white outline.
+    // liquidglass14: softened with the wash (0.10->0.06).
     return dark
-        ? [UIColor colorWithWhite:1.0 alpha:0.16]
-        : [UIColor colorWithWhite:0.0 alpha:0.10];
+        ? [UIColor colorWithWhite:1.0 alpha:0.12]
+        : [UIColor colorWithWhite:0.0 alpha:0.06];
 }
 
 /// Press-hold/drag liquid glass (liquidglass7): NO effect
@@ -9361,6 +9362,7 @@ static void collectAccessibleElementsInView(UIView *view,
         // Mid press-drag: stay 超透明 rim-only; the settle
         // restores the at-rest frost for the new appearance.
         self.drawnTabHighlight.effect = nil;
+        self.drawnTabHighlightFrost.hidden = YES;
         self.drawnTabHighlightFrost.alpha = 0.0;
         self.drawnTabHighlight.contentView.backgroundColor =
             CodaHighlightDragBodyColor(dark);
@@ -9370,6 +9372,7 @@ static void collectAccessibleElementsInView(UIView *view,
             dark ? @"black0.03" : @"white0.04", (int)dark];
     } else {
         self.drawnTabHighlight.effect = nil;
+        self.drawnTabHighlightFrost.hidden = NO;
         self.drawnTabHighlightFrost.alpha =
             kCodaHighlightRestFrostAlpha;
         self.drawnTabHighlight.contentView.backgroundColor =
@@ -9377,7 +9380,7 @@ static void collectAccessibleElementsInView(UIView *view,
         [self diagLog:@"FG DRAWN highlight rest "
             "style=ultrathin-blur-072 wash=%@ dark=%d "
             "src=appearance",
-            dark ? @"white0.14" : @"black0.30", (int)dark];
+            dark ? @"white0.10" : @"black0.15", (int)dark];
     }
     [self drawnRefreshTabSelection];
     [self diagLog:@"FG DRAWN appearance %@ %@",
@@ -10981,26 +10984,33 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         "style=liquid-lens-band noshadow mag=1.08 body=%@ dark=%d src=%@",
         dark ? @"black0.03" : @"white0.04",
         (int)dark, source];
-    // Crossfade shallow frost -> super-transparent liquid:
-    // frost blur alpha to 0, no tint/wash, gloss haze off
-    // (0.12 whisper of edge light only), bright refraction
-    // rim. Clear UIGlassEffect in this stack still added
-    // blur/milk over the icons (liquidglass6 verdict), so
-    // the drag pill body is effect=nil — maximum
-    // transparency, icons/text above it stay sharp. The
-    // jelly spring owns the frame (lift bounce included).
-    [UIView animateWithDuration:0.18 delay:0
-        options:UIViewAnimationOptionCurveEaseOut |
-                UIViewAnimationOptionBeginFromCurrentState
-        animations:^{
-            self.drawnTabHighlight.effect = nil;
-            self.drawnTabHighlightFrost.alpha = 0.0;
-            self.drawnTabHighlight.contentView.backgroundColor =
-                CodaHighlightDragBodyColor(dark);
-            self.drawnTabHighlight.layer.borderWidth = 1.5;
-            self.drawnTabHighlight.layer.borderColor =
-                [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
-        } completion:nil];
+    // liquidglass14: frost OFF INSTANTLY, no crossfade.
+    // The frost is a UIVisualEffectView backdrop; animating
+    // its alpha (liquidglass7-13, 0.18s) left the backdrop
+    // presentation layer rendering a grey capsule at the
+    // origin while the lens pill dragged away — user
+    // video 2026-12-14 "拖动还是有一块阴影在缓缓移出
+    // 来", still present after drop-shadow removal (12)
+    // and Custom buttons (13). Hidden + alpha 0 + all
+    // animations removed in the same frame as lift, so
+    // exactly ONE pill can render during drag. Body and
+    // border also switch instantly; only the jelly lift
+    // spring animates size/edge-layer opacity.
+    [self.drawnTabHighlightFrost.layer removeAllAnimations];
+    [self.drawnTabHighlight.contentView.layer
+        removeAllAnimations];
+    self.drawnTabHighlight.effect = nil;
+    self.drawnTabHighlightFrost.hidden = YES;
+    self.drawnTabHighlightFrost.alpha = 0.0;
+    self.drawnTabHighlight.contentView.backgroundColor =
+        CodaHighlightDragBodyColor(dark);
+    self.drawnTabHighlight.layer.borderWidth = 1.5;
+    self.drawnTabHighlight.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
+    [self diagLog:@"FG DRAWN highlight lift frost=hidden "
+        "alpha=0 sublayers=%lu src=%@",
+        (unsigned long)self.drawnTabHighlight.contentView
+            .layer.sublayers.count, source];
     [self drawnTabJellyStart];
 }
 - (void)drawnTabJellyStart {
@@ -11080,6 +11090,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         (dragSize.height - (tabH - 8.0)) * lift) /
         (1.0 + self.drawnTabJellySquash * 0.75);
     CGFloat centerY = CGRectGetMidY(self.drawnTabFrame);
+    // liquidglass14 single-pill guard: while lifted the
+    // rest frost backdrop is hidden every tick, so no
+    // second grey capsule can render at the origin.
+    if (!self.drawnTabHighlightFrost.hidden)
+        self.drawnTabHighlightFrost.hidden = YES;
     self.drawnTabHighlight.frame = CGRectMake(
         self.drawnTabJellyCenterX - w / 2.0,
         centerY - hgt / 2.0, w, hgt);
@@ -11145,6 +11160,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         CGAffineTransformIdentity;
     self.drawnTabHighlight.alpha = 1.0;
     self.drawnTabHighlight.effect = nil;
+    self.drawnTabHighlightFrost.hidden = NO;
     self.drawnTabHighlightFrost.alpha =
         kCodaHighlightRestFrostAlpha;
     self.drawnTabHighlight.contentView.backgroundColor =
@@ -11157,7 +11173,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [self drawnTabRestoreIconsIntoButtons];
     [self diagLog:@"FG DRAWN highlight rest "
         "style=ultrathin-blur-072 wash=%@ dark=%d src=settle",
-        dark ? @"white0.14" : @"black0.30", (int)dark];
+        dark ? @"white0.10" : @"black0.15", (int)dark];
     self.drawnTabJellySettleIndex = -1;
     self.drawnTabDragLifted = NO;
     self.drawnTabDragSettling = NO;
@@ -11183,19 +11199,16 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnTabJellyTargetX = CGRectGetMidX(rest);
     BOOL dark = (self.drawnAppearanceStyle ==
                  UIUserInterfaceStyleDark);
-    [UIView animateWithDuration:0.30 delay:0
-        options:UIViewAnimationOptionCurveEaseOut |
-                UIViewAnimationOptionBeginFromCurrentState
-        animations:^{
-            self.drawnTabHighlight.effect = nil;
-            self.drawnTabHighlightFrost.alpha =
-                kCodaHighlightRestFrostAlpha;
-            self.drawnTabHighlight.contentView.backgroundColor =
-                CodaHighlightWashColor(dark);
-            self.drawnTabHighlight.layer.borderWidth = 0.5;
-            self.drawnTabHighlight.layer.borderColor =
-                CodaHighlightRestBorderColor(dark).CGColor;
-        } completion:nil];
+    // liquidglass14: NO frost crossfade during settle
+    // travel either — fading the backdrop in over 0.30s
+    // while the spring was still moving rendered a grey
+    // capsule slowly emerging behind the lens. Frost
+    // stays hidden until drawnTabJellyFinishSettle
+    // restores it at the exact rest rect in one frame.
+    (void)dark;
+    [self.drawnTabHighlightFrost.layer removeAllAnimations];
+    self.drawnTabHighlightFrost.hidden = YES;
+    self.drawnTabHighlightFrost.alpha = 0.0;
     [self drawnTabJellyStart];
 }
 - (void)drawnTabTouchDown:(UIButton *)sender {
