@@ -8347,9 +8347,24 @@ static void collectAccessibleElementsInView(UIView *view,
         // refresh at once); same-scroll scrolling below
         // stays frozen exactly as before.
         NSInteger selectedF = tabs ? tabs.selectedIndex : -1;
+        BOOL scrollActiveF = scroll != nil &&
+            (scroll.isDragging || scroll.isDecelerating ||
+             scroll.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateBegan ||
+             scroll.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateChanged);
+        // v1.31 (iOS 26 still flipping while scrolling):
+        // main-scroll identity can hop between nested
+        // scroll views mid-scroll, and each hop opened
+        // the page-refresh bypass — colour flipped while
+        // scrolling despite the freeze. Identity change
+        // only counts as a page change when not actively
+        // scrolling; real push/pop/tab changes also fire
+        // willAppear/tab-switch refreshes.
         BOOL pageChanged = self.appearancePageIdentityKnown &&
-            ((scroll != nil && self.appearanceLastScroll != nil &&
-              scroll != self.appearanceLastScroll) ||
+            (((scroll != nil && self.appearanceLastScroll != nil &&
+               scroll != self.appearanceLastScroll) &&
+              !scrollActiveF) ||
              (selectedF >= 0 &&
               selectedF != self.appearanceLastSelectedIndex));
         if (selectedF >= 0)
@@ -8491,6 +8506,31 @@ static void collectAccessibleElementsInView(UIView *view,
             @"lum=%.2f src=%@ win=%ld scroll=%ld acc=%ld tab=%ld",
             sampled ? lum : -1.0, src, (long)winStyle,
             (long)scrollStyle, (long)accStyle, (long)tabStyle];
+    }
+    // v1.31 hard rule (iOS 26 scrolling flips): outside
+    // the page-change immediate window and foreground
+    // resume, the verdict NEVER changes — same-page
+    // scrolling, however colourful, cannot flip the
+    // bar. Only page/tab/modal/foreground changes open
+    // those windows. (Sustain path below now only
+    // reachable if a future caller re-opens it.)
+    if (!resuming && !pageRefreshing &&
+        current != UIUserInterfaceStyleUnspecified &&
+        verdict != current) {
+        static CFAbsoluteTime lastHoldLog = 0;
+        CFAbsoluteTime nowH = CFAbsoluteTimeGetCurrent();
+        if (nowH - lastHoldLog > 2.0) {
+            lastHoldLog = nowH;
+            [self diagLog:@"FG appearance hold keep=%ld "
+                "would=%ld lum=%.2f src=%@ scroll-freeze",
+                (long)current, (long)verdict,
+                sampled ? lum : -1.0, src];
+        }
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        if (outDetail)
+            *outDetail = @"src=scroll-freeze-hold";
+        return current;
     }
     if (resuming || pageRefreshing ||
         current == UIUserInterfaceStyleUnspecified ||
