@@ -1187,9 +1187,16 @@ static UIVisualEffect *CodaHighlightGlassEffect(BOOL dark) {
 /// blur alpha 0.72, wash back up a touch.
 static const CGFloat kCodaHighlightRestFrostAlpha = 0.72;
 static UIColor *CodaHighlightWashColor(BOOL dark) {
+    // liquidglass13: white wash read 泛白 on device vs
+    // native 浅深色浅毛玻璃 (screenshots 2026-12-14:
+    // plugin rest pill ~RGB180, native ~RGB117 over the
+    // same backdrop). Light mode gets a grey/dark wash
+    // over the blur instead; dark mode a slightly
+    // stronger light-grey wash so the pill stays a
+    // readable grey frost over dark pages.
     return dark
-        ? [UIColor colorWithWhite:1.0 alpha:0.05]
-        : [UIColor colorWithWhite:1.0 alpha:0.07];
+        ? [UIColor colorWithWhite:1.0 alpha:0.14]
+        : [UIColor colorWithWhite:0.0 alpha:0.30];
 }
 /// Drag body presence (liquidglass8): rim-only read 太
 /// 透明了没有液态玻璃的边缘效果 vs native lens in the
@@ -1203,9 +1210,11 @@ static UIColor *CodaHighlightDragBodyColor(BOOL dark) {
 /// Soft at-rest rim: native rest pill has no defined bright
 /// edge. Separator colour read as a drawn capsule outline.
 static UIColor *CodaHighlightRestBorderColor(BOOL dark) {
+    // liquidglass13: rim follows the grey wash — soft
+    // dark edge in light mode, not a white outline.
     return dark
-        ? [UIColor colorWithWhite:1.0 alpha:0.14]
-        : [UIColor colorWithWhite:1.0 alpha:0.25];
+        ? [UIColor colorWithWhite:1.0 alpha:0.16]
+        : [UIColor colorWithWhite:0.0 alpha:0.10];
 }
 
 /// Press-hold/drag liquid glass (liquidglass7): NO effect
@@ -9359,7 +9368,7 @@ static void collectAccessibleElementsInView(UIView *view,
         [self diagLog:@"FG DRAWN highlight rest "
             "style=ultrathin-blur-072 wash=%@ dark=%d "
             "src=appearance",
-            dark ? @"white0.05" : @"white0.07", (int)dark];
+            dark ? @"white0.14" : @"black0.30", (int)dark];
     }
     [self drawnRefreshTabSelection];
     [self diagLog:@"FG DRAWN appearance %@ %@",
@@ -11139,7 +11148,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [self drawnTabRestoreIconsIntoButtons];
     [self diagLog:@"FG DRAWN highlight rest "
         "style=ultrathin-blur-072 wash=%@ dark=%d src=settle",
-        dark ? @"white0.05" : @"white0.07", (int)dark];
+        dark ? @"white0.14" : @"black0.30", (int)dark];
     self.drawnTabJellySettleIndex = -1;
     self.drawnTabDragLifted = NO;
     self.drawnTabDragSettling = NO;
