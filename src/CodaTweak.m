@@ -2310,6 +2310,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) UIButton *drawnNextButton;
 @property (nonatomic, weak) NSLayoutConstraint *drawnPrevWidthConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *drawnTextsTrailingConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *drawnExpandedPlayTrailingConstraint;
 @property (nonatomic, weak) NSLayoutConstraint *drawnNextWidthConstraint;
 @property (nonatomic, weak) NSLayoutConstraint *drawnNextTrailingConstraint;
 @property (nonatomic, strong) UIVisualEffectView *drawnTabGlass;
@@ -8474,6 +8475,7 @@ static void collectAccessibleElementsInView(UIView *view,
 /// exclusion (a transport tap must never become a player tap).
 - (UIView *)drawnBuildPlayerContentInGlass:(UIVisualEffectView *)glass
                              withPrevNext:(BOOL)withPrevNext
+                        playTrailingInset:(CGFloat)playTrailingInset
                                     cover:(UIImageView **)outCover
                                     title:(CodaMarqueeLabel **)outTitle
                                  subtitle:(CodaMarqueeLabel **)outSubtitle
@@ -8638,9 +8640,20 @@ static void collectAccessibleElementsInView(UIView *view,
             [next.heightAnchor constraintEqualToConstant:36],
         ]];
     } else {
+        // Play-only layout. Expanded player: play sits 10pt
+        // left of flush (user 2026-12-14 "展开状态下播放暂停
+        // 按钮往左挪一点吧"); compact pill stays flush. The
+        // morph animates this constant back to 0 so the play
+        // centre lands exactly on the pill position at the
+        // endpoint swap — no jump.
+        NSLayoutConstraint *playTrailing =
+            [play.trailingAnchor constraintEqualToAnchor:content.trailingAnchor
+                                                constant:-playTrailingInset];
+        if (playTrailingInset > 0)
+            self.drawnExpandedPlayTrailingConstraint = playTrailing;
         [constraints addObjectsFromArray:@[
             [texts.trailingAnchor constraintEqualToAnchor:play.leadingAnchor constant:-8],
-            [play.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+            playTrailing,
         ]];
     }
     [NSLayoutConstraint activateConstraints:constraints];
@@ -8882,6 +8895,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // Swipe left/right still changes track.
     UIView *content = [self drawnBuildPlayerContentInGlass:player
                                               withPrevNext:NO
+                                         playTrailingInset:10.0
                                                      cover:&cover
                                                      title:&title
                                                   subtitle:&subtitle
@@ -9003,6 +9017,7 @@ static void collectAccessibleElementsInView(UIView *view,
     cover = nil; title = nil; subtitle = nil; play = nil;
     content = [self drawnBuildPlayerContentInGlass:pill
                                       withPrevNext:NO
+                                 playTrailingInset:0.0
                                              cover:&cover
                                              title:&title
                                           subtitle:&subtitle
@@ -9437,13 +9452,22 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnCapsule.userInteractionEnabled = (pc >= 1.0);
 
     // Play/pause only in BOTH states (v1.31): expanded player
-    // and pill share the identical content layout (cover,
-    // texts, play flush right), and the frame's right edge is
-    // stationary, so play never moves on screen during the
+    // and pill share the content layout (cover, texts, play
+    // right; expanded play 10pt left of flush at rest), and
+    // the frame's right edge is stationary, so play only
+    // travels that 10pt during the
     // morph and there are no prev/next buttons to fade, shrink
     // or ghost. Only the frame narrows from the left; texts
     // reflow with it. Synchronous layout every morph frame so
     // content tracks the frame exactly, no late settle.
+    // Expanded play sits 10pt left of flush at rest; ease its
+    // trailing constant to 0 across the morph so its centre
+    // travels smoothly onto the pill play centre (flush) and
+    // the endpoint swap has no 10pt jump either direction.
+    if (self.drawnExpandedPlayTrailingConstraint) {
+        self.drawnExpandedPlayTrailingConstraint.constant =
+            -10.0 * (1.0 - CodaDrawnClamp01(pc));
+    }
     [self.drawnExpandedPlayer layoutIfNeeded];
 
     // Tab internals converge on the capsule centre in SCREEN
