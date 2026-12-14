@@ -2473,6 +2473,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)applyDrawnStyle;
 - (void)maintainDrawnBar;
 - (void)teardownDrawnStyleWithReason:(NSString *)reason;
+- (void)removeAllPluginHostsForLandscape:(NSString *)reason;
 - (void)drawnForegroundReturn;
 - (void)refreshDrawnNowPlaying;
 - (void)applyPlayButtonState;
@@ -3403,7 +3404,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.appearancePendingStyle =
             UIUserInterfaceStyleUnspecified;
         [self diagLog:@"FG appearance landscape-untouched style=%@", style];
-        [self teardownDrawnStyleWithReason:@"landscape"];
+        [self removeAllPluginHostsForLandscape:@"apply"];
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
         return;
@@ -3471,6 +3472,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                   usingBlock:^(NSNotification *note) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.enabled) return;
+        // v1.32: landscape hosts are removed before the
+        // first visible frame, ahead of the dedupe below —
+        // a deduped repeat must never skip the sweep.
+        if (![strongSelf isPortraitInterface]) {
+            [strongSelf removeAllPluginHostsForLandscape:@"foreground"];
+            [strongSelf applyCurrentStyle];
+            return;
+        }
         // Dedupe: the foreground notification can fire twice
         // within ~0.3s per return. Ignore a repeat within 1s so
         // the 10s heartbeat window is not restarted and the log
@@ -3478,13 +3487,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
-        // v1.32: foreground return in landscape (incl.
-        // rotated while backgrounded) tears plugin hosts
-        // down and restores the native bar only.
-        if (![strongSelf isPortraitInterface]) {
-            [strongSelf applyCurrentStyle];
-            return;
-        }
         // liquidglass19: correct bar colour on the first
         // visible frame after return (both styles).
         [strongSelf appearanceResumeBurst];
@@ -3512,6 +3514,26 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             });
         }
     }];
+    // v1.32: remove plugin hosts BEFORE the background
+    // snapshot is taken, so a landscape return never shows
+    // the plugin bar for even one frame. Portrait hosts are
+    // untouched (the sweep no-ops in portrait).
+    for (NSNotificationName name in @[
+            UIApplicationWillResignActiveNotification,
+            UIApplicationDidEnterBackgroundNotification]) {
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:name
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.enabled) return;
+            [strongSelf removeAllPluginHostsForLandscape:
+                [note.name isEqualToString:
+                    UIApplicationWillResignActiveNotification]
+                    ? @"resign-active" : @"background"];
+        }];
+    }
 }
 
 /// v1.26 (thirteenth pass): after a background return, tap the
@@ -4059,7 +4081,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     // v10: portrait only — never re-assert .onScrollDown in landscape.
-    if (![self isPortraitInterface]) return;
+    if (![self isPortraitInterface]) {
+        [self removeAllPluginHostsForLandscape:@"maintain-scroll"];
+        return;
+    }
     // v1.30 fully drawn: heartbeat maintenance for the drawn
     // bar (native chrome stays hidden, behaviour stays Never).
     [self maintainDrawnBar];
@@ -4074,6 +4099,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// reliably, including during rotation — with statusBarOrientation
 /// as a cross-check.
 - (BOOL)isPortraitInterface {
+    // v1.32 hard landscape sweep: on foreground return the
+    // window bounds can still carry the pre-background
+    // (portrait) size for the first frames while the
+    // interface is already landscape — the status-bar
+    // orientation is the earlier signal, so landscape
+    // there wins over a lagging window aspect.
+    UIInterfaceOrientation sb =
+        [UIApplication sharedApplication].statusBarOrientation;
+    if (sb == UIInterfaceOrientationLandscapeLeft ||
+        sb == UIInterfaceOrientationLandscapeRight) return NO;
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
     if (window) {
         CGSize size = window.bounds.size;
@@ -4106,10 +4141,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // v1.32: even with no orientation change, a plugin
         // host surviving in landscape (foreground return)
         // must be torn down.
-        if (!portrait && (self.barHost || self.drawnActive)) {
-            [self diagLog:@"FG landscape host-cleanup barHost=%d drawn=%d",
-                (int)(self.barHost != nil), (int)self.drawnActive];
-            [self applyCurrentStyle];
+        if (!portrait) {
+            // Sweep by superview presence, not flags: a
+            // drawnHost in the window with drawnActive=NO
+            // was exactly the leak that survived v1.32.
+            [self removeAllPluginHostsForLandscape:@"heartbeat"];
         }
         return;
     }
@@ -4193,6 +4229,56 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self stopNowPlayingTimer];
 }
 
+/// v1.32 hard landscape sweep (user 2026-12-14: "切后台底栏
+/// 还是会出现你自己的底栏重叠，给我移除不要出现"). The
+/// previous cleanup keyed off barHost/drawnActive flags, so a
+/// drawnHost still sitting in the window with drawnActive
+/// already NO was never swept, and nothing removed hosts
+/// before the background snapshot. Landscape means REMOVED
+/// from the superview — not hidden — for both hosts and any
+/// orphan CodaBarHostView twin, in every style. Portrait
+/// re-entry rebuilds/re-attaches through the normal apply
+/// paths. No-op in portrait; logs only when something was
+/// actually removed, so the 1s heartbeat sweep stays quiet.
+- (void)removeAllPluginHostsForLandscape:(NSString *)reason {
+    if ([self isPortraitInterface]) return;
+    BOOL hadBar = self.barHost.superview != nil;
+    BOOL hadDrawn = self.drawnHost.superview != nil;
+    BOOL wasDrawnActive = self.drawnActive;
+    if (wasDrawnActive) {
+        // Removes drawnHost, restores native chrome, and via
+        // restoreStockBar also removes the Safari host.
+        [self teardownDrawnStyleWithReason:
+            [NSString stringWithFormat:@"landscape-%@", reason]];
+    }
+    if (self.drawnHost.superview) {
+        [self.drawnHost removeFromSuperview];
+    }
+    self.drawnActive = NO;
+    [self removePluginBar];
+    NSInteger orphans = 0;
+    NSMutableSet<UIWindow *> *windows = [NSMutableSet set];
+    UIWindow *hw = [self hostWindow];
+    if (hw) [windows addObject:hw];
+    UIWindow *kw = [self keyWindow];
+    if (kw) [windows addObject:kw];
+    for (UIWindow *w in windows) {
+        for (UIView *v in [w.subviews copy]) {
+            if ([v isKindOfClass:[CodaBarHostView class]]) {
+                [v removeFromSuperview];
+                orphans++;
+            }
+        }
+    }
+    if (hadBar || hadDrawn || wasDrawnActive || orphans > 0) {
+        // Native bar must be the only bar left standing.
+        [self restoreStockBar];
+        [self diagLog:@"FG landscape hosts-removed reason=%@ bar=%d drawn=%d active=%d orphans=%ld",
+            reason, (int)hadBar, (int)hadDrawn,
+            (int)wasDrawnActive, (long)orphans];
+    }
+}
+
 /// Safari guard (1s heartbeat + every page appearance): while the
 /// style is Safari in portrait, the native tab bar must stay hidden
 /// and the accessory must stay alpha 0 — the app's own SwiftUI
@@ -4215,7 +4301,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL drawn = self.drawnActive &&
         [[self readStyle] isEqualToString:kStyleScrollCollapse];
     if (!drawn && ![[self readStyle] isEqualToString:kStyleSafari]) return;
-    if (![self isPortraitInterface]) return;
+    if (![self isPortraitInterface]) {
+        [self removeAllPluginHostsForLandscape:@"maintain-safari"];
+        return;
+    }
     UITabBarController *tabs = self.tabBarController;
     // v11: hide the tab bar UNCONDITIONALLY here. The old code only
     // set it when CodaIsTabBarHidden said NO, but that getter can
@@ -4298,8 +4387,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
+    if (![self isPortraitInterface]) {
+        [self removeAllPluginHostsForLandscape:@"leak-guard"];
+        return;
+    }
     if (!self.barHost) return;
-    if (![[self readStyle] isEqualToString:kStyleSafari] || ![self isPortraitInterface]) {
+    if (![[self readStyle] isEqualToString:kStyleSafari]) {
         if (self.drawnActive) {
             // Drawn style owns the bottom: drop a leaked Safari
             // host WITHOUT restoring sweep-hidden native chrome
@@ -4886,6 +4979,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - Bar row (three separate elements, beta2 design)
 
 - (void)showBarRow {
+    if (![self isPortraitInterface]) {
+        [self removeAllPluginHostsForLandscape:@"show-bar-row"];
+        return;
+    }
     UIWindow *window = [self hostWindow];
     if (!window) return;
     if (!self.barHost) {
@@ -5416,6 +5513,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // the Safari bar staying in force, and a leaked bar row
         // in a non-Safari style being torn down.
         [strongSelf handleOrientationIfChanged];
+        [strongSelf removeAllPluginHostsForLandscape:@"heartbeat"];
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
@@ -9057,10 +9155,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // 2026-12-14) — this method unhid it unconditionally.
     // Landscape: hosts hidden/removed, native bar only.
     if (![self isPortraitInterface]) {
-        self.barHost.hidden = YES;
-        self.drawnHost.hidden = YES;
-        [self teardownDrawnStyleWithReason:@"landscape-visibility"];
-        [self removeLeakedPluginBarIfNeeded];
+        [self removeAllPluginHostsForLandscape:@"visibility"];
         return;
     }
     if (!self.barHost) return;
@@ -11241,6 +11336,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// otherwise — the same rule refreshBarVisibility applies to
 /// the Safari host, for the drawn host.
 - (void)drawnRefreshZOrder {
+    if (![self isPortraitInterface]) {
+        [self removeAllPluginHostsForLandscape:@"drawn-zorder"];
+        return;
+    }
     if (!self.drawnHost) return;
     UIWindow *window = [self hostWindow];
     if (!window || self.drawnHost.superview != window) return;
@@ -11279,6 +11378,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)applyDrawnStyle {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self applyDrawnStyle]; });
+        return;
+    }
+    if (![self isPortraitInterface]) {
+        [self removeAllPluginHostsForLandscape:@"apply-drawn"];
         return;
     }
     UITabBarController *tabs = self.tabBarController;
@@ -11355,7 +11458,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) return;
+    if (![self isPortraitInterface]) {
+        [self removeAllPluginHostsForLandscape:@"maintain-drawn"];
+        return;
+    }
     if (!self.drawnActive) {
         [self applyDrawnStyle];
         return;
