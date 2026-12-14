@@ -1197,83 +1197,8 @@ static UIColor *CodaHighlightWashColor(BOOL dark) {
 /// icons/labels above the pill stay crisp.
 static UIColor *CodaHighlightDragBodyColor(BOOL dark) {
     return dark
-        ? [UIColor colorWithWhite:0.0 alpha:0.05]
-        : [UIColor colorWithWhite:1.0 alpha:0.06];
-}
-/// v1.31 liquidglass10 (user: "你不能直接调用苹果原生的
-/// 液态玻璃吗？"): drag pill = Apple's OWN liquid glass.
-/// Native interactive UIGlassEffect (regular style,
-/// isInteractive=YES — the system press/drag lens with
-/// real refraction), wrapped in UIGlassContainerEffect
-/// when available. Runtime lookup (older SDK). Returns
-/// nil where UIGlassEffect is absent (pre-iOS 26).
-static UIVisualEffect *CodaNativeInteractiveGlass(void) {
-    Class glassClass = NSClassFromString(@"UIGlassEffect");
-    if (!glassClass) return nil;
-    UIVisualEffect *effect = nil;
-    SEL styleSel = NSSelectorFromString(@"glassEffectWithStyle:");
-    if ([glassClass respondsToSelector:styleSel]) {
-        effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
-            glassClass, styleSel, 0);
-    }
-    if (!effect) effect = [[glassClass alloc] init];
-    if (![effect isKindOfClass:[UIVisualEffect class]])
-        return nil;
-    SEL interactiveSel = NSSelectorFromString(@"setIsInteractive:");
-    if ([effect respondsToSelector:interactiveSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(
-            effect, interactiveSel, YES);
-    }
-    return effect;
-}
-/// v1.31 liquidglass11 (user: rest frost also Apple
-/// native): rest = native UIGlassEffect regular in a
-/// frosted configuration — strong neutral tint so it
-/// reads 微毛玻璃 grey-white capsule melting into the
-/// bar, NOT bright liquid (liquidglass4 failure was
-/// white0.22/0.07 tint over tab blur: too clear, read
-/// liquid). Inside the tab glass container it merges
-/// with the bar glass like the native indicator.
-static UIVisualEffect *CodaNativeFrostGlass(BOOL dark) {
-    Class glassClass = NSClassFromString(@"UIGlassEffect");
-    if (!glassClass) return nil;
-    UIVisualEffect *effect = nil;
-    SEL styleSel = NSSelectorFromString(@"glassEffectWithStyle:");
-    if ([glassClass respondsToSelector:styleSel]) {
-        effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
-            glassClass, styleSel, 0);
-    }
-    if (!effect) effect = [[glassClass alloc] init];
-    if (![effect isKindOfClass:[UIVisualEffect class]])
-        return nil;
-    SEL tintSel = NSSelectorFromString(@"setTintColor:");
-    if ([effect respondsToSelector:tintSel]) {
-        UIColor *tint = dark
-            ? [UIColor colorWithWhite:0.0 alpha:0.38]
-            : [UIColor colorWithWhite:1.0 alpha:0.42];
-        ((void (*)(id, SEL, id))objc_msgSend)(
-            effect, tintSel, tint);
-    }
-    SEL interactiveSel = NSSelectorFromString(@"setIsInteractive:");
-    if ([effect respondsToSelector:interactiveSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(
-            effect, interactiveSel, NO);
-    }
-    return effect;
-}
-static UIVisualEffect *CodaNativeGlassContainer(void) {
-    Class containerClass =
-        NSClassFromString(@"UIGlassContainerEffect");
-    if (!containerClass) return nil;
-    UIVisualEffect *effect = [[containerClass alloc] init];
-    if (![effect isKindOfClass:[UIVisualEffect class]])
-        return nil;
-    SEL spacingSel = NSSelectorFromString(@"setSpacing:");
-    if ([effect respondsToSelector:spacingSel]) {
-        ((void (*)(id, SEL, CGFloat))objc_msgSend)(
-            effect, spacingSel, 0.0);
-    }
-    return effect;
+        ? [UIColor colorWithWhite:0.0 alpha:0.07]
+        : [UIColor colorWithWhite:1.0 alpha:0.09];
 }
 /// Soft at-rest rim: native rest pill has no defined bright
 /// edge. Separator colour read as a drawn capsule outline.
@@ -2381,28 +2306,22 @@ static NSString *CodaShortClassName(Class cls) {
 // inside the highlight (alpha 0.5 at rest, 0 while
 // dragging) + flag for icons/labels lifted above pill.
 @property (nonatomic, weak) UIVisualEffectView *drawnTabHighlightFrost;
-// v1.31 liquidglass8 drag liquid edge: gradient rim
-// (bright specular top/bottom), chromatic fringe pair,
-// bottom inner shade, host-level soft shadow. Opacities
-// follow the jelly lift value in the tick.
+// v1.31 liquidglass8 drag liquid edge, strengthened in
+// liquidglass12 (user rejected native-glass build,
+// reverted to 8, then: no shadow under the pill while
+// dragging + visible edge refraction, one whole liquid
+// piece): gradient rim (bright specular top/bottom),
+// chromatic fringe pair, top bevel highlight, bottom
+// refraction band, bottom inner shade. NO drop shadow.
+// Opacities follow the jelly lift value in the tick.
 @property (nonatomic, weak) CAGradientLayer *drawnTabHighlightRim;
 @property (nonatomic, weak) CAShapeLayer *drawnTabHighlightRimMask;
 @property (nonatomic, weak) CAShapeLayer *drawnTabHighlightFringeL;
 @property (nonatomic, weak) CAShapeLayer *drawnTabHighlightFringeR;
 @property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBottomShade;
-// v1.31 liquidglass9: whole-piece liquid refraction —
-// body tint gradient, inner bevel band, outer definition
-// line. NO drop shadow (user: shadow blob lagged behind
-// the pill while dragging — removed entirely).
-@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBody;
-@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBevel;
-@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightBevelMask;
-@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightOuterLine;
-// v1.31 liquidglass10: inner native-glass view inside the
-// highlight (container path) + which native path shipped.
-@property (nonatomic, weak) UIVisualEffectView *drawnTabHighlightNativeGlass;
-@property (nonatomic, weak) UIVisualEffectView *drawnTabBarGlass;
-@property (nonatomic, strong) NSString *drawnNativeGlassPath;
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightTopBevel;
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBottomRefraction;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightInnerBevel;
 @property (nonatomic, assign) BOOL drawnTabIconsLifted;
 @property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *drawnTabButtons;
@@ -8998,27 +8917,6 @@ static void collectAccessibleElementsInView(UIView *view,
     UIVisualEffectView *tabGlass = [self drawnGlassWithCornerRadius:31.0];
     [host addSubview:tabGlass];
     self.drawnTabGlass = tabGlass;
-    // liquidglass11: tab bar = native glass CONTAINER with
-    // an inner bar-glass view, so the rest highlight's
-    // native frost glass merges with the bar glass like
-    // the native selected indicator. Fallback (no
-    // container class): tabGlass keeps its regular glass.
-    UIVisualEffect *tabContainer = CodaNativeGlassContainer();
-    if (tabContainer) {
-        tabGlass.effect = tabContainer;
-        UIVisualEffectView *barGlass =
-            [[UIVisualEffectView alloc]
-                initWithEffect:CodaGlassEffect()];
-        barGlass.frame = tabGlass.bounds;
-        barGlass.autoresizingMask =
-            UIViewAutoresizingFlexibleWidth |
-            UIViewAutoresizingFlexibleHeight;
-        barGlass.layer.cornerRadius = 31.0;
-        barGlass.layer.masksToBounds = YES;
-        barGlass.userInteractionEnabled = NO;
-        [tabGlass.contentView addSubview:barGlass];
-        self.drawnTabBarGlass = barGlass;
-    }
     // Selected-tab button-shaped highlight, like native: a
     // FROSTED-GLASS capsule behind the selected tab, spanning
     // most of its slot (user requirements 2026-12-14:
@@ -9040,32 +8938,18 @@ static void collectAccessibleElementsInView(UIView *view,
     // strength was 太模糊 on device). Drag = 超透明液态:
     // frost alpha 0, no tint/wash/gloss haze, rim only, so
     // icons/text/colours beneath show sharp.
-    highlight.effect = CodaNativeFrostGlass(NO);
+    highlight.effect = nil;
     UIVisualEffectView *frost = [[UIVisualEffectView alloc]
         initWithEffect:CodaHighlightGlassEffect(NO)];
     frost.frame = highlight.bounds;
     frost.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                              UIViewAutoresizingFlexibleHeight;
-    frost.alpha = 0.0;
+    frost.alpha = kCodaHighlightRestFrostAlpha;
     frost.userInteractionEnabled = NO;
     [highlight.contentView addSubview:frost];
     self.drawnTabHighlightFrost = frost;
-    // Inner native liquid-glass view (liquidglass10):
-    // effect/alpha set on lift, below frost + edge layers.
-    UIVisualEffectView *nativeGlass =
-        [[UIVisualEffectView alloc] initWithEffect:nil];
-    nativeGlass.frame = highlight.bounds;
-    nativeGlass.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth |
-        UIViewAutoresizingFlexibleHeight;
-    nativeGlass.layer.cornerRadius = 27.0;
-    nativeGlass.layer.masksToBounds = YES;
-    nativeGlass.alpha = 0.0;
-    nativeGlass.userInteractionEnabled = NO;
-    [highlight.contentView insertSubview:nativeGlass atIndex:0];
-    self.drawnTabHighlightNativeGlass = nativeGlass;
     highlight.contentView.backgroundColor =
-        [UIColor clearColor];
+        CodaHighlightWashColor(NO);
     highlight.layer.borderColor =
         CodaHighlightRestBorderColor(NO).CGColor;
     highlight.userInteractionEnabled = NO;
@@ -9073,7 +8957,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // rest (微毛玻璃 has no gloss), faded in on lift.
     CAGradientLayer *gloss = [CAGradientLayer layer];
     gloss.colors = @[
-        (id)[UIColor colorWithWhite:1.0 alpha:0.50].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.55].CGColor,
         (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
     gloss.locations = @[@0.0, @0.55];
     gloss.opacity = 0.0;
@@ -9088,7 +8972,7 @@ static void collectAccessibleElementsInView(UIView *view,
     CAGradientLayer *shade = [CAGradientLayer layer];
     shade.colors = @[
         (id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
-        (id)[UIColor colorWithWhite:0.0 alpha:0.22].CGColor];
+        (id)[UIColor colorWithWhite:0.0 alpha:0.28].CGColor];
     shade.locations = @[@0.62, @1.0];
     shade.opacity = 0.0;
     [highlight.contentView.layer addSublayer:shade];
@@ -9114,8 +8998,8 @@ static void collectAccessibleElementsInView(UIView *view,
     CAGradientLayer *rim = [CAGradientLayer layer];
     rim.colors = @[
         (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.50].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.60].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.55].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.65].CGColor,
         (id)[UIColor colorWithWhite:1.0 alpha:0.95].CGColor];
     rim.locations = @[@0.0, @0.35, @0.75, @1.0];
     rim.opacity = 0.0;
@@ -9127,49 +9011,35 @@ static void collectAccessibleElementsInView(UIView *view,
     [highlight.contentView.layer addSublayer:rim];
     self.drawnTabHighlightRim = rim;
     self.drawnTabHighlightRimMask = rimMask;
-    // liquidglass9 whole-piece refraction: body tint
-    // gradient (brighter top, clear centre, bright bottom
-    // refraction return) so the pill reads as one solid
-    // glass lens, not an outline.
-    CAGradientLayer *body = [CAGradientLayer layer];
-    body.colors = @[
-        (id)[UIColor colorWithWhite:1.0 alpha:0.16].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.03].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.05].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.14].CGColor];
-    body.locations = @[@0.0, @0.35, @0.75, @1.0];
-    body.opacity = 0.0;
-    [highlight.contentView.layer insertSublayer:body atIndex:1];
-    self.drawnTabHighlightBody = body;
-    // Inner bevel band: wide soft stroke just inside the
-    // rim, bright at top (specular) and bottom (refraction
-    // return), fading at the sides.
-    CAGradientLayer *bevel = [CAGradientLayer layer];
-    bevel.colors = @[
-        (id)[UIColor colorWithWhite:1.0 alpha:0.85].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.10].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.15].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.80].CGColor];
-    bevel.locations = @[@0.0, @0.30, @0.70, @1.0];
-    bevel.opacity = 0.0;
-    CAShapeLayer *bevelMask = [CAShapeLayer layer];
-    bevelMask.fillColor = [UIColor clearColor].CGColor;
-    bevelMask.strokeColor = [UIColor whiteColor].CGColor;
-    bevelMask.lineWidth = 5.0;
-    bevel.mask = bevelMask;
-    [highlight.contentView.layer addSublayer:bevel];
-    self.drawnTabHighlightBevel = bevel;
-    self.drawnTabHighlightBevelMask = bevelMask;
-    // Outer definition line just outside the rim so the
-    // lens edge separates from bright backgrounds.
-    CAShapeLayer *outer = [CAShapeLayer layer];
-    outer.fillColor = [UIColor clearColor].CGColor;
-    outer.strokeColor =
-        [UIColor colorWithWhite:0.0 alpha:0.20].CGColor;
-    outer.lineWidth = 1.0;
-    outer.opacity = 0.0;
-    [highlight.contentView.layer addSublayer:outer];
-    self.drawnTabHighlightOuterLine = outer;
+    // liquidglass12 refraction bevels: bright band just
+    // inside the top edge + bright refraction band at the
+    // bottom edge + inner bevel stroke, so the pill reads
+    // as one solid liquid-glass lens with a refracting
+    // edge, not an outline. Opacity 0 at rest.
+    CAGradientLayer *topBevel = [CAGradientLayer layer];
+    topBevel.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.65].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
+    topBevel.locations = @[@0.0, @0.22];
+    topBevel.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:topBevel];
+    self.drawnTabHighlightTopBevel = topBevel;
+    CAGradientLayer *bottomRefr = [CAGradientLayer layer];
+    bottomRefr.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.60].CGColor];
+    bottomRefr.locations = @[@0.78, @1.0];
+    bottomRefr.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:bottomRefr];
+    self.drawnTabHighlightBottomRefraction = bottomRefr;
+    CAShapeLayer *innerBevel = [CAShapeLayer layer];
+    innerBevel.fillColor = [UIColor clearColor].CGColor;
+    innerBevel.strokeColor =
+        [UIColor colorWithWhite:1.0 alpha:0.40].CGColor;
+    innerBevel.lineWidth = 1.0;
+    innerBevel.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:innerBevel];
+    self.drawnTabHighlightInnerBevel = innerBevel;
     [tabGlass.contentView addSubview:highlight];
     self.drawnTabHighlight = highlight;
     self.drawnTabButtons = [NSMutableArray array];
@@ -9430,24 +9300,24 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.drawnTabDragLifted) {
         // Mid press-drag: stay 超透明 rim-only; the settle
         // restores the at-rest frost for the new appearance.
+        self.drawnTabHighlight.effect = nil;
         self.drawnTabHighlightFrost.alpha = 0.0;
         self.drawnTabHighlight.contentView.backgroundColor =
-            [UIColor clearColor];
+            CodaHighlightDragBodyColor(dark);
         [self diagLog:@"FG DRAWN highlight drag "
-            "style=%@ noshadow dark=%d src=appearance",
-            self.drawnNativeGlassPath ?: @"native-glass",
-            (int)dark];
-    } else {
-        self.drawnTabHighlight.effect =
-            CodaNativeFrostGlass(dark);
-        self.drawnTabHighlightFrost.alpha = 0.0;
-        self.drawnTabHighlight.contentView.backgroundColor =
-            [UIColor clearColor];
-        [self diagLog:@"FG DRAWN highlight rest "
-            "style=native-glass-frost%@ tint=%@ dark=%d "
+            "style=liquid-refraction noshadow body=%@ dark=%d "
             "src=appearance",
-            self.drawnTabBarGlass ? @"-container" : @"",
-            dark ? @"black0.38" : @"white0.42", (int)dark];
+            dark ? @"black0.07" : @"white0.09", (int)dark];
+    } else {
+        self.drawnTabHighlight.effect = nil;
+        self.drawnTabHighlightFrost.alpha =
+            kCodaHighlightRestFrostAlpha;
+        self.drawnTabHighlight.contentView.backgroundColor =
+            CodaHighlightWashColor(dark);
+        [self diagLog:@"FG DRAWN highlight rest "
+            "style=ultrathin-blur-072 wash=%@ dark=%d "
+            "src=appearance",
+            dark ? @"white0.05" : @"white0.07", (int)dark];
     }
     [self drawnRefreshTabSelection];
     [self diagLog:@"FG DRAWN appearance %@ %@",
@@ -10939,50 +10809,40 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     CGRect b = self.drawnTabHighlight.bounds;
     CGFloat lift = MIN(MAX(self.drawnTabJellyLift, 0.0), 1.0);
     self.drawnTabHighlightGloss.frame = b;
-    self.drawnTabHighlightGloss.opacity = 0.38 * lift;
+    self.drawnTabHighlightGloss.opacity = lift;
     self.drawnTabHighlightBottomShade.frame = b;
-    self.drawnTabHighlightBottomShade.opacity = 0.45 * lift;
+    self.drawnTabHighlightBottomShade.opacity = lift;
     self.drawnTabHighlightRim.frame = b;
-    self.drawnTabHighlightRim.opacity = 0.45 * lift;
+    self.drawnTabHighlightRim.opacity = lift;
     self.drawnTabHighlightRimMask.frame = b;
     self.drawnTabHighlightRimMask.path =
         [UIBezierPath bezierPathWithRoundedRect:
             CGRectInset(b, 1.0, 1.0)
             cornerRadius:(b.size.height - 2.0) / 2.0].CGPath;
     self.drawnTabHighlightFringeL.frame = b;
-    self.drawnTabHighlightFringeL.opacity = 0.45 * lift;
+    self.drawnTabHighlightFringeL.opacity = lift;
     self.drawnTabHighlightFringeL.path =
         [UIBezierPath bezierPathWithRoundedRect:
             CGRectOffset(CGRectInset(b, 1.0, 1.0), -1.8, 0)
-            cornerRadius:(b.size.height - 1.5) / 2.0].CGPath;
+            cornerRadius:(b.size.height - 2.0) / 2.0].CGPath;
     self.drawnTabHighlightFringeR.frame = b;
-    self.drawnTabHighlightFringeR.opacity = 0.45 * lift;
+    self.drawnTabHighlightFringeR.opacity = lift;
     self.drawnTabHighlightFringeR.path =
         [UIBezierPath bezierPathWithRoundedRect:
             CGRectOffset(CGRectInset(b, 1.0, 1.0), 1.8, 0)
             cornerRadius:(b.size.height - 2.0) / 2.0].CGPath;
-    // liquidglass9: NO shadow layer at all (removed —
-    // it lagged behind the pill). All refraction layers
-    // are sublayers of the pill itself, glued to bounds,
-    // so they move rigidly with the jelly frame.
-    self.drawnTabHighlightNativeGlass.frame = b;
-    self.drawnTabHighlightNativeGlass.layer.cornerRadius =
-        b.size.height / 2.0;
-    self.drawnTabHighlightBody.frame = b;
-    self.drawnTabHighlightBody.opacity = 0.45 * lift;
-    self.drawnTabHighlightBevel.frame = b;
-    self.drawnTabHighlightBevel.opacity = 0.45 * lift;
-    self.drawnTabHighlightBevelMask.frame = b;
-    self.drawnTabHighlightBevelMask.path =
+    self.drawnTabHighlightTopBevel.frame = b;
+    self.drawnTabHighlightTopBevel.opacity = lift;
+    self.drawnTabHighlightBottomRefraction.frame = b;
+    self.drawnTabHighlightBottomRefraction.opacity = lift;
+    self.drawnTabHighlightInnerBevel.frame = b;
+    self.drawnTabHighlightInnerBevel.opacity = lift;
+    self.drawnTabHighlightInnerBevel.path =
         [UIBezierPath bezierPathWithRoundedRect:
-            CGRectInset(b, 4.5, 4.5)
-            cornerRadius:MAX((b.size.height - 9.0) / 2.0, 1.0)].CGPath;
-    self.drawnTabHighlightOuterLine.frame = b;
-    self.drawnTabHighlightOuterLine.opacity = 0.45 * lift;
-    self.drawnTabHighlightOuterLine.path =
-        [UIBezierPath bezierPathWithRoundedRect:
-            CGRectInset(b, 0.5, 0.5)
-            cornerRadius:(b.size.height - 1.0) / 2.0].CGPath;
+            CGRectInset(b, 3.0, 3.0)
+            cornerRadius:(b.size.height - 6.0) / 2.0].CGPath;
+    // No drop shadow under the pill (liquidglass12 user
+    // verdict on 8: shadow blob lagged behind the drag).
 }
 
 /// Press: lift the pill into the host overlay as liquid
@@ -11004,8 +10864,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         [self.drawnTabHighlight removeFromSuperview];
         [self.drawnHost addSubview:self.drawnTabHighlight];
         self.drawnTabHighlight.frame = hostRect;
-        // liquidglass9: no shadow under the lifted lens
-        // (user: shadow blob moved with delay — removed).
+        // No shadow under the lifted lens (liquidglass12).
         [self drawnTabLiftIconsAbovePill];
         self.drawnTabDragLifted = YES;
         self.drawnTabDragging = YES;
@@ -11025,17 +10884,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     BOOL dark = (self.drawnAppearanceStyle ==
                  UIUserInterfaceStyleDark);
     self.drawnTabHighlight.alpha = 1.0;
-    // Native path selection (liquidglass10).
-    UIVisualEffect *nativeGlass = CodaNativeInteractiveGlass();
-    UIVisualEffect *container =
-        nativeGlass ? CodaNativeGlassContainer() : nil;
-    self.drawnNativeGlassPath = container
-        ? @"native-glass-liquid-container"
-        : (nativeGlass ? @"native-glass-liquid"
-                       : @"native-unavailable-rim");
     [self diagLog:@"FG DRAWN highlight drag "
-        "style=%@ noshadow dark=%d src=%@",
-        self.drawnNativeGlassPath, (int)dark, source];
+        "style=liquid-refraction noshadow body=%@ dark=%d src=%@",
+        dark ? @"black0.07" : @"white0.09",
+        (int)dark, source];
     // Crossfade shallow frost -> super-transparent liquid:
     // frost blur alpha to 0, no tint/wash, gloss haze off
     // (0.12 whisper of edge light only), bright refraction
@@ -11048,38 +10900,13 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         options:UIViewAnimationOptionCurveEaseOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
-            // Apple's native liquid glass does the
-            // refraction; hand-drawn rim stays at 45% as
-            // supplement only (edge tick).
-            if (container) {
-                self.drawnTabHighlight.effect = container;
-                self.drawnTabHighlightNativeGlass.effect =
-                    nativeGlass;
-                self.drawnTabHighlightNativeGlass.alpha = 1.0;
-            } else if (nativeGlass) {
-                self.drawnTabHighlight.effect = nativeGlass;
-                self.drawnTabHighlightNativeGlass.alpha = 0.0;
-            } else {
-                self.drawnTabHighlight.effect = nil;
-            }
+            self.drawnTabHighlight.effect = nil;
             self.drawnTabHighlightFrost.alpha = 0.0;
             self.drawnTabHighlight.contentView.backgroundColor =
-                [UIColor clearColor];
-            self.drawnTabHighlight.layer.borderWidth = 0.0;
-            // Remove the tab bar's own glass blur beneath
-            // the pill while dragging — stacked blur is
-            // what killed native refraction/sharpness in
-            // liquidglass3-6. Faint fill keeps bar presence;
-            // restored on settle.
-            if (self.drawnTabBarGlass) {
-                self.drawnTabBarGlass.effect = nil;
-                self.drawnTabBarGlass.alpha = 0.0;
-            } else {
-                self.drawnTabGlass.effect = nil;
-            }
-            self.drawnTabGlass.contentView.backgroundColor =
-                dark ? [UIColor colorWithWhite:0.0 alpha:0.10]
-                     : [UIColor colorWithWhite:1.0 alpha:0.10];
+                CodaHighlightDragBodyColor(dark);
+            self.drawnTabHighlight.layer.borderWidth = 1.5;
+            self.drawnTabHighlight.layer.borderColor =
+                [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
         } completion:nil];
     [self drawnTabJellyStart];
 }
@@ -11192,14 +11019,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     BOOL dark = (self.drawnAppearanceStyle ==
                  UIUserInterfaceStyleDark);
     [self.drawnTabHighlight removeFromSuperview];
-    if (self.drawnTabBarGlass) {
-        [self.drawnTabGlass.contentView
-            insertSubview:self.drawnTabHighlight
-            aboveSubview:self.drawnTabBarGlass];
-    } else {
-        [self.drawnTabGlass.contentView
-            insertSubview:self.drawnTabHighlight atIndex:0];
-    }
+    [self.drawnTabGlass.contentView
+        insertSubview:self.drawnTabHighlight atIndex:0];
     CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
     CGFloat tabH = self.drawnTabFrame.size.height;
     CGFloat centerX =
@@ -11211,20 +11032,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnTabHighlight.transform =
         CGAffineTransformIdentity;
     self.drawnTabHighlight.alpha = 1.0;
-    self.drawnTabHighlight.effect = CodaNativeFrostGlass(dark);
-    self.drawnTabHighlightNativeGlass.alpha = 0.0;
-    self.drawnTabHighlightNativeGlass.effect = nil;
-    if (self.drawnTabBarGlass) {
-        self.drawnTabBarGlass.effect = CodaGlassEffect();
-        self.drawnTabBarGlass.alpha = 1.0;
-    } else {
-        self.drawnTabGlass.effect = CodaGlassEffect();
-    }
-    self.drawnTabGlass.contentView.backgroundColor =
-        [UIColor clearColor];
-    self.drawnTabHighlightFrost.alpha = 0.0;
+    self.drawnTabHighlight.effect = nil;
+    self.drawnTabHighlightFrost.alpha =
+        kCodaHighlightRestFrostAlpha;
     self.drawnTabHighlight.contentView.backgroundColor =
-        [UIColor clearColor];
+        CodaHighlightWashColor(dark);
     self.drawnTabHighlight.layer.borderWidth = 0.5;
     self.drawnTabHighlight.layer.borderColor =
         CodaHighlightRestBorderColor(dark).CGColor;
@@ -11232,9 +11044,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [self drawnTabHighlightUpdateEdgeLayers];
     [self drawnTabRestoreIconsIntoButtons];
     [self diagLog:@"FG DRAWN highlight rest "
-        "style=native-glass-frost%@ tint=%@ dark=%d src=settle",
-        self.drawnTabBarGlass ? @"-container" : @"",
-        dark ? @"black0.38" : @"white0.42", (int)dark];
+        "style=ultrathin-blur-072 wash=%@ dark=%d src=settle",
+        dark ? @"white0.05" : @"white0.07", (int)dark];
     self.drawnTabJellySettleIndex = -1;
     self.drawnTabDragLifted = NO;
     self.drawnTabDragSettling = NO;
@@ -11264,20 +11075,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         options:UIViewAnimationOptionCurveEaseOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
-            self.drawnTabHighlight.effect =
-                CodaNativeFrostGlass(dark);
-            self.drawnTabHighlightNativeGlass.alpha = 0.0;
-            if (self.drawnTabBarGlass) {
-                self.drawnTabBarGlass.effect = CodaGlassEffect();
-                self.drawnTabBarGlass.alpha = 1.0;
-            } else {
-                self.drawnTabGlass.effect = CodaGlassEffect();
-            }
-            self.drawnTabGlass.contentView.backgroundColor =
-                [UIColor clearColor];
-            self.drawnTabHighlightFrost.alpha = 0.0;
+            self.drawnTabHighlight.effect = nil;
+            self.drawnTabHighlightFrost.alpha =
+                kCodaHighlightRestFrostAlpha;
             self.drawnTabHighlight.contentView.backgroundColor =
-                [UIColor clearColor];
+                CodaHighlightWashColor(dark);
             self.drawnTabHighlight.layer.borderWidth = 0.5;
             self.drawnTabHighlight.layer.borderColor =
                 CodaHighlightRestBorderColor(dark).CGColor;
