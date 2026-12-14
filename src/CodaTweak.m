@@ -8235,7 +8235,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // background and ignores minority card colours.
     long hist[256] = {0};
     long count = 0;
-    size_t y0 = (size_t)(h * 0.05), y1 = (size_t)(h * 0.85);
+    size_t y0 = (size_t)(h * 0.02), y1 = (size_t)(h * 0.98);
     for (size_t y = y0; y < y1; y++) {
         for (size_t x = 0; x < w; x++) {
             const uint8_t *p = px + (y * w + x) * 4;
@@ -8249,13 +8249,23 @@ static void collectAccessibleElementsInView(UIView *view,
         }
     }
     if (!count) return -1;
-    long half = count / 2, acc = 0;
-    int medianByte = 0;
-    for (int i = 0; i < 256; i++) {
-        acc += hist[i];
-        if (acc > half) { medianByte = i; break; }
+    // v1.31 whole-page verdict (user: judge the whole
+    // page's overall light/dark, not the bar area):
+    // dominant background = smoothed histogram mode
+    // over the full page height (hosts hidden above).
+    // Scrolling cards/text are minority colours and
+    // cannot drag the mode across thresholds the way
+    // a mean/median over content could.
+    long binCount[32] = {0};
+    for (int i = 0; i < 256; i++) binCount[i / 8] += hist[i];
+    int bestBin = 0; long bestScore = -1;
+    for (int b = 0; b < 32; b++) {
+        long score = binCount[b] * 2 +
+            (b > 0 ? binCount[b - 1] : 0) +
+            (b < 31 ? binCount[b + 1] : 0);
+        if (score > bestScore) { bestScore = score; bestBin = b; }
     }
-    CGFloat result = (CGFloat)medianByte / 255.0;
+    CGFloat result = ((CGFloat)bestBin * 8.0 + 4.0) / 255.0;
     // liquidglass20: a black sample (lum < 0.10) taken
     // during the resume window is the window rendered
     // before its first real frame (user log 2026-12-14:
