@@ -3385,6 +3385,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
     if (!portrait) {
+        // v1.32: landscape is completely untouched in all
+        // three styles (user report 2026-12-14: iOS 26
+        // landscape native bar flipped colour while
+        // scrolling). Clear every plugin appearance
+        // override and pending appearance window so no
+        // portrait verdict can leak into the native bar;
+        // appearance sampling/updating is portrait-gated
+        // below, so nothing re-applies it in landscape.
+        self.barHost.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
+        self.drawnHost.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
+        self.appearanceResumeUntil = 0;
+        self.appearancePageRefreshUntil = 0;
+        self.appearanceScrollFreezeUntil = 0;
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        [self diagLog:@"FG appearance landscape-untouched style=%@", style];
         [self teardownDrawnStyleWithReason:@"landscape"];
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
@@ -4150,6 +4168,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [NSLayoutConstraint deactivateConstraints:self.barHostWindowConstraints];
         self.barHostWindowConstraints = nil;
     }
+    self.barHost.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleUnspecified;
     [self.barHost removeFromSuperview];
     self.barHost = nil;
     self.barRow = nil;
@@ -4286,6 +4306,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)restoreStockBar {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
+    // v1.32 landscape/original: native chrome traits are
+    // the system's alone — clear any override that could
+    // have reached the tab bar / accessory.
+    tabs.tabBar.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleUnspecified;
+    tabs.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleUnspecified;
 
     // Show the native tab bar again (no-op where the API is absent).
     CodaSetTabBarHidden(tabs, NO);
@@ -4298,6 +4325,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // passthrough graphics view gets the same reset (it may have
     // been moved on its own in the sibling case).
     if (self.accessoryView) {
+        self.accessoryView.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
         self.accessoryView.transform = CGAffineTransformIdentity;
         self.accessoryView.alpha = 1.0;
         self.accessoryView.layer.mask = nil;
@@ -6740,6 +6769,22 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         ![identity isEqualToString:self.lastTrackIdentity];
     if (identity.length > 0) self.lastTrackIdentity = identity;
     if (identityChanged) {
+        // v1.32 pause audit: metadata identity can settle
+        // (album/duration arriving) right after an explicit
+        // pause tap; that must not resurrect the loading
+        // spinner / playing intent the user just cancelled.
+        // A real song tap later (outside this window, or
+        // with rate already playing) still spins as before.
+        if (!self.playIntentPlaying && !ratePlaying &&
+            self.hasOptimisticPlayPause &&
+            self.optimisticPlayPauseTime &&
+            [[NSDate date] timeIntervalSinceDate:
+                self.optimisticPlayPauseTime] < 2.5) {
+            [self diagLog:@"FG play-state identity-after-pause ignored identity=%@", identity];
+            self.playPauseShowsPlaying = NO;
+            [self applyPlayButtonState];
+            return;
+        }
         self.playIntentPlaying = YES;
         // Elapsed from the previous track proves nothing about
         // this one; require a fresh advance to end loading.
@@ -8190,6 +8235,8 @@ static void collectAccessibleElementsInView(UIView *view,
 /// fails. Throttled to one render per 0.4s.
 - (CGFloat)pageLuminanceSampled:(BOOL *)outOK {
     if (outOK) *outOK = NO;
+    // v1.32: never sample (window render) in landscape.
+    if (![self isPortraitInterface]) return -1;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (self.appearanceSampleTime > 0 &&
         now - self.appearanceSampleTime < 0.4 &&
@@ -8603,6 +8650,7 @@ static void collectAccessibleElementsInView(UIView *view,
 }
 
 - (void)appearanceResumeBurst {
+    if (![self isPortraitInterface]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     self.appearanceResumeStart = now;
     // liquidglass20: window covers the 0.5s retry phase
@@ -8641,6 +8689,7 @@ static void collectAccessibleElementsInView(UIView *view,
 /// Now Playing's own colour is never sampled; modal
 /// exit re-opens the window in the resolver.
 - (void)appearancePageChangeRefresh:(NSString *)reason {
+    if (![self isPortraitInterface]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     // Coalesce: one push fires willAppear on several
     // nested controllers; one burst covers them all.
@@ -8718,6 +8767,7 @@ static void collectAccessibleElementsInView(UIView *view,
 /// heartbeat + page appearance), showBarRow and the 1s
 /// Now Playing refresh, so page pushes flip it promptly.
 - (void)safariUpdateAppearance {
+    if (![self isPortraitInterface]) return;
     if (!self.barHost || self.drawnActive) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
     NSString *detail = nil;
@@ -10134,6 +10184,7 @@ static void collectAccessibleElementsInView(UIView *view,
 /// glass, selected tab Coda red, capsule icon red. Change-only:
 /// no work and no log unless the style actually flips.
 - (void)drawnUpdateAppearance {
+    if (![self isPortraitInterface]) return;
     if (!self.drawnHost) return;
     NSString *detail = nil;
     UIUserInterfaceStyle style =
@@ -11318,6 +11369,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     BOOL wasActive = self.drawnActive;
     self.drawnActive = NO;
     [self drawnStopDisplayLink];
+    self.drawnHost.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleUnspecified;
     [self.drawnHost removeFromSuperview];
     self.drawnAnimating = NO;
     self.drawnMorphVelocity = 0.0;
