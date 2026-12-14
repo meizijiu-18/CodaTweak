@@ -1179,56 +1179,33 @@ static UIVisualEffect *CodaHighlightGlassEffect(BOOL dark) {
     return [UIBlurEffect effectWithStyle:
         UIBlurEffectStyleSystemUltraThinMaterial];
 }
-/// At-rest fill over the ultra-thin blur: slight white
-/// brightening only. Kept low so iOS 26 does not regress
-/// to the too-frosted/washed complaint.
+/// At-rest fill over the half-strength ultra-thin blur
+/// (liquidglass7: full-strength ultra-thin read 太模糊
+/// on device, user 2026-12-14 "稍微浅一点和原版一致";
+/// blur now runs at alpha 0.5 in a subview, wash lowered
+/// to match). Slight white brightening only.
 static UIColor *CodaHighlightWashColor(BOOL dark) {
     return dark
-        ? [UIColor colorWithWhite:1.0 alpha:0.05]
-        : [UIColor colorWithWhite:1.0 alpha:0.08];
+        ? [UIColor colorWithWhite:1.0 alpha:0.03]
+        : [UIColor colorWithWhite:1.0 alpha:0.05];
 }
 /// Soft at-rest rim: native rest pill has no defined bright
 /// edge. Separator colour read as a drawn capsule outline.
 static UIColor *CodaHighlightRestBorderColor(BOOL dark) {
     return dark
-        ? [UIColor colorWithWhite:1.0 alpha:0.16]
-        : [UIColor colorWithWhite:1.0 alpha:0.30];
+        ? [UIColor colorWithWhite:1.0 alpha:0.14]
+        : [UIColor colorWithWhite:1.0 alpha:0.25];
 }
 
-/// Press-hold/drag liquid glass: CLEAR UIGlassEffect style,
-/// interactive, NO tint in light mode (white tint is what
-/// made clear read milky in liquidglass3/4), near-no tint
-/// in dark. Brightness comes from the gloss gradient and
-/// rim applied by the lift, not from fill.
-static UIVisualEffect *CodaHighlightDragGlassEffect(BOOL dark) {
-    UIColor *tint = dark
-        ? [UIColor colorWithWhite:0.0 alpha:0.04] : nil;
-    Class glassClass = NSClassFromString(@"UIGlassEffect");
-    if (glassClass) {
-        UIVisualEffect *effect = nil;
-        SEL styleSel = NSSelectorFromString(@"glassEffectWithStyle:");
-        if ([glassClass respondsToSelector:styleSel]) {
-            // UIGlassEffectStyleClear = 1 (透亮液态玻璃).
-            effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
-                glassClass, styleSel, 1);
-        }
-        if (!effect) effect = [[glassClass alloc] init];
-        if ([effect isKindOfClass:[UIVisualEffect class]]) {
-            SEL tintSel = NSSelectorFromString(@"setTintColor:");
-            if (tint && [effect respondsToSelector:tintSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(effect, tintSel, tint);
-            }
-            SEL interactiveSel = NSSelectorFromString(@"setInteractive:");
-            if ([effect respondsToSelector:interactiveSel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(
-                    effect, interactiveSel, YES);
-            }
-            return effect;
-        }
-    }
-    return [UIBlurEffect effectWithStyle:
-        UIBlurEffectStyleSystemUltraThinMaterial];
-}
+/// Press-hold/drag liquid glass (liquidglass7): NO effect
+/// at all — super-transparent rim-only capsule. Clear
+/// UIGlassEffect stacked over the tab glass still blurred
+/// the icons/text beneath (liquidglass6 device verdict:
+/// "拖动的时候还是模糊的，看不到下面按钮的图案和文字";
+/// user then asked "拖动的时候胶囊变超透明液态"), so
+/// maximum transparency wins over a real glass effect:
+/// frost subview alpha 0, clear fill, bright rim, whisper
+/// of gloss, icons/labels lifted above the pill.
 
 #pragma mark - PlayerService bridge (runtime-resolved addresses)
 
@@ -2314,6 +2291,11 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CFTimeInterval drawnTabJellyLastTime;
 @property (nonatomic, assign) NSInteger drawnTabPressToken;
 @property (nonatomic, weak) CAGradientLayer *drawnTabHighlightGloss;
+// v1.31 liquidglass7: half-strength frost blur subview
+// inside the highlight (alpha 0.5 at rest, 0 while
+// dragging) + flag for icons/labels lifted above pill.
+@property (nonatomic, weak) UIVisualEffectView *drawnTabHighlightFrost;
+@property (nonatomic, assign) BOOL drawnTabIconsLifted;
 @property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *drawnTabButtons;
 @property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnTabIcons;
@@ -8923,7 +8905,22 @@ static void collectAccessibleElementsInView(UIView *view,
     // drawnUpdateAppearance.
     UIVisualEffectView *highlight =
         [self drawnGlassWithCornerRadius:27.0];
-    highlight.effect = CodaHighlightGlassEffect(NO);
+    // liquidglass7: the highlight's own effect stays nil in
+    // BOTH states. Rest frost = ultra-thin blur subview at
+    // alpha 0.5 (half strength, 浅一点 like native; full
+    // strength was 太模糊 on device). Drag = 超透明液态:
+    // frost alpha 0, no tint/wash/gloss haze, rim only, so
+    // icons/text/colours beneath show sharp.
+    highlight.effect = nil;
+    UIVisualEffectView *frost = [[UIVisualEffectView alloc]
+        initWithEffect:CodaHighlightGlassEffect(NO)];
+    frost.frame = highlight.bounds;
+    frost.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                             UIViewAutoresizingFlexibleHeight;
+    frost.alpha = 0.5;
+    frost.userInteractionEnabled = NO;
+    [highlight.contentView addSubview:frost];
+    self.drawnTabHighlightFrost = frost;
     highlight.contentView.backgroundColor =
         CodaHighlightWashColor(NO);
     highlight.layer.borderColor =
@@ -9062,13 +9059,20 @@ static void collectAccessibleElementsInView(UIView *view,
         UIButton *button = self.drawnTabButtons[(NSUInteger)i];
         button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
                                   buttonW, tabH);
-        UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
-        icon.frame = [self drawnIconFrameForIndex:i image:icon.image
-            center:CGPointMake(buttonW / 2.0, kDrawnTabIconCenterY)];
-        UILabel *label = self.drawnTabLabels[(NSUInteger)i];
-        label.frame = CGRectMake(0,
-            kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
-            buttonW, kDrawnTabLabelHeight);
+        // liquidglass7: while dragging, icons/labels live in
+        // the host above the pill; layout must not write
+        // button-space frames into them.
+        if (!self.drawnTabIconsLifted) {
+            UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+            icon.frame = [self drawnIconFrameForIndex:i
+                image:icon.image
+                center:CGPointMake(buttonW / 2.0,
+                                   kDrawnTabIconCenterY)];
+            UILabel *label = self.drawnTabLabels[(NSUInteger)i];
+            label.frame = CGRectMake(0,
+                kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
+                buttonW, kDrawnTabLabelHeight);
+        }
     }
     // Selected highlight measured native: 124x54pt
     // (tabW-2 x tabH-8), centred on the selected item centre,
@@ -9190,22 +9194,24 @@ static void collectAccessibleElementsInView(UIView *view,
     // effect instance per appearance flip — never tint the
     // shared cached glass effect.
     if (self.drawnTabDragLifted) {
-        // Mid press-drag: stay on liquid drag glass; the settle
-        // restores the at-rest fill for the new appearance.
-        self.drawnTabHighlight.effect =
-            CodaHighlightDragGlassEffect(dark);
+        // Mid press-drag: stay 超透明 rim-only; the settle
+        // restores the at-rest frost for the new appearance.
+        self.drawnTabHighlight.effect = nil;
+        self.drawnTabHighlightFrost.alpha = 0.0;
         self.drawnTabHighlight.contentView.backgroundColor =
             [UIColor clearColor];
-        [self diagLog:@"FG DRAWN highlight drag style=clear "
-            "tint=%@ wash=clear dark=%d src=appearance",
-            dark ? @"black0.04" : @"none", (int)dark];
+        [self diagLog:@"FG DRAWN highlight drag "
+            "style=supertransparent rim-only dark=%d "
+            "src=appearance", (int)dark];
     } else {
-        self.drawnTabHighlight.effect = CodaHighlightGlassEffect(dark);
+        self.drawnTabHighlight.effect = nil;
+        self.drawnTabHighlightFrost.alpha = 0.5;
         self.drawnTabHighlight.contentView.backgroundColor =
             CodaHighlightWashColor(dark);
-        [self diagLog:@"FG DRAWN highlight rest style=ultrathin-blur "
-            "tint=none wash=%@ dark=%d src=appearance",
-            dark ? @"white0.05" : @"white0.08", (int)dark];
+        [self diagLog:@"FG DRAWN highlight rest "
+            "style=ultrathin-blur-half wash=%@ dark=%d "
+            "src=appearance",
+            dark ? @"white0.03" : @"white0.05", (int)dark];
     }
     [self drawnRefreshTabSelection];
     [self diagLog:@"FG DRAWN appearance %@ %@",
@@ -9243,8 +9249,8 @@ static void collectAccessibleElementsInView(UIView *view,
         // Keep the frame at the (possibly newly arrived)
         // image's intrinsic size, centred on the native
         // item centre, without disturbing the highlight slide.
-        if (!self.drawnAnimating && icon.image &&
-            self.drawnTabFrame.size.width > 0) {
+        if (!self.drawnAnimating && !self.drawnTabIconsLifted &&
+            icon.image && self.drawnTabFrame.size.width > 0) {
             CGFloat buttonW = self.drawnTabFrame.size.width / 3.0 + 4.0;
             icon.frame = [self drawnIconFrameForIndex:i image:icon.image
                 center:CGPointMake(buttonW / 2.0, kDrawnTabIconCenterY)];
@@ -9524,6 +9530,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         button.frame = CGRectMake(centerX - buttonW / 2.0, 0,
                                   buttonW, glassBounds.size.height);
         UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        if (self.drawnTabIconsLifted) continue;
         CGFloat iconCenterY = CodaDrawnLerp(
             CGRectGetMinY(self.drawnTabFrame) + kDrawnTabIconCenterY,
             capsuleCenterY, converge) -
@@ -10630,8 +10637,67 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnTabLabels[(NSUInteger)i].textColor = c;
     }
 }
-/// Press: lift the pill into the host overlay as clear
-/// liquid glass and hand its frame to the jelly spring.
+/// liquidglass7 layering: while dragging, the pill sits in
+/// the host overlay ABOVE the tab glass (overflow) but the
+/// icons/labels must stay crisp ABOVE the pill (user:
+/// "看不到下面那些按钮的图案和文字" / "拖动的时候胶囊
+/// 变超透明液态"). Icons/labels are interaction-disabled,
+/// so reparenting them to the host (frames converted)
+/// does not affect button touches or the pan. Restored
+/// into their buttons on settle finish, frames recomputed
+/// with the exact layout formula — no jump.
+- (void)drawnTabLiftIconsAbovePill {
+    if (self.drawnTabIconsLifted || !self.drawnHost) return;
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabButtons.count; i++) {
+        UIButton *button = self.drawnTabButtons[(NSUInteger)i];
+        UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        UILabel *label = self.drawnTabLabels[(NSUInteger)i];
+        CGRect iconRect = [self.drawnHost convertRect:icon.frame
+                                             fromView:button];
+        CGRect labelRect = [self.drawnHost convertRect:label.frame
+                                              fromView:button];
+        [icon removeFromSuperview];
+        [label removeFromSuperview];
+        [self.drawnHost addSubview:icon];
+        [self.drawnHost addSubview:label];
+        icon.frame = iconRect;
+        label.frame = labelRect;
+    }
+    self.drawnTabIconsLifted = YES;
+}
+- (void)drawnTabRestoreIconsIntoButtons {
+    if (!self.drawnTabIconsLifted) return;
+    self.drawnTabIconsLifted = NO;
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGFloat buttonW = tabW + 4.0;
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabButtons.count; i++) {
+        UIButton *button = self.drawnTabButtons[(NSUInteger)i];
+        UIImageView *icon = self.drawnTabIcons[(NSUInteger)i];
+        UILabel *label = self.drawnTabLabels[(NSUInteger)i];
+        [icon removeFromSuperview];
+        [label removeFromSuperview];
+        [button addSubview:icon];
+        [button addSubview:label];
+        icon.alpha = 1.0;
+        icon.transform = CGAffineTransformIdentity;
+        icon.frame = [self drawnIconFrameForIndex:i
+            image:icon.image
+            center:CGPointMake(buttonW / 2.0,
+                               kDrawnTabIconCenterY)];
+        label.alpha = 1.0;
+        label.frame = CGRectMake(0,
+            kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
+            buttonW, kDrawnTabLabelHeight);
+        (void)tabH;
+    }
+}
+
+/// Press: lift the pill into the host overlay as
+/// super-transparent liquid (rim only) and hand its frame
+/// to the jelly spring.
 /// Idempotent — a fresh press during the settle spring
 /// just re-grabs it (lift value carries over, no jump).
 - (void)drawnTabDragLiftWithSource:(NSString *)source {
@@ -10648,6 +10714,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         [self.drawnTabHighlight removeFromSuperview];
         [self.drawnHost addSubview:self.drawnTabHighlight];
         self.drawnTabHighlight.frame = hostRect;
+        [self drawnTabLiftIconsAbovePill];
         self.drawnTabDragLifted = YES;
         self.drawnTabDragging = YES;
         NSInteger sel = self.tabBarController ?
@@ -10666,23 +10733,29 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     BOOL dark = (self.drawnAppearanceStyle ==
                  UIUserInterfaceStyleDark);
     self.drawnTabHighlight.alpha = 1.0;
-    [self diagLog:@"FG DRAWN highlight drag style=clear "
-        "tint=%@ wash=clear dark=%d src=%@",
-        dark ? @"black0.04" : @"none", (int)dark, source];
-    // Crossfade frost -> liquid + gloss/rim; the jelly
-    // spring owns the frame (lift bounce included).
+    [self diagLog:@"FG DRAWN highlight drag "
+        "style=supertransparent rim-only dark=%d src=%@",
+        (int)dark, source];
+    // Crossfade shallow frost -> super-transparent liquid:
+    // frost blur alpha to 0, no tint/wash, gloss haze off
+    // (0.12 whisper of edge light only), bright refraction
+    // rim. Clear UIGlassEffect in this stack still added
+    // blur/milk over the icons (liquidglass6 verdict), so
+    // the drag pill body is effect=nil — maximum
+    // transparency, icons/text above it stay sharp. The
+    // jelly spring owns the frame (lift bounce included).
     [UIView animateWithDuration:0.18 delay:0
         options:UIViewAnimationOptionCurveEaseOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
-            self.drawnTabHighlight.effect =
-                CodaHighlightDragGlassEffect(dark);
+            self.drawnTabHighlight.effect = nil;
+            self.drawnTabHighlightFrost.alpha = 0.0;
             self.drawnTabHighlight.contentView.backgroundColor =
                 [UIColor clearColor];
             self.drawnTabHighlight.layer.borderWidth = 1.0;
             self.drawnTabHighlight.layer.borderColor =
-                [UIColor colorWithWhite:1.0 alpha:0.75].CGColor;
-            self.drawnTabHighlightGloss.opacity = 1.0;
+                [UIColor colorWithWhite:1.0 alpha:0.85].CGColor;
+            self.drawnTabHighlightGloss.opacity = 0.12;
         } completion:nil];
     [self drawnTabJellyStart];
 }
@@ -10809,8 +10882,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnTabHighlight.transform =
         CGAffineTransformIdentity;
     self.drawnTabHighlight.alpha = 1.0;
-    self.drawnTabHighlight.effect =
-        CodaHighlightGlassEffect(dark);
+    self.drawnTabHighlight.effect = nil;
+    self.drawnTabHighlightFrost.alpha = 0.5;
     self.drawnTabHighlight.contentView.backgroundColor =
         CodaHighlightWashColor(dark);
     self.drawnTabHighlight.layer.borderWidth = 0.5;
@@ -10819,9 +10892,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnTabHighlightGloss.opacity = 0.0;
     self.drawnTabHighlightGloss.frame =
         self.drawnTabHighlight.bounds;
-    [self diagLog:@"FG DRAWN highlight rest style=ultrathin-blur "
-        "tint=none wash=%@ dark=%d src=settle",
-        dark ? @"white0.05" : @"white0.08", (int)dark];
+    [self drawnTabRestoreIconsIntoButtons];
+    [self diagLog:@"FG DRAWN highlight rest "
+        "style=ultrathin-blur-half wash=%@ dark=%d src=settle",
+        dark ? @"white0.03" : @"white0.05", (int)dark];
     self.drawnTabJellySettleIndex = -1;
     self.drawnTabDragLifted = NO;
     self.drawnTabDragSettling = NO;
@@ -10851,8 +10925,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         options:UIViewAnimationOptionCurveEaseOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
-            self.drawnTabHighlight.effect =
-                CodaHighlightGlassEffect(dark);
+            self.drawnTabHighlight.effect = nil;
+            self.drawnTabHighlightFrost.alpha = 0.5;
             self.drawnTabHighlight.contentView.backgroundColor =
                 CodaHighlightWashColor(dark);
             self.drawnTabHighlight.layer.borderWidth = 0.5;
