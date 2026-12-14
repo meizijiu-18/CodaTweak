@@ -9099,7 +9099,16 @@ static void collectAccessibleElementsInView(UIView *view,
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
     NSMutableArray<NSString *> *iconSources = [NSMutableArray array];
     for (NSInteger i = 0; i < 3; i++) {
-        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        // liquidglass13: Custom, not System — iOS 26 system
+        // buttons paint a grey capsule highlight background
+        // while pressed; during press-drag that capsule
+        // stayed behind at the pressed tab like a trailing
+        // shadow/ghost while the lens pill moved away
+        // (user video 2026-12-14 "拖动的时候还是有一个
+        // 阴影会移出来"). Icon/label are subviews, touch
+        // events identical.
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.adjustsImageWhenHighlighted = NO;
         button.tag = 2000 + i;
         [button addTarget:self action:@selector(drawnTabButtonTapped:)
             forControlEvents:UIControlEventTouchUpInside];
