@@ -2217,6 +2217,8 @@ static NSString *CodaShortClassName(Class cls) {
 // v1.31 liquidglass18: page-luminance appearance verdict
 // shared by drawn + Safari hosts (dark-mode light pages).
 @property (nonatomic, assign) CGFloat appearanceLuminance;
+@property (nonatomic, assign) CGFloat appearanceDarkFrac;
+@property (nonatomic, assign) CGFloat appearanceLightFrac;
 @property (nonatomic, assign) CFAbsoluteTime appearanceSampleTime;
 @property (nonatomic, assign) UIUserInterfaceStyle appearancePendingStyle;
 @property (nonatomic, assign) CFAbsoluteTime appearancePendingSince;
@@ -8489,8 +8491,17 @@ static void collectAccessibleElementsInView(UIView *view,
     // flip report); the median tracks the page's own
     // background and ignores minority card colours.
     long hist[256] = {0};
-    long count = 0;
+    long count = 0, darkCount = 0, lightCount = 0;
     size_t y0 = (size_t)(h * 0.02), y1 = (size_t)(h * 0.98);
+    // v1.32 dark-mode fix (iOS 26 report 2026-12-14):
+    // a dark page with one large light album card made
+    // the whole-page dominant bin read light, so the
+    // drawn bar flipped white on dark pages. Judge the
+    // page BACKGROUND instead: pixels in the left/right
+    // margin strips (page bg shows there, cards are
+    // inset) vote in hist; whole-page dark/light pixel
+    // fractions gate the verdict in the resolver.
+    size_t margin = w / 12; if (margin < 1) margin = 1;
     for (size_t y = y0; y < y1; y++) {
         for (size_t x = 0; x < w; x++) {
             const uint8_t *p = px + (y * w + x) * 4;
@@ -8499,11 +8510,18 @@ static void collectAccessibleElementsInView(UIView *view,
                                 0.0722 * p[2]);
             if (lumByte < 0) lumByte = 0;
             if (lumByte > 255) lumByte = 255;
-            hist[lumByte]++;
+            if (lumByte <= 64) darkCount++;
+            if (lumByte >= 150) lightCount++;
+            if (x < margin || x >= w - margin)
+                hist[lumByte]++;
             count++;
         }
     }
     if (!count) return -1;
+    self.appearanceDarkFrac =
+        (CGFloat)darkCount / (CGFloat)count;
+    self.appearanceLightFrac =
+        (CGFloat)lightCount / (CGFloat)count;
     // v1.31 whole-page verdict (user: judge the whole
     // page's overall light/dark, not the bar area):
     // dominant background = smoothed histogram mode
@@ -8528,8 +8546,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // Do not cache it, so the next burst phase re-samples
     // instead of the throttle replaying the black frame.
     if (result < 0.10 &&
-        (now < self.appearanceResumeUntil ||
-         now < self.appearancePageRefreshUntil)) {
+        now < self.appearanceResumeUntil) {
         if (outOK) *outOK = YES;
         return result;
     }
@@ -8717,7 +8734,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // counts as dark.
     BOOL blackIgnored = NO;
     if (sampled && lum < 0.10 &&
-        (resuming || pageRefreshing || !window || window.hidden ||
+        (resuming || !window || window.hidden ||
          tabs.presentedViewController != nil)) {
         sampled = NO;
         blackIgnored = YES;
@@ -8730,9 +8747,18 @@ static void collectAccessibleElementsInView(UIView *view,
     // v1.32 test1: wider hysteresis band (was
     // 0.60/0.40) so colourful pages sit in the keep
     // band instead of crossing a threshold.
-    if (sampled && lum >= 0.65) {
+    // Asymmetric gates: light only on a genuinely
+    // light page (light margin background AND most of
+    // the page light AND little dark), so a dark page
+    // with light cards can never flip the bar white;
+    // dark when the margin background is dark or a
+    // large share of the page is dark.
+    if (sampled && lum >= 0.65 &&
+        self.appearanceLightFrac >= 0.35 &&
+        self.appearanceDarkFrac <= 0.30) {
         verdict = UIUserInterfaceStyleLight; src = @"lum";
-    } else if (sampled && lum <= 0.35) {
+    } else if (sampled && (lum <= 0.35 ||
+               self.appearanceDarkFrac >= 0.45)) {
         verdict = UIUserInterfaceStyleDark; src = @"lum";
     } else if (!sampled &&
                current != UIUserInterfaceStyleUnspecified &&
@@ -8768,8 +8794,9 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     if (outDetail) {
         *outDetail = [NSString stringWithFormat:
-            @"lum=%.2f src=%@ win=%ld scroll=%ld acc=%ld tab=%ld",
-            sampled ? lum : -1.0, src, (long)winStyle,
+            @"lum=%.2f darkF=%.2f lightF=%.2f src=%@ win=%ld scroll=%ld acc=%ld tab=%ld",
+            sampled ? lum : -1.0, self.appearanceDarkFrac,
+            self.appearanceLightFrac, src, (long)winStyle,
             (long)scrollStyle, (long)accStyle, (long)tabStyle];
     }
     // v1.31 hard rule (iOS 26 scrolling flips): outside
