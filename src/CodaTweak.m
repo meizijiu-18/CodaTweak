@@ -2220,6 +2220,14 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CFAbsoluteTime appearanceSampleTime;
 @property (nonatomic, assign) UIUserInterfaceStyle appearancePendingStyle;
 @property (nonatomic, assign) CFAbsoluteTime appearancePendingSince;
+// v1.31 liquidglass19: foreground-resume burst window.
+// Returning from background, both bars showed the wrong
+// colour first and corrected ~1s later (0.4s sample
+// throttle + 0.25s sustain + 1s heartbeat). Inside this
+// window sampling is unthrottled and verdicts apply at
+// once; the last verdict is never reset on resume.
+@property (nonatomic, assign) CFAbsoluteTime appearanceResumeStart;
+@property (nonatomic, assign) CFAbsoluteTime appearanceResumeUntil;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -2409,6 +2417,8 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)drawnHideAccessoryWithTabs:(UITabBarController *)tabs;
 - (void)drawnRefreshZOrder;
 - (void)safariUpdateAppearance;
+- (void)drawnUpdateAppearance;
+- (void)appearanceResumeBurst;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
 // v1.26 (eighth pass, diagnostic only) forward declarations
@@ -3380,6 +3390,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
+        // liquidglass19: correct bar colour on the first
+        // visible frame after return (both styles).
+        [strongSelf appearanceResumeBurst];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -7876,7 +7889,8 @@ static void collectAccessibleElementsInView(UIView *view,
     if (outOK) *outOK = NO;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (self.appearanceSampleTime > 0 &&
-        now - self.appearanceSampleTime < 0.4) {
+        now - self.appearanceSampleTime < 0.4 &&
+        now >= self.appearanceResumeUntil) {
         if (outOK) *outOK = YES;
         return self.appearanceLuminance;
     }
@@ -7955,12 +7969,20 @@ static void collectAccessibleElementsInView(UIView *view,
         UIUserInterfaceStyleUnspecified;
     BOOL sampled = NO;
     CGFloat lum = [self pageLuminanceSampled:&sampled];
+    BOOL resuming =
+        CFAbsoluteTimeGetCurrent() < self.appearanceResumeUntil;
     UIUserInterfaceStyle verdict = current;
     NSString *src = @"keep";
     if (sampled && lum >= 0.60) {
         verdict = UIUserInterfaceStyleLight; src = @"lum";
     } else if (sampled && lum <= 0.40) {
         verdict = UIUserInterfaceStyleDark; src = @"lum";
+    } else if (!sampled && resuming &&
+               current != UIUserInterfaceStyleUnspecified) {
+        // Resume with no sample yet (window not rendered):
+        // keep the preserved verdict, never flip to the
+        // trait/system default for the first frames.
+        verdict = current; src = @"resume-keep";
     } else if (!sampled) {
         // Trait fallback: page-light beats window-dark
         // (dark-mode light page), page-dark beats
@@ -7991,7 +8013,7 @@ static void collectAccessibleElementsInView(UIView *view,
             sampled ? lum : -1.0, src, (long)winStyle,
             (long)scrollStyle, (long)accStyle, (long)tabStyle];
     }
-    if (current == UIUserInterfaceStyleUnspecified ||
+    if (resuming || current == UIUserInterfaceStyleUnspecified ||
         verdict == current) {
         self.appearancePendingStyle =
             UIUserInterfaceStyleUnspecified;
@@ -8010,6 +8032,51 @@ static void collectAccessibleElementsInView(UIView *view,
         return verdict;
     }
     return current;
+}
+
+/// liquidglass19: foreground-resume appearance burst.
+/// The last verdict (drawnAppearanceStyle /
+/// safariAppearanceStyle) is preserved across background
+/// and never reset; here we only re-sample luminance
+/// immediately (first frame) and again at +0.1/+0.25s,
+/// applying instantly with no sustain delay, so the bar
+/// colour is already correct when it becomes visible.
+- (void)appearanceResumeSample:(NSString *)phase {
+    self.appearanceSampleTime = 0;
+    NSString *style = [self readStyle];
+    if ([style isEqualToString:kStyleScrollCollapse]) {
+        [self drawnUpdateAppearance];
+    } else if ([style isEqualToString:kStyleSafari]) {
+        [self safariUpdateAppearance];
+    }
+    [self diagLog:@"FG appearance resume phase=%@ dt=%.2fs "
+        "drawn=%ld safari=%ld lum=%.2f",
+        phase,
+        CFAbsoluteTimeGetCurrent() - self.appearanceResumeStart,
+        (long)self.drawnAppearanceStyle,
+        (long)self.safariAppearanceStyle,
+        self.appearanceLuminance];
+}
+
+- (void)appearanceResumeBurst {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    self.appearanceResumeStart = now;
+    self.appearanceResumeUntil = now + 0.6;
+    self.appearancePendingStyle = UIUserInterfaceStyleUnspecified;
+    [self appearanceResumeSample:@"0"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.1 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf appearanceResumeSample:@"0.1"];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.25 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf appearanceResumeSample:@"0.25"];
+    });
 }
 
 #pragma mark - Safari appearance mirroring
