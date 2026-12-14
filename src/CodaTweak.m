@@ -2476,7 +2476,6 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)removeAllPluginHostsForLandscape:(NSString *)reason;
 - (void)removeAllPluginHostsForLandscape:(NSString *)reason force:(BOOL)force;
 - (BOOL)deviceIsLandscape;
-- (void)landscapeDiagDump:(NSString *)reason;
 - (void)drawnStopDisplayLink;
 - (void)restoreHiddenBottomViews;
 - (void)drawnForegroundReturn;
@@ -3477,30 +3476,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                   usingBlock:^(NSNotification *note) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.enabled) return;
-        // v1.32: landscape hosts are removed before the
-        // first visible frame, ahead of the dedupe below —
-        // a deduped repeat must never skip the sweep.
+        // Landscape: remove plugin hosts before the first
+        // visible frame, ahead of the dedupe below (apply's
+        // landscape branch sweeps + restores original state).
         if (![strongSelf isPortraitInterface]) {
-            [strongSelf landscapeDiagDump:@"foreground-before"];
-            [strongSelf removeAllPluginHostsForLandscape:@"foreground"];
             [strongSelf applyCurrentStyle];
-            [strongSelf landscapeDiagDump:@"foreground-after"];
-            // A host recreated after the first sweep (maintain /
-            // modal-exit / SwiftUI rebuild) must not survive:
-            // re-sweep through the return transition.
-            for (NSNumber *d in @[@0.15, @0.4, @0.8]) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(d.doubleValue * NSEC_PER_SEC)),
-                    dispatch_get_main_queue(), ^{
-                    __strong typeof(weakSelf) s2 = weakSelf;
-                    if (s2 && ![s2 isPortraitInterface]) {
-                        [s2 removeAllPluginHostsForLandscape:
-                            [NSString stringWithFormat:@"foreground+%@", d]];
-                        if (d.doubleValue > 0.3)
-                            [s2 landscapeDiagDump:@"foreground-settled"];
-                    }
-                });
-            }
             return;
         }
         // Dedupe: the foreground notification can fire twice
@@ -4104,10 +4084,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     // v10: portrait only — never re-assert .onScrollDown in landscape.
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"maintain-scroll"];
-        return;
-    }
+    if (![self isPortraitInterface]) return;
     // v1.30 fully drawn: heartbeat maintenance for the drawn
     // bar (native chrome stays hidden, behaviour stays Never).
     [self maintainDrawnBar];
@@ -4166,27 +4143,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.enabled || !self.tabBarController) return;
     BOOL portrait = [self isPortraitInterface];
     BOOL wasPortrait = self.orientationKnown ? self.lastKnownPortrait : portrait;
-    if (self.orientationKnown && portrait == self.lastKnownPortrait) {
-        // v1.32: even with no orientation change, a plugin
-        // host surviving in landscape (foreground return)
-        // must be torn down.
-        if (!portrait) {
-            // Sweep by superview presence, not flags: a
-            // drawnHost in the window with drawnActive=NO
-            // was exactly the leak that survived v1.32.
-            [self removeAllPluginHostsForLandscape:@"heartbeat"];
-        }
-        return;
-    }
+    if (self.orientationKnown && portrait == self.lastKnownPortrait) return;
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
-    if (!portrait) {
-        // Direct rotation: dump BEFORE teardown so the log
-        // names the overlapping bottom element (the previous
-        // dump only ran on foreground return, so rotation
-        // overlap was invisible in logs).
-        [self landscapeDiagDump:@"rotation-begin"];
-    }
     if (portrait && !wasPortrait) {
         // Rotated back to portrait: SwiftUI may have rebuilt the
         // accessory (a new view) — drop the cached reference so
@@ -4198,22 +4157,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.passthroughTargetView = nil;
     }
     [self applyCurrentStyle];
-    if (!portrait) {
-        [self landscapeDiagDump:@"rotation-apply"];
-        __weak typeof(self) weakRot = self;
-        for (NSNumber *d in @[@0.15, @0.4, @0.8]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(d.doubleValue * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                __strong typeof(weakRot) s2 = weakRot;
-                if (s2 && ![s2 isPortraitInterface]) {
-                    [s2 removeAllPluginHostsForLandscape:
-                        [NSString stringWithFormat:@"rotation+%@", d]];
-                    [s2 landscapeDiagDump:@"rotation-settled"];
-                }
-            });
-        }
-    }
     if (portrait && !wasPortrait) {
         // v1.30 flash fix: the immediate apply above can run while
         // SwiftUI is still re-laying out the portrait accessory
@@ -4263,7 +4206,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([self deviceIsLandscape] && [self isPortraitInterface] &&
         (self.drawnActive || self.barHost.superview ||
          self.drawnHost.superview)) {
-        [self landscapeDiagDump:@"rotation-pre"];
         [self removeAllPluginHostsForLandscape:@"rotation-pre" force:YES];
         [self diagLog:@"FG landscape rotation-pre teardown device-landscape"];
     }
@@ -4330,173 +4272,37 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
-/// Detailed landscape diagnostic (user 2026-12-14: "不行就顺便
-/// 开相关日志"): orientation verdict inputs, every window's
-/// top-level subviews, tab view children, and native tab bar /
-/// accessory state — class/frame/alpha/hidden each — so a
-/// returned log identifies any overlapping element by name.
-- (void)landscapeDiagDump:(NSString *)reason {
-    UIInterfaceOrientation sb =
-        [UIApplication sharedApplication].statusBarOrientation;
-    UIWindow *hw = [self hostWindow];
-    [self diagLog:@"FG landscape-dump %@ portrait=%d sb=%ld win=%.0fx%.0f style=%@ drawnActive=%d barHost=%@ drawnHost=%@",
-        reason, (int)[self isPortraitInterface], (long)sb,
-        hw.bounds.size.width, hw.bounds.size.height,
-        [self readStyle], (int)self.drawnActive,
-        self.barHost.superview ? NSStringFromClass([self.barHost.superview class]) : @"-",
-        self.drawnHost.superview ? NSStringFromClass([self.drawnHost.superview class]) : @"-"];
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        [self diagLog:@"FG landscape-dump %@ window %@ %.0fx%.0f level=%.0f hidden=%d alpha=%.2f subs=%lu",
-            reason, NSStringFromClass([w class]),
-            w.bounds.size.width, w.bounds.size.height,
-            w.windowLevel, (int)w.hidden, w.alpha,
-            (unsigned long)w.subviews.count];
-        for (UIView *v in w.subviews) {
-            [self diagLog:@"FG landscape-dump %@   win-sub %@ frame=%.0f,%.0f %.0fx%.0f alpha=%.2f hidden=%d subs=%lu",
-                reason, NSStringFromClass([v class]),
-                v.frame.origin.x, v.frame.origin.y,
-                v.frame.size.width, v.frame.size.height,
-                v.alpha, (int)v.hidden,
-                (unsigned long)v.subviews.count];
-        }
-    }
-    UITabBarController *tabs = self.tabBarController;
-    if (tabs) {
-        [self diagLog:@"FG landscape-dump %@ tabBar frame=%.0f,%.0f %.0fx%.0f alpha=%.2f hidden=%d transform=%@",
-            reason, tabs.tabBar.frame.origin.x, tabs.tabBar.frame.origin.y,
-            tabs.tabBar.frame.size.width, tabs.tabBar.frame.size.height,
-            tabs.tabBar.alpha, (int)tabs.tabBar.hidden,
-            NSStringFromCGAffineTransform(tabs.tabBar.transform)];
-        for (UIView *v in tabs.view.subviews) {
-            [self diagLog:@"FG landscape-dump %@   tabs-sub %@ frame=%.0f,%.0f %.0fx%.0f alpha=%.2f hidden=%d subs=%lu",
-                reason, NSStringFromClass([v class]),
-                v.frame.origin.x, v.frame.origin.y,
-                v.frame.size.width, v.frame.size.height,
-                v.alpha, (int)v.hidden,
-                (unsigned long)v.subviews.count];
-        }
-    }
-    UIView *acc = self.accessoryView ?: self.drawnHiddenAccessory;
-    [self diagLog:@"FG landscape-dump %@ accessory %@ frame=%.0f,%.0f %.0fx%.0f alpha=%.2f hidden=%d inter=%d mask=%d transform=%@ hiddenBottom=%lu",
-        reason, acc ? NSStringFromClass([acc class]) : @"-",
-        acc.frame.origin.x, acc.frame.origin.y,
-        acc.frame.size.width, acc.frame.size.height,
-        acc.alpha, (int)acc.hidden,
-        (int)acc.userInteractionEnabled,
-        (int)(acc.layer.mask != nil),
-        NSStringFromCGAffineTransform(acc.transform),
-        (unsigned long)self.hiddenBottomViews.count];
-    [self landscapeBottomDump:reason];
-}
-
-- (void)landscapeBottomDump:(NSString *)reason {
-    // Every visible view in the bottom region, recursively,
-    // in window coordinates — the overlapping bottom element
-    // was not in the top-level dump (tabBar + nil accessory
-    // only), so name it here: class/frame/alpha/super.
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        CGFloat winH = w.bounds.size.height;
-        NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
-        NSInteger budget = 6000, logged = 0;
-        while (stack.count && budget-- > 0 && logged < 140) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            if (v != w) {
-                CGRect f = [v convertRect:v.bounds toView:w];
-                BOOL bottom = CGRectGetMaxY(f) > winH - 190 &&
-                              f.size.height > 4 && f.size.height < 220 &&
-                              f.size.width > 20;
-                if (bottom && !v.hidden && v.alpha > 0.01) {
-                    [self diagLog:@"FG landscape-bottom %@ %@ frame=%.0f,%.0f %.0fx%.0f alpha=%.2f super=%@ subs=%lu",
-                        reason, NSStringFromClass([v class]),
-                        f.origin.x, f.origin.y, f.size.width, f.size.height,
-                        v.alpha,
-                        v.superview ? NSStringFromClass([v.superview class]) : @"-",
-                        (unsigned long)v.subviews.count];
-                    logged++;
-                }
-            }
-            [stack addObjectsFromArray:v.subviews];
-        }
-        [self diagLog:@"FG landscape-bottom %@ window=%.0fx%.0f logged=%ld",
-            reason, w.bounds.size.width, winH, (long)logged];
-    }
-}
-
 - (void)restoreNativeChromeForLandscape {
+    // Original landscape state (Coda 0.1.7 IOSMainWindow:
+    // NativeTabBarVisibility hidesBar:isPhoneLandscape —
+    // LandscapeChromeBar replaces the tab bar, accessory
+    // off): native tab bar stays HIDDEN. Unhiding it put
+    // its platter over the chrome bar's player (the
+    // landscape bottom overlap). Clear only what the
+    // plugin changed; alpha/hidden of the accessory stay
+    // Coda's (forcing it visible adds a second player).
     UITabBarController *tabs = self.tabBarController;
     if (tabs) {
-        // ORIGINAL landscape state (Coda 0.1.7 source,
-        // IOSMainWindow: NativeTabBarVisibility hidesBar:
-        // isPhoneLandscape; "A turned iPhone swaps the tab
-        // bar for LandscapeChromeBar", accessory off while
-        // turned): the native tab bar is HIDDEN in
-        // landscape and Coda's own LandscapeChromeBar
-        // (LiquidGlassTabBarOverlay + mini player) is the
-        // bottom bar. Unhiding the native tab bar here put
-        // its platter over the chrome bar's player — the
-        // landscape bottom overlap (log 2026-12-14 22:09:
-        // overlay 16,328/564,328 + player 259,356 AND
-        // UITabBar 0,356 platter 324,356, plugin hosts
-        // absent). Restore = original: tab bar hidden.
         CodaSetTabBarHidden(tabs, YES);
         tabs.tabBar.alpha = 1.0;
         tabs.tabBar.hidden = NO;
-        [self diagLog:@"FG landscape native-tabbar-hidden original-state"];
         tabs.tabBar.transform = CGAffineTransformIdentity;
         tabs.tabBar.overrideUserInterfaceStyle =
             UIUserInterfaceStyleUnspecified;
         tabs.overrideUserInterfaceStyle =
             UIUserInterfaceStyleUnspecified;
-        // Any native accessory container the portrait sweep /
-        // hide left alpha-0, transformed or masked: restore it.
-        NSMutableArray<UIView *> *stack =
-            [NSMutableArray arrayWithObject:tabs.view];
-        // The accessory container may live outside tabs.view
-        // (transition/container wrappers) — scan every window.
-        [stack addObjectsFromArray:
-            [UIApplication sharedApplication].windows];
-        NSInteger budget = 12000;
-        while (stack.count && budget-- > 0) {
-            UIView *v = stack.lastObject;
-            [stack removeLastObject];
-            NSString *name = NSStringFromClass([v class]);
-            if ([name containsString:@"TabAccessory"] ||
-                [name containsString:@"AccessoryContainer"] ||
-                [name containsString:@"MiniPlayer"] ||
-                v == self.accessoryView ||
-                v == self.drawnHiddenAccessory ||
-                v == self.passthroughTargetView) {
-                if (v.alpha != 1.0 || v.hidden ||
-                    !CGAffineTransformIsIdentity(v.transform) ||
-                    v.layer.mask) {
-                    [self diagLog:@"FG landscape native-restore %@ alpha=%.2f hidden=%d mask=%d",
-                        name, v.alpha, (int)v.hidden,
-                        (int)(v.layer.mask != nil)];
-                }
-                // Clear only what the plugin changed
-                // (transform/mask/override/interaction).
-                // Alpha/hidden stay Coda's: the accessory
-                // is OFF in landscape by design, forcing
-                // it visible would add a second player.
-                v.transform = CGAffineTransformIdentity;
-                v.layer.mask = nil;
-                v.userInteractionEnabled = YES;
-                v.overrideUserInterfaceStyle =
-                    UIUserInterfaceStyleUnspecified;
-            }
-            [stack addObjectsFromArray:v.subviews];
-        }
+    }
+    for (UIView *v in @[self.accessoryView ?: [NSNull null],
+                        self.drawnHiddenAccessory ?: [NSNull null],
+                        self.passthroughTargetView ?: [NSNull null]]) {
+        if (![v isKindOfClass:[UIView class]]) continue;
+        v.transform = CGAffineTransformIdentity;
+        v.layer.mask = nil;
+        v.userInteractionEnabled = YES;
+        v.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
     }
     [self restoreHiddenBottomViews];
-    // Force native chrome to re-layout for landscape NOW:
-    // restoring alpha/transform alone left the accessory at
-    // its portrait frame overlapping the landscape tab bar
-    // (bottom overlap on rotation AND foreground return).
-    if (tabs) {
-        [tabs.tabBar setNeedsLayout];
-        [tabs.view setNeedsLayout];
-        if (tabs.view.window) [tabs.view layoutIfNeeded];
-    }
     self.accessoryView = nil;
     self.passthroughTargetView = nil;
     self.drawnHiddenAccessory = nil;
@@ -4534,16 +4340,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.drawnHost.superview &&
         ![roots containsObject:self.drawnHost])
         [roots addObject:self.drawnHost];
-    for (UIView *root in roots) {
-        [self diagLog:@"FG landscape plugin-view-removed %@ %@ frame=%.0f,%.0f %.0fx%.0f alpha=%.2f hidden=%d super=%@",
-            reason, NSStringFromClass([root class]),
-            root.frame.origin.x, root.frame.origin.y,
-            root.frame.size.width, root.frame.size.height,
-            root.alpha, (int)root.hidden,
-            root.superview ?
-                NSStringFromClass([root.superview class]) : @"-"];
-        [root removeFromSuperview];
-    }
+    for (UIView *root in roots) [root removeFromSuperview];
     [self restoreNativeChromeForLandscape];
     if (roots.count || wasDrawnActive) {
         [self diagLog:@"FG landscape hosts-removed reason=%@ roots=%lu active=%d",
@@ -4570,10 +4367,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.30: this maintain path also serves the fully drawn
     // scroll-collapse bar (same native hide + sweep machinery);
     // Safari-only steps below are gated on !drawn.
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"maintain-safari"];
-        return;
-    }
+    if (![self isPortraitInterface]) return;
     BOOL drawn = self.drawnActive &&
         [[self readStyle] isEqualToString:kStyleScrollCollapse];
     if (!drawn && ![[self readStyle] isEqualToString:kStyleSafari]) return;
@@ -4659,10 +4453,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"leak-guard"];
-        return;
-    }
+    if (![self isPortraitInterface]) return;
     if (!self.barHost) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) {
         if (self.drawnActive) {
@@ -4702,8 +4493,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL landscape = ![self isPortraitInterface] ||
         [self deviceIsLandscape];
     CodaSetTabBarHidden(tabs, landscape ? YES : NO);
-    if (landscape)
-        [self diagLog:@"FG landscape restore-stock tabbar-hidden"];
     // Move the accessory back on-screen AND visible again (Safari
     // sets alpha 0; the transform is identity since v7).
     // v1.27 fix #17: Safari now moves the accessory to the capsule
@@ -4737,10 +4526,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - Safari style
 
 - (void)applySafariStyle {
-    if (![self isPortraitInterface] || [self deviceIsLandscape]) {
-        [self removeAllPluginHostsForLandscape:@"apply-safari"];
-        return;
-    }
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
 
@@ -5261,10 +5047,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - Bar row (three separate elements, beta2 design)
 
 - (void)showBarRow {
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"show-bar-row"];
-        return;
-    }
+    if (![self isPortraitInterface]) return;
     UIWindow *window = [self hostWindow];
     if (!window) return;
     if (!self.barHost) {
@@ -9436,10 +9219,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // host visible under the native bar (user video
     // 2026-12-14) — this method unhid it unconditionally.
     // Landscape: hosts hidden/removed, native bar only.
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"visibility"];
-        return;
-    }
+    if (![self isPortraitInterface]) return;
     if (!self.barHost) return;
     UIWindow *window = [self hostWindow];
     if (!window || self.barHost.superview != window) return;
@@ -11306,10 +11086,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (!self.drawnActive || !self.enabled) return;
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || !tabs.view.window) return;
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"display-link"];
-        return;
-    }
+    if (![self isPortraitInterface]) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
 
     // Morph first, even under a modal, so a transition always
@@ -11621,10 +11398,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// otherwise — the same rule refreshBarVisibility applies to
 /// the Safari host, for the drawn host.
 - (void)drawnRefreshZOrder {
-    if (![self isPortraitInterface]) {
-        [self removeAllPluginHostsForLandscape:@"drawn-zorder"];
-        return;
-    }
+    if (![self isPortraitInterface]) return;
     if (!self.drawnHost) return;
     UIWindow *window = [self hostWindow];
     if (!window || self.drawnHost.superview != window) return;
@@ -11665,10 +11439,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self applyDrawnStyle]; });
         return;
     }
-    if (![self isPortraitInterface] || [self deviceIsLandscape]) {
-        [self removeAllPluginHostsForLandscape:@"apply-drawn" force:YES];
-        return;
-    }
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
     UITabBarController *tabs = self.tabBarController;
     UIWindow *window = [self hostWindow];
     if (!tabs || !window) {
@@ -11743,10 +11514,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface] || [self deviceIsLandscape]) {
-        [self removeAllPluginHostsForLandscape:@"maintain-drawn" force:YES];
-        return;
-    }
+    if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
     if (!self.drawnActive) {
         [self applyDrawnStyle];
         return;
