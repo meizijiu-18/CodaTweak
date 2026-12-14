@@ -2310,6 +2310,7 @@ static NSString *CodaShortClassName(Class cls) {
 // transition only runs once per dismissal.
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *barHostWindowConstraints;
 @property (nonatomic, assign) BOOL dismissalTransitionInFlight;
+@property (nonatomic, assign) NSUInteger dismissalShrinkGeneration;
 @property (nonatomic, assign) BOOL swipeUpHapticFired;
 @property (nonatomic, assign) BOOL slideNext; // pending slide direction: YES = next
 @property (nonatomic, assign) BOOL slidePending;
@@ -2487,6 +2488,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)drawnUpdateAppearance;
 - (void)appearanceResumeBurst;
 - (void)appearancePageChangeRefresh:(NSString *)reason;
+- (void)cancelDismissalShrinkForInteraction:(NSString *)reason;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
 // v1.26 (eighth pass, diagnostic only) forward declarations
@@ -6534,7 +6536,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [self openNowPlayingAtPoint:pointInWindow];
 }
 
+/// v1.31: cancel the Now Playing dismissal shrink-back the
+/// moment the user interacts (tab tap / swipe-up to explore).
+/// The shrink (0.92 scale + 0.55 alpha, animated alongside the
+/// dismissal) is meant to be revealed growing back as the sheet
+/// leaves; if the user switches tab immediately after exit the
+/// still-running animation reads as a shrink-blur flicker
+/// (user report 2026-12-14; waiting a moment = animation done
+/// = no flicker). Pin identity/alpha with animations removed.
+- (void)cancelDismissalShrinkForInteraction:(NSString *)reason {
+    if (!self.dismissalTransitionInFlight) return;
+    self.dismissalShrinkGeneration++;
+    self.dismissalTransitionInFlight = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self.barRow.layer removeAllAnimations];
+    self.barRow.transform = CGAffineTransformIdentity;
+    self.barRow.alpha = 1.0;
+    [CATransaction commit];
+    [self diagLog:@"FG safari dismissal-shrink cancelled reason=%@",
+        reason ?: @"-"];
+}
+
 - (void)swipeUpToExplore {
+    [self cancelDismissalShrinkForInteraction:@"swipe-up-explore"];
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || tabs.selectedIndex == 1) return;
     tabs.selectedIndex = 1;
@@ -6576,6 +6601,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)selectTab:(NSInteger)index {
+    [self cancelDismissalShrinkForInteraction:@"tab-tap"];
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     if (tabs.selectedIndex == index) {
@@ -8996,6 +9022,9 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.dismissalTransitionInFlight) return;
     if (!vc.presentedViewController) return;
     self.dismissalTransitionInFlight = YES;
+    NSUInteger shrinkGen = ++self.dismissalShrinkGeneration;
+    [self diagLog:@"FG safari dismissal-shrink begin gen=%lu",
+        (unsigned long)shrinkGen];
     // Start slightly shrunk + faded. The sheet still covers the bar
     // at this point, so nothing pops visibly — it is revealed as the
     // sheet slides away, growing back to full size.
@@ -9013,6 +9042,7 @@ static void collectAccessibleElementsInView(UIView *view,
         [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
             restore();
         } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            if (shrinkGen != self.dismissalShrinkGeneration) return;
             restore();
             self.dismissalTransitionInFlight = NO;
         }];
@@ -9020,6 +9050,7 @@ static void collectAccessibleElementsInView(UIView *view,
         [UIView animateWithDuration:0.35 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
             restore();
         } completion:^(BOOL finished) {
+            if (shrinkGen != self.dismissalShrinkGeneration) return;
             restore();
             self.dismissalTransitionInFlight = NO;
         }];
@@ -12411,6 +12442,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (old != selectedIndex) {
         [[CodaTweakManager sharedManager] diagLog:@"TRACE tabs selectedIndex %ld->%ld",
             (long)old, (long)selectedIndex];
+        [[CodaTweakManager sharedManager]
+            cancelDismissalShrinkForInteraction:@"tab-switch"];
         [[CodaTweakManager sharedManager]
             appearancePageChangeRefresh:@"tab-switch"];
     }
