@@ -1197,8 +1197,8 @@ static UIColor *CodaHighlightWashColor(BOOL dark) {
 /// icons/labels above the pill stay crisp.
 static UIColor *CodaHighlightDragBodyColor(BOOL dark) {
     return dark
-        ? [UIColor colorWithWhite:0.0 alpha:0.07]
-        : [UIColor colorWithWhite:1.0 alpha:0.09];
+        ? [UIColor colorWithWhite:0.0 alpha:0.03]
+        : [UIColor colorWithWhite:1.0 alpha:0.04];
 }
 /// Soft at-rest rim: native rest pill has no defined bright
 /// edge. Separator colour read as a drawn capsule outline.
@@ -2322,6 +2322,16 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, weak) CAGradientLayer *drawnTabHighlightTopBevel;
 @property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBottomRefraction;
 @property (nonatomic, weak) CAShapeLayer *drawnTabHighlightInnerBevel;
+// liquidglass12 lens detail (user): refraction is a BAND
+// ~8pt wide INSIDE the pill perimeter, not a border
+// line; tab-bar horizontal edges inside the frame read
+// slightly narrower (compression lines inset from the
+// pill top/bottom); icon+label under the pill magnify
+// ~1.08x. Hard rim line softened accordingly.
+@property (nonatomic, weak) CAGradientLayer *drawnTabHighlightBand;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightBandMask;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightEdgeDark;
+@property (nonatomic, weak) CAShapeLayer *drawnTabHighlightEdgeLight;
 @property (nonatomic, assign) BOOL drawnTabIconsLifted;
 @property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *drawnTabButtons;
@@ -9040,6 +9050,38 @@ static void collectAccessibleElementsInView(UIView *view,
     innerBevel.opacity = 0.0;
     [highlight.contentView.layer addSublayer:innerBevel];
     self.drawnTabHighlightInnerBevel = innerBevel;
+    CAGradientLayer *band = [CAGradientLayer layer];
+    band.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.55].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.10].CGColor,
+        (id)[UIColor colorWithWhite:0.0 alpha:0.10].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.50].CGColor];
+    band.locations = @[@0.0, @0.30, @0.70, @1.0];
+    band.opacity = 0.0;
+    CAShapeLayer *bandMask = [CAShapeLayer layer];
+    bandMask.fillColor = [UIColor clearColor].CGColor;
+    bandMask.strokeColor = [UIColor whiteColor].CGColor;
+    bandMask.lineWidth = 8.0;
+    band.mask = bandMask;
+    [highlight.contentView.layer addSublayer:band];
+    self.drawnTabHighlightBand = band;
+    self.drawnTabHighlightBandMask = bandMask;
+    CAShapeLayer *edgeDark = [CAShapeLayer layer];
+    edgeDark.fillColor = [UIColor clearColor].CGColor;
+    edgeDark.strokeColor =
+        [UIColor colorWithWhite:0.0 alpha:0.18].CGColor;
+    edgeDark.lineWidth = 1.0;
+    edgeDark.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:edgeDark];
+    self.drawnTabHighlightEdgeDark = edgeDark;
+    CAShapeLayer *edgeLight = [CAShapeLayer layer];
+    edgeLight.fillColor = [UIColor clearColor].CGColor;
+    edgeLight.strokeColor =
+        [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    edgeLight.lineWidth = 1.0;
+    edgeLight.opacity = 0.0;
+    [highlight.contentView.layer addSublayer:edgeLight];
+    self.drawnTabHighlightEdgeLight = edgeLight;
     [tabGlass.contentView addSubview:highlight];
     self.drawnTabHighlight = highlight;
     self.drawnTabButtons = [NSMutableArray array];
@@ -9305,9 +9347,9 @@ static void collectAccessibleElementsInView(UIView *view,
         self.drawnTabHighlight.contentView.backgroundColor =
             CodaHighlightDragBodyColor(dark);
         [self diagLog:@"FG DRAWN highlight drag "
-            "style=liquid-refraction noshadow body=%@ dark=%d "
+            "style=liquid-lens-band noshadow mag=1.08 body=%@ dark=%d "
             "src=appearance",
-            dark ? @"black0.07" : @"white0.09", (int)dark];
+            dark ? @"black0.03" : @"white0.04", (int)dark];
     } else {
         self.drawnTabHighlight.effect = nil;
         self.drawnTabHighlightFrost.alpha =
@@ -10794,6 +10836,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
             center:CGPointMake(buttonW / 2.0,
                                kDrawnTabIconCenterY)];
         label.alpha = 1.0;
+        label.transform = CGAffineTransformIdentity;
         label.frame = CGRectMake(0,
             kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
             buttonW, kDrawnTabLabelHeight);
@@ -10809,24 +10852,24 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     CGRect b = self.drawnTabHighlight.bounds;
     CGFloat lift = MIN(MAX(self.drawnTabJellyLift, 0.0), 1.0);
     self.drawnTabHighlightGloss.frame = b;
-    self.drawnTabHighlightGloss.opacity = lift;
+    self.drawnTabHighlightGloss.opacity = 0.7 * lift;
     self.drawnTabHighlightBottomShade.frame = b;
     self.drawnTabHighlightBottomShade.opacity = lift;
     self.drawnTabHighlightRim.frame = b;
-    self.drawnTabHighlightRim.opacity = lift;
+    self.drawnTabHighlightRim.opacity = 0.5 * lift;
     self.drawnTabHighlightRimMask.frame = b;
     self.drawnTabHighlightRimMask.path =
         [UIBezierPath bezierPathWithRoundedRect:
             CGRectInset(b, 1.0, 1.0)
             cornerRadius:(b.size.height - 2.0) / 2.0].CGPath;
     self.drawnTabHighlightFringeL.frame = b;
-    self.drawnTabHighlightFringeL.opacity = lift;
+    self.drawnTabHighlightFringeL.opacity = 0.7 * lift;
     self.drawnTabHighlightFringeL.path =
         [UIBezierPath bezierPathWithRoundedRect:
             CGRectOffset(CGRectInset(b, 1.0, 1.0), -1.8, 0)
             cornerRadius:(b.size.height - 2.0) / 2.0].CGPath;
     self.drawnTabHighlightFringeR.frame = b;
-    self.drawnTabHighlightFringeR.opacity = lift;
+    self.drawnTabHighlightFringeR.opacity = 0.7 * lift;
     self.drawnTabHighlightFringeR.path =
         [UIBezierPath bezierPathWithRoundedRect:
             CGRectOffset(CGRectInset(b, 1.0, 1.0), 1.8, 0)
@@ -10841,6 +10884,38 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         [UIBezierPath bezierPathWithRoundedRect:
             CGRectInset(b, 3.0, 3.0)
             cornerRadius:(b.size.height - 6.0) / 2.0].CGPath;
+    self.drawnTabHighlightBand.frame = b;
+    self.drawnTabHighlightBand.opacity = lift;
+    self.drawnTabHighlightBandMask.frame = b;
+    self.drawnTabHighlightBandMask.path =
+        [UIBezierPath bezierPathWithRoundedRect:
+            CGRectInset(b, 4.5, 4.5)
+            cornerRadius:(b.size.height - 9.0) / 2.0].CGPath;
+    // Bar horizontal edges inside the frame read slightly
+    // narrower: displaced edge lines inset 5pt from pill
+    // top/bottom (dark line + light line just inside it).
+    UIBezierPath *darkPath = [UIBezierPath bezierPath];
+    [darkPath moveToPoint:CGPointMake(16.0, 5.0)];
+    [darkPath addLineToPoint:
+        CGPointMake(b.size.width - 16.0, 5.0)];
+    [darkPath moveToPoint:
+        CGPointMake(16.0, b.size.height - 5.0)];
+    [darkPath addLineToPoint:CGPointMake(
+        b.size.width - 16.0, b.size.height - 5.0)];
+    self.drawnTabHighlightEdgeDark.frame = b;
+    self.drawnTabHighlightEdgeDark.opacity = lift;
+    self.drawnTabHighlightEdgeDark.path = darkPath.CGPath;
+    UIBezierPath *lightPath = [UIBezierPath bezierPath];
+    [lightPath moveToPoint:CGPointMake(16.0, 6.5)];
+    [lightPath addLineToPoint:
+        CGPointMake(b.size.width - 16.0, 6.5)];
+    [lightPath moveToPoint:
+        CGPointMake(16.0, b.size.height - 6.5)];
+    [lightPath addLineToPoint:CGPointMake(
+        b.size.width - 16.0, b.size.height - 6.5)];
+    self.drawnTabHighlightEdgeLight.frame = b;
+    self.drawnTabHighlightEdgeLight.opacity = lift;
+    self.drawnTabHighlightEdgeLight.path = lightPath.CGPath;
     // No drop shadow under the pill (liquidglass12 user
     // verdict on 8: shadow blob lagged behind the drag).
 }
@@ -10885,8 +10960,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                  UIUserInterfaceStyleDark);
     self.drawnTabHighlight.alpha = 1.0;
     [self diagLog:@"FG DRAWN highlight drag "
-        "style=liquid-refraction noshadow body=%@ dark=%d src=%@",
-        dark ? @"black0.07" : @"white0.09",
+        "style=liquid-lens-band noshadow mag=1.08 body=%@ dark=%d src=%@",
+        dark ? @"black0.03" : @"white0.04",
         (int)dark, source];
     // Crossfade shallow frost -> super-transparent liquid:
     // frost blur alpha to 0, no tint/wash, gloss haze off
@@ -10992,6 +11067,25 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         centerY - hgt / 2.0, w, hgt);
     self.drawnTabHighlight.layer.cornerRadius = hgt / 2.0;
     [self drawnTabHighlightUpdateEdgeLayers];
+    // Lens magnification: icon+label under the pill scale
+    // up to 1.08x, easing by distance to pill centre and
+    // by lift, so it grows/shrinks smoothly as the pill
+    // passes and restores on settle.
+    if (self.drawnTabIconsLifted) {
+        CGFloat liftC = MIN(MAX(lift, 0.0), 1.0);
+        for (NSInteger i = 0; i < 3 &&
+             i < (NSInteger)self.drawnTabIcons.count; i++) {
+            CGFloat cx = CGRectGetMinX(self.drawnTabFrame) +
+                [self drawnTabCenterXForIndex:i tabW:tabW];
+            CGFloat d = fabs(self.drawnTabJellyCenterX - cx);
+            CGFloat prox = MAX(0.0, 1.0 - d / tabW);
+            CGFloat scale = 1.0 + 0.08 * prox * liftC;
+            CGAffineTransform t =
+                CGAffineTransformMakeScale(scale, scale);
+            self.drawnTabIcons[(NSUInteger)i].transform = t;
+            self.drawnTabLabels[(NSUInteger)i].transform = t;
+        }
+    }
     NSInteger nearest = [self drawnTabDragNearestForCenterX:
         self.drawnTabJellyCenterX];
     if (!settling && nearest != self.drawnTabDragNearest) {
