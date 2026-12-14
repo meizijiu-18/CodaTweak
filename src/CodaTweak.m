@@ -8830,8 +8830,16 @@ static void collectAccessibleElementsInView(UIView *view,
     CodaMarqueeLabel *title = nil;
     CodaMarqueeLabel *subtitle = nil;
     UIButton *prev = nil, *play = nil, *next = nil;
+    // v1.31 (user 2026-12-14): expanded player keeps ONLY
+    // play/pause — no prev/next buttons. Same play-only layout
+    // as the compact pill: play trailing flush with the content
+    // trailing edge, texts extend into the freed space. The
+    // player frame's right edge is stationary between expanded
+    // and pill geometry, so play sits at the exact pill centre
+    // in both states and never travels during the morph.
+    // Swipe left/right still changes track.
     UIView *content = [self drawnBuildPlayerContentInGlass:player
-                                              withPrevNext:YES
+                                              withPrevNext:NO
                                                      cover:&cover
                                                      title:&title
                                                   subtitle:&subtitle
@@ -9376,53 +9384,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnTabGlass.userInteractionEnabled = (pc < 0.5);
     self.drawnCapsule.userInteractionEnabled = (pc >= 1.0);
 
-    // Prev/next: fade + shrink early in collapse (late on
-    // expand), layout widths collapse so title/play reflow
-    // into the compact pill layout without jumping.
-    CGFloat transportAlpha = 1.0 - CodaDrawnSmoothStep(0.0, 0.30, pc);
-    CGFloat transportScale = CodaDrawnLerp(1.0, 0.72,
-        CodaDrawnSmoothStep(0.0, 0.30, pc));
-    self.drawnPrevButton.alpha = transportAlpha;
-    self.drawnNextButton.alpha = transportAlpha;
-    self.drawnPrevButton.transform =
-        CGAffineTransformMakeScale(transportScale, transportScale);
-    self.drawnNextButton.transform =
-        CGAffineTransformMakeScale(transportScale, transportScale);
-    // ONE layout curve for widths + trailing + texts, on the
-    // strong anchored ease-out above (k=3.4): content reflow
-    // is ~62% done at pc=0.25, ~91% at pc=0.5 and ~99% at
-    // pc=0.75, so the title bar lengthens and the play button
-    // reaches its final pill position promptly and directly
-    // instead of lagging the frame and settling late (user
-    // 2026-12-14). Land EXACTLY on the pill layout so the
-    // endpoint swap has no jump. Play must travel the full
-    // 50pt from its expanded centre (screen 323) to the pill
-    // centre (screen 373): collapsing the next width 36 -> 0
-    // supplies 36pt, so the next trailing constant must ADD
-    // the remaining 14pt (-4 -> +10), giving play trailing
-    // offset -50 -> 0 (flush with content trailing, exactly
-    // the pill constraint). Drawn8/9 lerped it -4 -> -20,
-    // supplying only 20pt of travel; play stopped 30pt short
-    // of the pill position, hitched, then snapped the last
-    // 30pt at the endpoint swap — the 卡一下 the user filmed
-    // (2026-12-14), which she read as the title bar changing
-    // length too slowly. Texts trailing -10 -> +2 completes
-    // the 8pt pill gap (texts trailing = play leading - 8 at
-    // zero prev width). Expand mirrors the same curve.
-    CGFloat transportLayout =
-        [self drawnTransportProgressForProgress:pc];
-    self.drawnPrevWidthConstraint.constant =
-        36.0 * (1.0 - transportLayout);
-    self.drawnNextWidthConstraint.constant =
-        36.0 * (1.0 - transportLayout);
-    self.drawnNextTrailingConstraint.constant =
-        CodaDrawnLerp(-4.0, 10.0, transportLayout);
-    self.drawnTextsTrailingConstraint.constant =
-        CodaDrawnLerp(-10.0, 2.0, transportLayout);
-    // Synchronous layout every morph frame: the hierarchy is
-    // tiny, and async layout following the frame was part of
-    // the play button sitting off-position then hitching
-    // into place. Play is on its curve position this frame.
+    // Play/pause only in BOTH states (v1.31): expanded player
+    // and pill share the identical content layout (cover,
+    // texts, play flush right), and the frame's right edge is
+    // stationary, so play never moves on screen during the
+    // morph and there are no prev/next buttons to fade, shrink
+    // or ghost. Only the frame narrows from the left; texts
+    // reflow with it. Synchronous layout every morph frame so
+    // content tracks the frame exactly, no late settle.
     [self.drawnExpandedPlayer layoutIfNeeded];
 
     // Tab internals converge on the capsule centre in SCREEN
