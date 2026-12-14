@@ -4425,9 +4425,23 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)restoreNativeChromeForLandscape {
     UITabBarController *tabs = self.tabBarController;
     if (tabs) {
-        CodaSetTabBarHidden(tabs, NO);
+        // ORIGINAL landscape state (Coda 0.1.7 source,
+        // IOSMainWindow: NativeTabBarVisibility hidesBar:
+        // isPhoneLandscape; "A turned iPhone swaps the tab
+        // bar for LandscapeChromeBar", accessory off while
+        // turned): the native tab bar is HIDDEN in
+        // landscape and Coda's own LandscapeChromeBar
+        // (LiquidGlassTabBarOverlay + mini player) is the
+        // bottom bar. Unhiding the native tab bar here put
+        // its platter over the chrome bar's player — the
+        // landscape bottom overlap (log 2026-12-14 22:09:
+        // overlay 16,328/564,328 + player 259,356 AND
+        // UITabBar 0,356 platter 324,356, plugin hosts
+        // absent). Restore = original: tab bar hidden.
+        CodaSetTabBarHidden(tabs, YES);
         tabs.tabBar.alpha = 1.0;
         tabs.tabBar.hidden = NO;
+        [self diagLog:@"FG landscape native-tabbar-hidden original-state"];
         tabs.tabBar.transform = CGAffineTransformIdentity;
         tabs.tabBar.overrideUserInterfaceStyle =
             UIUserInterfaceStyleUnspecified;
@@ -4459,8 +4473,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                         name, v.alpha, (int)v.hidden,
                         (int)(v.layer.mask != nil)];
                 }
-                v.alpha = 1.0;
-                v.hidden = NO;
+                // Clear only what the plugin changed
+                // (transform/mask/override/interaction).
+                // Alpha/hidden stay Coda's: the accessory
+                // is OFF in landscape by design, forcing
+                // it visible would add a second player.
                 v.transform = CGAffineTransformIdentity;
                 v.layer.mask = nil;
                 v.userInteractionEnabled = YES;
@@ -4680,7 +4697,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UIUserInterfaceStyleUnspecified;
 
     // Show the native tab bar again (no-op where the API is absent).
-    CodaSetTabBarHidden(tabs, NO);
+    // Landscape exception: original Coda hides it there
+    // (LandscapeChromeBar replaces it) — showing it overlaps.
+    BOOL landscape = ![self isPortraitInterface] ||
+        [self deviceIsLandscape];
+    CodaSetTabBarHidden(tabs, landscape ? YES : NO);
+    if (landscape)
+        [self diagLog:@"FG landscape restore-stock tabbar-hidden"];
     // Move the accessory back on-screen AND visible again (Safari
     // sets alpha 0; the transform is identity since v7).
     // v1.27 fix #17: Safari now moves the accessory to the capsule
