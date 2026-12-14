@@ -1177,7 +1177,7 @@ static UIVisualEffect *CodaTintedGlassEffect(UIColor *tint) {
 static UIVisualEffect *CodaHighlightGlassEffect(BOOL dark) {
     (void)dark;
     return [UIBlurEffect effectWithStyle:
-        UIBlurEffectStyleSystemUltraThinMaterial];
+        UIBlurEffectStyleSystemThinMaterial];
 }
 /// At-rest fill over the ultra-thin blur. liquidglass6
 /// full strength read 太模糊， liquidglass7 alpha 0.5
@@ -1185,7 +1185,7 @@ static UIVisualEffect *CodaHighlightGlassEffect(BOOL dark) {
 /// rest pill is a defined grey-white frosted capsule,
 /// ours nearly invisible). Middle ground liquidglass8:
 /// blur alpha 0.72, wash back up a touch.
-static const CGFloat kCodaHighlightRestFrostAlpha = 0.72;
+static const CGFloat kCodaHighlightRestFrostAlpha = 1.0;
 static UIColor *CodaHighlightWashColor(BOOL dark) {
     // liquidglass13: white wash read 泛白 on device vs
     // native 浅深色浅毛玻璃 (screenshots 2026-12-14:
@@ -1194,9 +1194,17 @@ static UIColor *CodaHighlightWashColor(BOOL dark) {
     // 2026-12-14 rest pill read solid mid-grey, user
     // "浅深色还是太深了，改成和原版一致". Midway
     // liquidglass14: black0.15 light / white0.10 dark.
+    // liquidglass15: flat grey paint, no frost (device
+    // screenshots 2026-12-14 native vs plugin: native
+    // capsule ~RGB225-235 with background text diffused
+    // through it, plugin flat ~RGB210-220 grey). Real
+    // 毛玻璃: systemThinMaterial at alpha 1.0 for actual
+    // diffusion, wash cut to a whisper so blurred
+    // backdrop content shows through; tone comes from
+    // the frost itself, not paint.
     return dark
-        ? [UIColor colorWithWhite:1.0 alpha:0.10]
-        : [UIColor colorWithWhite:0.0 alpha:0.15];
+        ? [UIColor colorWithWhite:1.0 alpha:0.04]
+        : [UIColor colorWithWhite:0.0 alpha:0.04];
 }
 /// Drag body presence (liquidglass8): rim-only read 太
 /// 透明了没有液态玻璃的边缘效果 vs native lens in the
@@ -9378,9 +9386,9 @@ static void collectAccessibleElementsInView(UIView *view,
         self.drawnTabHighlight.contentView.backgroundColor =
             CodaHighlightWashColor(dark);
         [self diagLog:@"FG DRAWN highlight rest "
-            "style=ultrathin-blur-072 wash=%@ dark=%d "
+            "style=thin-blur-100 wash=%@ dark=%d "
             "src=appearance",
-            dark ? @"white0.10" : @"black0.15", (int)dark];
+            dark ? @"white0.04" : @"black0.04", (int)dark];
     }
     [self drawnRefreshTabSelection];
     [self diagLog:@"FG DRAWN appearance %@ %@",
@@ -11172,8 +11180,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [self drawnTabHighlightUpdateEdgeLayers];
     [self drawnTabRestoreIconsIntoButtons];
     [self diagLog:@"FG DRAWN highlight rest "
-        "style=ultrathin-blur-072 wash=%@ dark=%d src=settle",
-        dark ? @"white0.10" : @"black0.15", (int)dark];
+        "style=thin-blur-100 wash=%@ dark=%d src=settle",
+        dark ? @"white0.04" : @"black0.04", (int)dark];
     self.drawnTabJellySettleIndex = -1;
     self.drawnTabDragLifted = NO;
     self.drawnTabDragSettling = NO;
