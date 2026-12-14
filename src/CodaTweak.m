@@ -3478,6 +3478,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
+        // v1.32: foreground return in landscape (incl.
+        // rotated while backgrounded) tears plugin hosts
+        // down and restores the native bar only.
+        if (![strongSelf isPortraitInterface]) {
+            [strongSelf applyCurrentStyle];
+            return;
+        }
         // liquidglass19: correct bar colour on the first
         // visible frame after return (both styles).
         [strongSelf appearanceResumeBurst];
@@ -4095,7 +4102,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.enabled || !self.tabBarController) return;
     BOOL portrait = [self isPortraitInterface];
     BOOL wasPortrait = self.orientationKnown ? self.lastKnownPortrait : portrait;
-    if (self.orientationKnown && portrait == self.lastKnownPortrait) return;
+    if (self.orientationKnown && portrait == self.lastKnownPortrait) {
+        // v1.32: even with no orientation change, a plugin
+        // host surviving in landscape (foreground return)
+        // must be torn down.
+        if (!portrait && (self.barHost || self.drawnActive)) {
+            [self diagLog:@"FG landscape host-cleanup barHost=%d drawn=%d",
+                (int)(self.barHost != nil), (int)self.drawnActive];
+            [self applyCurrentStyle];
+        }
+        return;
+    }
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
     if (portrait && !wasPortrait) {
@@ -9035,6 +9052,17 @@ static void collectAccessibleElementsInView(UIView *view,
 /// sit above the tab bar's own view. Both checks are no-ops when
 /// the order is already right.
 - (void)refreshBarVisibility {
+    // v1.32: landscape foreground return left the plugin
+    // host visible under the native bar (user video
+    // 2026-12-14) — this method unhid it unconditionally.
+    // Landscape: hosts hidden/removed, native bar only.
+    if (![self isPortraitInterface]) {
+        self.barHost.hidden = YES;
+        self.drawnHost.hidden = YES;
+        [self teardownDrawnStyleWithReason:@"landscape-visibility"];
+        [self removeLeakedPluginBarIfNeeded];
+        return;
+    }
     if (!self.barHost) return;
     UIWindow *window = [self hostWindow];
     if (!window || self.barHost.superview != window) return;
