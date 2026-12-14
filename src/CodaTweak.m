@@ -5606,7 +5606,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!bar) return NO;
     // Already there (added by an earlier poll)?
     for (UIView *sub in bar.subviews) {
-        if (sub.tag == 9001) return YES;
+        if (sub.tag == 9001) {
+            sub.tintColor = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
+            return YES;
+        }
     }
     // A back button would be covered by a top-left subview —
     // never add on a pushed page (the controller path handles
@@ -5620,6 +5623,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UIButton *entry = [UIButton buttonWithType:UIButtonTypeSystem];
     entry.tag = 9001;
     [entry setTitle:@"x插件" forState:UIControlStateNormal];
+    entry.tintColor = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
     entry.titleLabel.font = [UIFont systemFontOfSize:17];
     [entry addTarget:self action:@selector(settingsEntrySubviewButtonTapped:)
         forControlEvents:UIControlEventTouchUpInside];
@@ -5791,7 +5795,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UINavigationItem *navItem = settingsVC.navigationItem;
         BOOL hasButton = NO;
         for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
-            if ([item.title isEqualToString:@"x插件"]) { hasButton = YES; break; }
+            if ([item.title isEqualToString:@"x插件"]) {
+                item.tintColor = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
+                hasButton = YES; break;
+            }
         }
         if (!hasButton) {
             UIBarButtonItem *entry =
@@ -5799,6 +5806,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                  style:UIBarButtonItemStylePlain
                                                 target:self
                                                 action:@selector(settingsEntryButtonTapped:)];
+            entry.tintColor = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
             NSMutableArray<UIBarButtonItem *> *left =
                 [navItem.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
             [left addObject:entry];
