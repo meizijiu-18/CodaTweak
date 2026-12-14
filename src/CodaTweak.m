@@ -2252,6 +2252,16 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) NSDate *playLoadingSince;
 @property (nonatomic, assign) double playSyncLastElapsed;
 @property (nonatomic, strong) NSTimer *playLoadingPollTimer;
+// v1.31 liquidglass22: external track change / song tap also
+// loads. playIntentPlaying = playback is intended (tap-play,
+// swipe, transport, real playback seen, or a new track was
+// selected); cleared only by an explicit pause tap. A new
+// track identity (title|artist|album|duration) arriving while
+// not really playing enters the spinner at once instead of
+// showing the play icon and flipping to pause once audio
+// starts (user report 2026-12-14).
+@property (nonatomic, assign) BOOL playIntentPlaying;
+@property (nonatomic, copy) NSString *lastTrackIdentity;
 @property (nonatomic, strong) NSDate *optimisticPlayPauseTime;
 @property (nonatomic, copy) NSString *lastTrackTitle;
 // v10: last known interface orientation (portrait-only rule).
@@ -2433,7 +2443,8 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)notePlaybackSyncRatePlaying:(BOOL)ratePlaying
                             playing:(BOOL)playing
                             elapsed:(NSNumber *)elapsedNum
-                       titleChanged:(BOOL)titleChanged;
+                       titleChanged:(BOOL)titleChanged
+                           identity:(NSString *)identity;
 - (void)drawnHideAccessoryWithTabs:(UITabBarController *)tabs;
 - (void)drawnRefreshZOrder;
 - (void)safariUpdateAppearance;
@@ -6497,6 +6508,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self.slidePendingSince = [NSDate date];
     // New track may load slowly: spinner until it really plays.
     self.playPauseShowsPlaying = YES;
+    self.playIntentPlaying = YES;
     [self setPlayLoading:YES reason:left ? @"swipe-next" : @"swipe-prev"];
     // Poll early for the new metadata: the info-center title often
     // lags the track change, and the 0.5s post-action refresh / 1s
@@ -6634,14 +6646,62 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)notePlaybackSyncRatePlaying:(BOOL)ratePlaying
                             playing:(BOOL)playing
                             elapsed:(NSNumber *)elapsedNum
-                       titleChanged:(BOOL)titleChanged {
+                       titleChanged:(BOOL)titleChanged
+                           identity:(NSString *)identity {
     double elapsed = elapsedNum ? [elapsedNum doubleValue] : -1;
+    double prevElapsed = self.playSyncLastElapsed;
     BOOL elapsedAdvanced = NO;
     if (elapsed >= 0) {
-        if (self.playSyncLastElapsed >= 0 &&
-            elapsed > self.playSyncLastElapsed + 0.02)
+        if (prevElapsed >= 0 && elapsed > prevElapsed + 0.02)
             elapsedAdvanced = YES;
         self.playSyncLastElapsed = elapsed;
+    }
+    // liquidglass22: new track identity = a song was tapped,
+    // the queue auto-advanced, or a swipe/transport landed.
+    // First identity after launch only records (stale leftover
+    // metadata must not spin). A changed identity is playback
+    // intent by itself — even from paused, tapping a song
+    // means play it — so unless audio is already really
+    // advancing, enter loading now; never show the play icon
+    // and flip to pause when the load finishes.
+    BOOL identityChanged = identity.length > 0 &&
+        self.lastTrackIdentity.length > 0 &&
+        ![identity isEqualToString:self.lastTrackIdentity];
+    if (identity.length > 0) self.lastTrackIdentity = identity;
+    if (identityChanged) {
+        self.playIntentPlaying = YES;
+        // Elapsed from the previous track proves nothing about
+        // this one; require a fresh advance to end loading.
+        self.playSyncLastElapsed = elapsed;
+        elapsedAdvanced = NO;
+        if (!self.playLoading) {
+            // Always spin on first sight of a new track: rate
+            // can read 1.0 and the stale-rate guard can call it
+            // playing while elapsed is still frozen at 0 during
+            // the load — that is exactly the reported flip.
+            // The 0.25s poll ends the spinner as soon as
+            // elapsed really advances, so a fast song only
+            // spins briefly, like native.
+            self.playPauseShowsPlaying = YES;
+            [self diagLog:@"FG play-state track-change inferred identity=%@ rate=%d elapsed=%.1f",
+                identity, (int)ratePlaying, elapsed];
+            [self setPlayLoading:YES reason:@"track-change"];
+            return;
+        }
+    }
+    // Same track restarted (tapping the current song again):
+    // elapsed fell back near zero while rate stopped and
+    // playback was intended/showing. Seek-while-playing keeps
+    // rate > 0, seek-while-paused has no intent — neither spins.
+    if (!self.playLoading && !identityChanged && !ratePlaying &&
+        (self.playIntentPlaying || self.playPauseShowsPlaying) &&
+        prevElapsed > 2.0 && elapsed >= 0 && elapsed < 2.0 &&
+        elapsed < prevElapsed - 2.0) {
+        self.playPauseShowsPlaying = YES;
+        [self diagLog:@"FG play-state restart inferred prev=%.1f elapsed=%.1f",
+            prevElapsed, elapsed];
+        [self setPlayLoading:YES reason:@"song-tap"];
+        return;
     }
     if (self.playLoading) {
         if (ratePlaying && elapsedAdvanced) {
@@ -6650,6 +6710,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             [self diagLog:@"FG play-state playing detected waited=%.1fs", waited];
             self.hasOptimisticPlayPause = NO;
             self.playPauseShowsPlaying = YES;
+            self.playIntentPlaying = YES;
             [self setPlayLoading:NO reason:@"playing"];
         }
         // else: still loading — keep the spinner.
@@ -6661,6 +6722,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!graceActive || playing == self.playPauseShowsPlaying) {
         self.hasOptimisticPlayPause = NO;
         self.playPauseShowsPlaying = playing;
+        if (playing) self.playIntentPlaying = YES;
         [self applyPlayButtonState];
     }
 }
@@ -6671,6 +6733,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)handlePlayPauseTapWithSource:(NSString *)source {
     if (self.playLoading) {
         [self diagLog:@"FG play-state tap-during-loading pause src=%@", source];
+        self.playIntentPlaying = NO;
         self.playPauseShowsPlaying = NO;
         self.hasOptimisticPlayPause = YES;
         self.optimisticPlayPauseTime = [NSDate date];
@@ -6679,6 +6742,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return;
     }
     if (self.playPauseShowsPlaying) {
+        self.playIntentPlaying = NO;
         self.playPauseShowsPlaying = NO;
         self.hasOptimisticPlayPause = YES;
         self.optimisticPlayPauseTime = [NSDate date];
@@ -6686,6 +6750,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [self performPlayerAction:0];
         return;
     }
+    self.playIntentPlaying = YES;
     self.playPauseShowsPlaying = YES;
     self.hasOptimisticPlayPause = YES;
     self.optimisticPlayPauseTime = [NSDate date];
@@ -8557,10 +8622,18 @@ static void collectAccessibleElementsInView(UIView *view,
     // the next sync applies the true state, so a failed toggle
     // self-corrects within ~2s.
     // liquidglass21: loading spinner / grace handled centrally.
+    NSString *identity = nil;
+    if (rawTitle.length > 0) {
+        NSNumber *dur = info[MPMediaItemPropertyPlaybackDuration];
+        identity = [NSString stringWithFormat:@"%@|%@|%@|%.0f",
+            rawTitle, artist ?: @"", album ?: @"",
+            dur ? [dur doubleValue] : 0.0];
+    }
     [self notePlaybackSyncRatePlaying:ratePlaying
                               playing:playing
                               elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
-                         titleChanged:trackChanged];
+                         titleChanged:trackChanged
+                             identity:identity];
     [self safariUpdateAppearance];
     [self refreshTabButtons];
     [self refreshBarVisibility];
@@ -11095,6 +11168,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.slidePending = YES;
     self.slidePendingSince = [NSDate date];
     self.playPauseShowsPlaying = YES;
+    self.playIntentPlaying = YES;
     [self setPlayLoading:YES reason:action == 2 ? @"next" : @"prev"];
     [self performPlayerAction:action];
     __weak typeof(self) weakSelf = self;
@@ -11967,10 +12041,18 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         playing = gCodaSeenRealPlayback;
         gCodaLastRawTitle = [rawTitle copy];
     }
+    NSString *identity = nil;
+    if (rawTitle.length > 0) {
+        NSNumber *dur = info[MPMediaItemPropertyPlaybackDuration];
+        identity = [NSString stringWithFormat:@"%@|%@|%@|%.0f",
+            rawTitle, artist ?: @"", album ?: @"",
+            dur ? [dur doubleValue] : 0.0];
+    }
     [self notePlaybackSyncRatePlaying:ratePlaying
                               playing:playing
                               elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
-                         titleChanged:trackChanged];
+                         titleChanged:trackChanged
+                             identity:identity];
 }
 
 
