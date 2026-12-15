@@ -8877,20 +8877,25 @@ static void collectAccessibleElementsInView(UIView *view,
 
 #pragma mark - Page luminance appearance (liquidglass18)
 
-/// Scroll guard after a light/dark toggle: for a few
-/// seconds, watch the anchored scroll view each frame.
-/// A legitimate fling moves at most ~60pt per frame; a
+/// Scroll guard after a light/dark toggle: briefly
+/// watch the anchored scroll view each frame. A
 /// single-frame teleport of >180pt back toward the top
-/// is the SwiftUI scroll view resetting itself after
-/// the trait change (user video 2026-12-15) — restore
-/// the previous offset at once. Identity change (real
-/// navigation) disarms the guard.
+/// with NO finger on the page is the SwiftUI scroll
+/// view resetting itself after the trait change (user
+/// video 2026-12-15) — restore the previous offset.
+/// The guard must never fight the user (report
+/// 2026-12-15: after dismissing Control Center the
+/// page kept snapping back to where it was until a
+/// few seconds passed): any finger contact disarms it
+/// at once, momentum counts as user scrolling too, and
+/// the window is short — the reset it exists for
+/// lands right after the toggle, not seconds later.
 - (void)armScrollGuardAfterTraitChange:(UIScrollView *)scroll {
     UIScrollView *ms = scroll ?: [self mainScrollViewForSelectedTab];
     if (!ms) return;
     self.scrollGuardScroll = ms;
     self.scrollGuardLastOffsetY = ms.contentOffset.y;
-    self.scrollGuardUntil = CFAbsoluteTimeGetCurrent() + 4.0;
+    self.scrollGuardUntil = CFAbsoluteTimeGetCurrent() + 1.5;
     if (!self.scrollGuardLink) {
         CADisplayLink *link =
             [CADisplayLink displayLinkWithTarget:self
@@ -8913,10 +8918,30 @@ static void collectAccessibleElementsInView(UIView *view,
         self.scrollGuardScroll = nil;
         return;
     }
+    // Finger on the page: the user owns the offset now.
+    // Disarm immediately so scrolling right after
+    // Control Center / a theme toggle is never fought.
+    // isTracking/pan state are the finger evidence
+    // (isDragging stays set during momentum on the
+    // user's iOS and must not decide this).
+    UIGestureRecognizerState panState =
+        ms.panGestureRecognizer.state;
+    if (ms.isTracking ||
+        panState == UIGestureRecognizerStateBegan ||
+        panState == UIGestureRecognizerStateChanged) {
+        [self diagLog:@"FG scroll-guard disarm finger"];
+        [self.scrollGuardLink invalidate];
+        self.scrollGuardLink = nil;
+        self.scrollGuardScroll = nil;
+        return;
+    }
     CGFloat offY = ms.contentOffset.y;
     CGFloat prev = self.scrollGuardLastOffsetY;
     CGFloat top = -ms.adjustedContentInset.top;
-    if (prev > top + 180.0 && prev - offY > 180.0 &&
+    // Momentum is user-initiated too: only a jump with
+    // no finger and no deceleration is a system reset.
+    if (!ms.isDecelerating &&
+        prev > top + 180.0 && prev - offY > 180.0 &&
         offY < top + 120.0) {
         [self diagLog:@"FG scroll-guard restore %.0f->%.0f",
             offY, prev];
