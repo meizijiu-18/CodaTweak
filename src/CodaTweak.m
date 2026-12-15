@@ -2435,6 +2435,22 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CGFloat scrollGuardLastOffsetY;
 @property (nonatomic, assign) CFAbsoluteTime scrollGuardUntil;
 @property (nonatomic, strong) CADisplayLink *scrollGuardLink;
+// Foreground/control-center scroll guard (2026-12-15):
+// pulling Control Center down only resigns active — no
+// trait change, no WillEnterForeground — so the trait
+// guard never armed and her log had no scroll-guard
+// lines at all, yet scrolling right after dismissal
+// snapped back to the original position for a few
+// seconds. Capture the offset on resign-active and
+// guard it on become-active/foreground: follow the
+// finger frame by frame, counteract only a one-frame
+// teleport back to the captured anchor/top.
+@property (nonatomic, weak) UIScrollView *fgCapturedScroll;
+@property (nonatomic, assign) CGFloat fgCapturedOffsetY;
+@property (nonatomic, assign) CFAbsoluteTime fgCapturedTime;
+@property (nonatomic, assign) BOOL scrollGuardForeground;
+@property (nonatomic, assign) CGFloat scrollGuardAnchorOffsetY;
+@property (nonatomic, assign) CGFloat scrollGuardExpectedOffsetY;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -2748,6 +2764,8 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)diagLogAccessorySearchAcrossWindows;
 - (void)diagLogScrollHeartbeat;
 - (void)installForegroundObserver;
+- (void)captureScrollOffsetBeforeInactive:(NSString *)reason;
+- (void)armForegroundScrollGuard:(NSString *)reason;
 - (UIScrollView *)mainScrollViewForSelectedTab;
 - (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
 - (BOOL)refreshTabBarController;
@@ -3727,6 +3745,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
+        [strongSelf armForegroundScrollGuard:@"foreground"];
         // liquidglass19: correct bar colour on the first
         // visible frame after return (both styles).
         [strongSelf appearanceResumeBurst];
@@ -3768,12 +3787,31 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                     usingBlock:^(NSNotification *note) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.enabled) return;
+            if ([note.name isEqualToString:
+                    UIApplicationWillResignActiveNotification]) {
+                [strongSelf captureScrollOffsetBeforeInactive:
+                    @"resign-active"];
+            }
             [strongSelf removeAllPluginHostsForLandscape:
                 [note.name isEqualToString:
                     UIApplicationWillResignActiveNotification]
                     ? @"resign-active" : @"background"];
         }];
     }
+    // Control Center / notification shade dismissal:
+    // resign-active -> become-active with NO foreground
+    // notification and (when nothing was toggled) no
+    // trait change. Arm the foreground scroll guard so
+    // an immediate scroll is not snapped back.
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.enabled) return;
+        [strongSelf armForegroundScrollGuard:@"become-active"];
+    }];
 }
 
 /// v1.26 (thirteenth pass): after a background return, tap the
@@ -8877,6 +8915,88 @@ static void collectAccessibleElementsInView(UIView *view,
 
 #pragma mark - Page luminance appearance (liquidglass18)
 
+
+/// Capture the main scroll offset before the app goes
+/// inactive (Control Center pull-down, notification
+/// shade, backgrounding). Detailed log (her request
+/// 2026-12-15): every capture/arm/jump/guard action is
+/// logged with offsets + trait so a copied log locates
+/// the snap-back.
+- (void)captureScrollOffsetBeforeInactive:(NSString *)reason {
+    if (![self isPortraitInterface]) return;
+    UIScrollView *ms = [self mainScrollViewForSelectedTab];
+    if (!ms) {
+        [self diagLog:@"FG scroll-guard fg capture none reason=%@",
+            reason];
+        return;
+    }
+    self.fgCapturedScroll = ms;
+    self.fgCapturedOffsetY = ms.contentOffset.y;
+    self.fgCapturedTime = CFAbsoluteTimeGetCurrent();
+    UIWindow *win = ms.window ?: [self keyWindow];
+    [self diagLog:@"FG scroll-guard fg capture reason=%@ "
+        "offY=%.0f top=%.0f scroll=%p trait=%ld style=%@",
+        reason, ms.contentOffset.y,
+        -ms.adjustedContentInset.top, ms,
+        (long)win.traitCollection.userInterfaceStyle,
+        [self readStyle]];
+}
+
+/// Arm on become-active (Control Center dismissal) and
+/// on foreground return. Follows the finger; only a
+/// one-frame teleport back to the captured anchor/top
+/// is counteracted (see tick). Window 3s — she reports
+/// waiting "a while" makes scrolling normal again.
+- (void)armForegroundScrollGuard:(NSString *)reason {
+    if (![self isPortraitInterface]) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    UIScrollView *ms = [self mainScrollViewForSelectedTab];
+    UIWindow *win = ms.window ?: [self keyWindow];
+    if (!ms) {
+        [self diagLog:@"FG scroll-guard fg arm none reason=%@ "
+            "trait=%ld", reason,
+            (long)win.traitCollection.userInterfaceStyle];
+        return;
+    }
+    BOOL capturedFresh = self.fgCapturedTime > 0 &&
+        now - self.fgCapturedTime < 300.0;
+    CGFloat anchor = capturedFresh
+        ? self.fgCapturedOffsetY : ms.contentOffset.y;
+    BOOL sameScroll = (ms == self.fgCapturedScroll);
+    self.scrollGuardScroll = ms;
+    self.scrollGuardForeground = YES;
+    self.scrollGuardAnchorOffsetY = anchor;
+    self.scrollGuardExpectedOffsetY = anchor;
+    self.scrollGuardLastOffsetY = ms.contentOffset.y;
+    self.scrollGuardUntil = now + 3.0;
+    if (!self.scrollGuardLink) {
+        CADisplayLink *link =
+            [CADisplayLink displayLinkWithTarget:self
+                selector:@selector(scrollGuardTick:)];
+        [link addToRunLoop:[NSRunLoop mainRunLoop]
+                   forMode:NSRunLoopCommonModes];
+        self.scrollGuardLink = link;
+    }
+    [self diagLog:@"FG scroll-guard fg arm reason=%@ "
+        "anchor=%.0f offY=%.0f top=%.0f sameScroll=%d "
+        "capturedAge=%.1fs trait=%ld style=%@ scroll=%p",
+        reason, anchor, ms.contentOffset.y,
+        -ms.adjustedContentInset.top, (int)sameScroll,
+        capturedFresh ? now - self.fgCapturedTime : -1.0,
+        (long)win.traitCollection.userInterfaceStyle,
+        [self readStyle], ms];
+    // Already reset before we armed: put it back now.
+    CGFloat top = -ms.adjustedContentInset.top;
+    if (anchor > top + 180.0 &&
+        ms.contentOffset.y < top + 120.0) {
+        [self diagLog:@"FG scroll-guard fg restore-at-arm "
+            "%.0f->%.0f", ms.contentOffset.y, anchor];
+        ms.contentOffset =
+            CGPointMake(ms.contentOffset.x, anchor);
+        self.scrollGuardLastOffsetY = anchor;
+    }
+}
+
 /// Scroll guard after a light/dark toggle: briefly
 /// watch the anchored scroll view each frame. A
 /// single-frame teleport of >180pt back toward the top
@@ -8894,6 +9014,7 @@ static void collectAccessibleElementsInView(UIView *view,
     UIScrollView *ms = scroll ?: [self mainScrollViewForSelectedTab];
     if (!ms) return;
     self.scrollGuardScroll = ms;
+    self.scrollGuardForeground = NO;
     self.scrollGuardLastOffsetY = ms.contentOffset.y;
     self.scrollGuardUntil = CFAbsoluteTimeGetCurrent() + 1.5;
     if (!self.scrollGuardLink) {
@@ -8913,9 +9034,55 @@ static void collectAccessibleElementsInView(UIView *view,
     UIScrollView *ms = self.scrollGuardScroll;
     if (!ms || !ms.window ||
         CFAbsoluteTimeGetCurrent() > self.scrollGuardUntil) {
+        if (self.scrollGuardForeground && ms) {
+            [self diagLog:@"FG scroll-guard fg disarm "
+                "timeout offY=%.0f expected=%.0f anchor=%.0f",
+                ms.contentOffset.y,
+                self.scrollGuardExpectedOffsetY,
+                self.scrollGuardAnchorOffsetY];
+        }
         [self.scrollGuardLink invalidate];
         self.scrollGuardLink = nil;
         self.scrollGuardScroll = nil;
+        self.scrollGuardForeground = NO;
+        return;
+    }
+    if (self.scrollGuardForeground) {
+        // Follow the finger/momentum frame by frame;
+        // counteract only a one-frame teleport landing
+        // back at the captured anchor or the top. A
+        // finger/momentum frame moves far less than
+        // 180pt, so normal scrolling is never fought.
+        CGFloat offY = ms.contentOffset.y;
+        CGFloat prev = self.scrollGuardLastOffsetY;
+        CGFloat expected = self.scrollGuardExpectedOffsetY;
+        CGFloat anchor = self.scrollGuardAnchorOffsetY;
+        CGFloat top = -ms.adjustedContentInset.top;
+        CGFloat delta = offY - prev;
+        BOOL landedAnchor = fabs(offY - anchor) < 40.0;
+        BOOL landedTop = offY < top + 120.0;
+        if (fabs(delta) > 40.0) {
+            [self diagLog:@"FG scroll-guard fg jump "
+                "%.0f->%.0f delta=%.0f expected=%.0f "
+                "anchor=%.0f top=%.0f tracking=%d "
+                "decel=%d pan=%ld",
+                prev, offY, delta, expected, anchor, top,
+                (int)ms.isTracking, (int)ms.isDecelerating,
+                (long)ms.panGestureRecognizer.state];
+        }
+        if (fabs(delta) > 180.0 &&
+            fabs(expected - offY) > 180.0 &&
+            (landedAnchor || landedTop)) {
+            [self diagLog:@"FG scroll-guard fg restore "
+                "%.0f->%.0f anchor=%.0f", offY, expected,
+                anchor];
+            ms.contentOffset =
+                CGPointMake(ms.contentOffset.x, expected);
+            self.scrollGuardLastOffsetY = expected;
+            return;
+        }
+        self.scrollGuardExpectedOffsetY = offY;
+        self.scrollGuardLastOffsetY = offY;
         return;
     }
     // Finger on the page: the user owns the offset now.
