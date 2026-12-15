@@ -4093,16 +4093,54 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)autoPlayAttemptForEntry:(NSInteger)entryID reason:(NSString *)reason {
     if (entryID != self.autoPlayEntryID || self.autoPlayMode == 0) return;
     self.autoPlayAttempts += 1;
-    // Already playing: never toggle (that would pause).
-    // playIntentPlaying is current intent (cleared on pause);
-    // on cold launch seenRealPlaybackWrite also proves it.
-    if (self.playIntentPlaying ||
-        ([reason isEqualToString:@"launch"] && self.seenRealPlaybackWrite)) {
-        [self diagLog:@"FG autoplay skip already-playing reason=%@ attempts=%ld",
-            reason, (long)self.autoPlayAttempts];
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    // Already REALLY playing: never toggle (that would pause).
+    // playIntentPlaying alone is not proof: pausing in Coda's
+    // own Now Playing page (or lock screen / headset) never
+    // goes through the plugin tap handler, so the intent stays
+    // YES while the song is paused — trusting it made every-
+    // open autoplay skip after a player-page pause. Real
+    // playback = rate > 0 after a real-playback write (the
+    // cold-start restore write says rate 1.0 for a paused
+    // track, so rate alone proves nothing either).
+    double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+    BOOL reallyPlaying = rate > 0 && self.seenRealPlaybackWrite;
+    if (reallyPlaying) {
+        [self diagLog:@"FG autoplay skip already-playing reason=%@ attempts=%ld rate=%.2f",
+            reason, (long)self.autoPlayAttempts, rate];
         return;
     }
-    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    if (self.playLoading) {
+        NSTimeInterval loadingAge = self.playLoadingSince ?
+            [[NSDate date] timeIntervalSinceDate:self.playLoadingSince] : 999;
+        if (loadingAge < 3.0 && self.autoPlayAttempts < 20) {
+            // A load the user just started may still land;
+            // firing now would hit tap-during-loading = pause.
+            // Wait and re-check instead.
+            [self diagLog:@"FG autoplay wait-loading reason=%@ attempts=%ld age=%.1f",
+                reason, (long)self.autoPlayAttempts, loadingAge];
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf autoPlayAttemptForEntry:entryID reason:reason];
+            });
+            return;
+        }
+        // Stale spinner (paused in the player page while
+        // loading): clear it so the fire below is a play,
+        // not a tap-during-loading pause.
+        [self diagLog:@"FG autoplay clear-stale-loading reason=%@ age=%.1f",
+            reason, loadingAge];
+        [self setPlayLoading:NO reason:@"autoplay-entry"];
+    }
+    if (self.playIntentPlaying && rate <= 0) {
+        // External pause left the intent set; clear it so this
+        // entry (and the icon) start from paused.
+        [self diagLog:@"FG autoplay stale-intent cleared reason=%@ attempts=%ld",
+            reason, (long)self.autoPlayAttempts];
+        self.playIntentPlaying = NO;
+        self.playPauseShowsPlaying = NO;
+    }
     NSString *title = self.cachedSongTitle;
     if (title.length == 0) title = info[MPMediaItemPropertyTitle];
     BOOL appActive = [UIApplication sharedApplication].applicationState == UIApplicationStateActive;
