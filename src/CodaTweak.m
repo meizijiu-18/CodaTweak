@@ -2291,6 +2291,18 @@ static NSString *CodaShortClassName(Class cls) {
 // tab switch or settled page change.
 @property (nonatomic, assign) CFAbsoluteTime appearanceModalExitGraceUntil;
 @property (nonatomic, assign) CFAbsoluteTime appearanceModalExitTime;
+// v1.33 re-issue (user video 2026-12-15): tapping an
+// album/artist inside Now Playing dismisses the player
+// first and pushes the destination only after dismissal
+// finishes (Coda openPlayerDestination /
+// finishPlayerDismissal), so the push lands inside the
+// modal-exit grace above and was suppressed as same-page
+// identity hop — bar kept the old page colour on the new
+// dark album page. Anchor = selected tab's navigation
+// depth when the modal froze / exited; a depth change
+// during grace is a genuine push/pop, never same-page
+// scrolling, and ends grace with an immediate recolour.
+@property (nonatomic, assign) NSInteger appearanceModalAnchorNavDepth;
 // v1.32 test1: scroll freeze. iOS 26 report 2026-12-14:
 // scrolling the colourful 推荐 page flipped the bar
 // light/dark repeatedly (iOS 27 normal on the same
@@ -2553,6 +2565,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)applyDrawnAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
 - (void)appearanceResumeBurst;
 - (void)appearancePageChangeRefresh:(NSString *)reason;
+- (NSInteger)appearanceCurrentNavDepth;
 - (void)cancelDismissalShrinkForInteraction:(NSString *)reason;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
@@ -8844,6 +8857,39 @@ static void collectAccessibleElementsInView(UIView *view,
     return self.appearanceLuminance;
 }
 
+/// Selected tab's navigation-stack depth (0 = unknown).
+/// SwiftUI NavigationStack pushes raise the UIKit nav
+/// depth, so this distinguishes a real push/pop from a
+/// same-page scroll-view identity hop.
+- (NSInteger)appearanceCurrentNavDepth {
+    UITabBarController *tabs = self.tabBarController;
+    UIViewController *sel = tabs.selectedViewController;
+    if (!sel) return 0;
+    // Selected tab may be the nav controller itself, a
+    // hosting controller inside it, or a hosting
+    // controller containing the SwiftUI stack's nav
+    // controller as a child — check all three, take the
+    // deepest stack found.
+    NSInteger best = 0;
+    NSMutableArray<UIViewController *> *queue =
+        [NSMutableArray arrayWithObject:sel];
+    if (sel.navigationController)
+        [queue addObject:sel.navigationController];
+    NSUInteger seen = 0;
+    while (queue.count > 0 && seen < 64) {
+        UIViewController *vc = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        seen++;
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            NSInteger d = (NSInteger)
+                ((UINavigationController *)vc).viewControllers.count;
+            if (d > best) best = d;
+        }
+        [queue addObjectsFromArray:vc.childViewControllers];
+    }
+    return best;
+}
+
 /// Shared appearance verdict for drawn + Safari hosts.
 /// Luminance first (light >= 0.60, dark <= 0.40, middle
 /// band keeps the current style — hysteresis), traits
@@ -8883,8 +8929,11 @@ static void collectAccessibleElementsInView(UIView *view,
     if (modalUp && current != UIUserInterfaceStyleUnspecified) {
         if (!self.appearanceModalFrozen) {
             self.appearanceModalFrozen = YES;
-            [self diagLog:@"FG appearance modal-freeze keep=%ld",
-                (long)current];
+            self.appearanceModalAnchorNavDepth =
+                [self appearanceCurrentNavDepth];
+            [self diagLog:@"FG appearance modal-freeze keep=%ld "
+                "depth=%ld", (long)current,
+                (long)self.appearanceModalAnchorNavDepth];
         }
         self.appearancePendingStyle =
             UIUserInterfaceStyleUnspecified;
@@ -8903,6 +8952,27 @@ static void collectAccessibleElementsInView(UIView *view,
         CFAbsoluteTime nowM = CFAbsoluteTimeGetCurrent();
         self.appearanceModalFrozen = NO;
         self.appearanceModalExitTime = nowM;
+        NSInteger depthM = [self appearanceCurrentNavDepth];
+        if (self.appearanceModalAnchorNavDepth > 0 &&
+            depthM > 0 &&
+            depthM != self.appearanceModalAnchorNavDepth) {
+            // Destination was pushed before this resolve:
+            // genuine navigation, not same-page exit.
+            // Recolour immediately from the new page.
+            self.appearanceModalExitGraceUntil = 0;
+            self.appearancePageRefreshUntil = nowM + 0.6;
+            self.appearanceScrollFreezeUntil = 0;
+            self.appearanceSampleTime = 0;
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            [self diagLog:@"FG appearance modal-exit-nav "
+                "depth=%ld->%ld refresh=1",
+                (long)self.appearanceModalAnchorNavDepth,
+                (long)depthM];
+            // fall through to normal sampling below
+        } else {
+        if (depthM > 0)
+            self.appearanceModalAnchorNavDepth = depthM;
         self.appearanceModalExitGraceUntil = nowM + 1.0;
         self.appearancePageRefreshUntil = 0;
         self.appearanceScrollFreezeUntil = nowM + 1.2;
@@ -8921,6 +8991,7 @@ static void collectAccessibleElementsInView(UIView *view,
             (long)(tabs ? tabs.selectedIndex : -1)];
         if (outDetail) *outDetail = @"src=modal-exit-keep";
         return current;
+        }
     }
     // v1.32 test1 scroll freeze (see property note):
     // never re-judge colour from content scrolling under
@@ -8972,8 +9043,27 @@ static void collectAccessibleElementsInView(UIView *view,
             self.appearanceModalExitGraceUntil = 0;
         BOOL inModalGraceF =
             nowF < self.appearanceModalExitGraceUntil;
+        // v1.33 re-issue: album/artist tapped inside Now
+        // Playing pushes AFTER dismissal, inside grace.
+        // Nav-depth change = genuine push/pop; end grace
+        // and recolour now. Same-page scrolling never
+        // changes depth, so the iOS 26 exit freeze holds.
+        NSInteger depthF = [self appearanceCurrentNavDepth];
+        BOOL modalNavF = inModalGraceF &&
+            self.appearanceModalAnchorNavDepth > 0 &&
+            depthF > 0 &&
+            depthF != self.appearanceModalAnchorNavDepth;
+        if (modalNavF) {
+            [self diagLog:@"FG appearance modal-exit-nav "
+                "depth=%ld->%ld refresh=1",
+                (long)self.appearanceModalAnchorNavDepth,
+                (long)depthF];
+            self.appearanceModalExitGraceUntil = 0;
+            inModalGraceF = NO;
+        }
         BOOL pageChanged = self.appearancePageIdentityKnown &&
-            (((scroll != nil && self.appearanceLastScroll != nil &&
+            (modalNavF ||
+             ((scroll != nil && self.appearanceLastScroll != nil &&
                scroll != self.appearanceLastScroll) &&
               !scrollActiveF && !inModalGraceF) ||
              tabChangedF);
@@ -9262,6 +9352,19 @@ static void collectAccessibleElementsInView(UIView *view,
     // immediate recolour window on the same page.
     // A real tab switch always refreshes and ends grace.
     if ([reason isEqualToString:@"tab-switch"]) {
+        self.appearanceModalExitGraceUntil = 0;
+    } else if (now < self.appearanceModalExitGraceUntil &&
+               self.appearanceModalAnchorNavDepth > 0 &&
+               [self appearanceCurrentNavDepth] > 0 &&
+               [self appearanceCurrentNavDepth] !=
+                   self.appearanceModalAnchorNavDepth) {
+        // Genuine push/pop after modal exit (album/artist
+        // from Now Playing): never suppress.
+        [self diagLog:@"FG appearance modal-exit-nav "
+            "depth=%ld->%ld refresh=1 reason=%@",
+            (long)self.appearanceModalAnchorNavDepth,
+            (long)[self appearanceCurrentNavDepth],
+            reason ?: @"-"];
         self.appearanceModalExitGraceUntil = 0;
     } else if (now < self.appearanceModalExitGraceUntil) {
         UIScrollView *ls = self.appearanceLastScroll;
