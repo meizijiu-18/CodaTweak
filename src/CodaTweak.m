@@ -1121,20 +1121,26 @@ static const CGFloat kDrawnTabLabelHeight = 12.0;
 /// system material blur. (v4: the v2/v3 capsules used SystemMaterial,
 /// which renders as flat grey on iOS 26, not liquid glass.)
 static UIVisualEffect *CodaGlassEffect(void) {
-    // v1.33 re-issue (2026-12-15): FRESH effect per glass view,
-    // never a shared cached instance. Device video: after
-    // leaving and re-entering the app, the drawn bar glass went
-    // fully clear (backdrop blur lost, page cards showing sharp
-    // through the player/tab glass, reading as a doubled/ghost
-    // bar) and stayed that way. All glass views shared one
-    // cached UIGlassEffect instance; a fresh instance per view
-    // plus the foreground refresh below rebuilds each backdrop.
-    Class glassClass = NSClassFromString(@"UIGlassEffect");
-    if (glassClass) {
-        UIVisualEffect *effect = [[glassClass alloc] init];
-        if ([effect isKindOfClass:[UIVisualEffect class]]) return effect;
-    }
-    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+    static UIVisualEffect *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class glassClass = NSClassFromString(@"UIGlassEffect");
+        if (glassClass) {
+            UIVisualEffect *effect = nil;
+            SEL glassEffectSel = NSSelectorFromString(@"glassEffect");
+            if ([glassClass respondsToSelector:glassEffectSel]) {
+                effect = ((id (*)(id, SEL))objc_msgSend)(glassClass, glassEffectSel);
+            }
+            if (!effect) {
+                effect = [[glassClass alloc] init];
+            }
+            if ([effect isKindOfClass:[UIVisualEffect class]]) cached = effect;
+        }
+        if (!cached) {
+            cached = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+        }
+    });
+    return cached;
 }
 
 /// A FRESH glass effect for the selected-tab highlight, tinted
@@ -2805,7 +2811,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
     if (section == 1) return 1; // 底栏歌词显示, own section below style caption
-    if (section == 2) return 4;
+    // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
+    // 出来了): log preview row exists only while the switch is
+    // ON. Off = switch/clear/copy only, no log content shown
+    // (launch breadcrumb lines included), on every re-entry.
+    if (section == 2)
+        return [[CodaTweakManager sharedManager] diagLogEnabled] ? 4 : 3;
     return 2;
 }
 
@@ -2829,7 +2840,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 2) {
-        if (indexPath.row == 0) {
+        // Row mapping: preview row only when log ON; when OFF
+        // rows shift up (0=switch, 1=clear, 2=copy).
+        NSInteger diagRow = [[CodaTweakManager sharedManager] diagLogEnabled]
+            ? indexPath.row : indexPath.row + 1;
+        if (diagRow == 0) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             UILabel *label = (UILabel *)[cell.contentView viewWithTag:9001];
@@ -2851,7 +2866,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             label.text = [[CodaTweakManager sharedManager] diagLogText];
             return cell;
         }
-        if (indexPath.row == 1) {
+        if (diagRow == 1) {
             // v1.26 (thirteenth pass): diagnostic-log on/off switch.
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagSwitchCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -2865,7 +2880,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             sw.on = [[CodaTweakManager sharedManager] diagLogEnabled];
             return cell;
         }
-        if (indexPath.row == 3) {
+        if (diagRow == 3) {
             // v1.26 (thirteenth pass): copy the whole log to the
             // clipboard. Title is exactly "复制到剪贴板"; it flips
             // to "已复制" for ~1.5s after a tap (copyFeedbackShown).
@@ -2951,12 +2966,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) return 70;
-    if (indexPath.section == 2 && indexPath.row == 0) return UITableViewAutomaticDimension;
+    if (indexPath.section == 2 && indexPath.row == 0 &&
+        [[CodaTweakManager sharedManager] diagLogEnabled])
+        return UITableViewAutomaticDimension;
     return 56;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 2 && indexPath.row == 0) return 300;
+    if (indexPath.section == 2 && indexPath.row == 0 &&
+        [[CodaTweakManager sharedManager] diagLogEnabled]) return 300;
     return 70;
 }
 
@@ -2973,13 +2991,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self checkForUpdates];
         return;
     }
-    if (indexPath.section == 2 && indexPath.row == 2) {
+    NSInteger diagRow = [[CodaTweakManager sharedManager] diagLogEnabled]
+        ? indexPath.row : indexPath.row + 1;
+    if (indexPath.section == 2 && diagRow == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
         [manager diagLog:@"LOG cleared by user"];
         [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
     }
-    if (indexPath.section == 2 && indexPath.row == 3) {
+    if (indexPath.section == 2 && diagRow == 3) {
         // v1.26 (thirteenth pass): copy the WHOLE log (all lines,
         // not just the last 40 shown) to the system clipboard.
         // No file, no share sheet, no mail. The row flips to
@@ -3279,6 +3299,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// new lines (existing lines stay); on resumes recording.
 - (void)diagLogSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setDiagLogEnabled:sender.isOn];
+    // Preview row appears/disappears with the switch at once.
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                  withRowAnimation:UITableViewRowAnimationNone];
 }
 
 /// v1.33 test (lyrics toggle): 底栏歌词显示 switch.
@@ -3602,7 +3625,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // liquidglass19: correct bar colour on the first
         // visible frame after return (both styles).
         [strongSelf appearanceResumeBurst];
-        [strongSelf refreshGlassBackdropsForForeground];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -12173,57 +12195,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// scroll-to-top transition. Called immediately and again
 /// after 0.4s in case layout had not settled; the preserve
 /// log fires once per return.
-/// Rebuild every glass backdrop after a foreground return:
-/// reassign a fresh effect to each glass view (drawn + Safari)
-/// and force layout/display, so a backdrop invalidated while
-/// backgrounded cannot leave the bar fully clear with the page
-/// showing sharp through it (2026-12-15 re-entry video).
-- (void)refreshGlassBackdropsForForeground {
-    NSMutableArray<UIVisualEffectView *> *glasses = [NSMutableArray array];
-    if (self.drawnExpandedPlayer) [glasses addObject:self.drawnExpandedPlayer];
-    if (self.drawnTabGlass) [glasses addObject:self.drawnTabGlass];
-    if (self.drawnCapsule) [glasses addObject:self.drawnCapsule];
-    if (self.drawnPill) [glasses addObject:self.drawnPill];
-    if (self.middleCapsule) [glasses addObject:self.middleCapsule];
-    for (UIView *host in @[self.barHost ?: [NSNull null],
-                           self.drawnHost ?: [NSNull null]]) {
-        if (![host isKindOfClass:[UIView class]]) continue;
-        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:host];
-        while (stack.count) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            if ([v isKindOfClass:[UIVisualEffectView class]] &&
-                v != self.drawnTabHighlight &&
-                v != self.drawnTabHighlightFrost &&
-                ![glasses containsObject:(UIVisualEffectView *)v])
-                [glasses addObject:(UIVisualEffectView *)v];
-            [stack addObjectsFromArray:v.subviews];
-        }
-    }
-    for (UIVisualEffectView *glass in glasses) {
-        glass.effect = CodaGlassEffect();
-        [glass setNeedsLayout];
-        [glass setNeedsDisplay];
-    }
-    if (self.drawnTabHighlightFrost) {
-        BOOL dark = self.drawnHost.overrideUserInterfaceStyle ==
-            UIUserInterfaceStyleDark;
-        self.drawnTabHighlightFrost.effect =
-            CodaHighlightGlassEffect(dark);
-    }
-    [self.drawnHost setNeedsLayout];
-    [self.drawnHost layoutIfNeeded];
-    [self.barHost setNeedsLayout];
-    [self.barHost layoutIfNeeded];
-    [self diagLog:@"FG glass-backdrop refresh n=%lu",
-        (unsigned long)glasses.count];
-}
-
 - (void)drawnForegroundReturn {
     if (!self.drawnActive) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse] ||
         ![self isPortraitInterface]) return;
     [self maintainDrawnBar];
-    [self refreshGlassBackdropsForForeground];
     CGFloat offset = self.drawnLastOffset;
     BOOL hasScroll = [self drawnCurrentOffset:&offset];
     if (hasScroll) {
