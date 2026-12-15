@@ -1121,26 +1121,20 @@ static const CGFloat kDrawnTabLabelHeight = 12.0;
 /// system material blur. (v4: the v2/v3 capsules used SystemMaterial,
 /// which renders as flat grey on iOS 26, not liquid glass.)
 static UIVisualEffect *CodaGlassEffect(void) {
-    static UIVisualEffect *cached = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        Class glassClass = NSClassFromString(@"UIGlassEffect");
-        if (glassClass) {
-            UIVisualEffect *effect = nil;
-            SEL glassEffectSel = NSSelectorFromString(@"glassEffect");
-            if ([glassClass respondsToSelector:glassEffectSel]) {
-                effect = ((id (*)(id, SEL))objc_msgSend)(glassClass, glassEffectSel);
-            }
-            if (!effect) {
-                effect = [[glassClass alloc] init];
-            }
-            if ([effect isKindOfClass:[UIVisualEffect class]]) cached = effect;
-        }
-        if (!cached) {
-            cached = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
-        }
-    });
-    return cached;
+    // v1.33 re-issue (2026-12-15): FRESH effect per glass view,
+    // never a shared cached instance. Device video: after
+    // leaving and re-entering the app, the drawn bar glass went
+    // fully clear (backdrop blur lost, page cards showing sharp
+    // through the player/tab glass, reading as a doubled/ghost
+    // bar) and stayed that way. All glass views shared one
+    // cached UIGlassEffect instance; a fresh instance per view
+    // plus the foreground refresh below rebuilds each backdrop.
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (glassClass) {
+        UIVisualEffect *effect = [[glassClass alloc] init];
+        if ([effect isKindOfClass:[UIVisualEffect class]]) return effect;
+    }
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
 }
 
 /// A FRESH glass effect for the selected-tab highlight, tinted
@@ -3608,6 +3602,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // liquidglass19: correct bar colour on the first
         // visible frame after return (both styles).
         [strongSelf appearanceResumeBurst];
+        [strongSelf refreshGlassBackdropsForForeground];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -12178,11 +12173,57 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// scroll-to-top transition. Called immediately and again
 /// after 0.4s in case layout had not settled; the preserve
 /// log fires once per return.
+/// Rebuild every glass backdrop after a foreground return:
+/// reassign a fresh effect to each glass view (drawn + Safari)
+/// and force layout/display, so a backdrop invalidated while
+/// backgrounded cannot leave the bar fully clear with the page
+/// showing sharp through it (2026-12-15 re-entry video).
+- (void)refreshGlassBackdropsForForeground {
+    NSMutableArray<UIVisualEffectView *> *glasses = [NSMutableArray array];
+    if (self.drawnExpandedPlayer) [glasses addObject:self.drawnExpandedPlayer];
+    if (self.drawnTabGlass) [glasses addObject:self.drawnTabGlass];
+    if (self.drawnCapsule) [glasses addObject:self.drawnCapsule];
+    if (self.drawnPill) [glasses addObject:self.drawnPill];
+    if (self.middleCapsule) [glasses addObject:self.middleCapsule];
+    for (UIView *host in @[self.barHost ?: [NSNull null],
+                           self.drawnHost ?: [NSNull null]]) {
+        if (![host isKindOfClass:[UIView class]]) continue;
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:host];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if ([v isKindOfClass:[UIVisualEffectView class]] &&
+                v != self.drawnTabHighlight &&
+                v != self.drawnTabHighlightFrost &&
+                ![glasses containsObject:(UIVisualEffectView *)v])
+                [glasses addObject:(UIVisualEffectView *)v];
+            [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    for (UIVisualEffectView *glass in glasses) {
+        glass.effect = CodaGlassEffect();
+        [glass setNeedsLayout];
+        [glass setNeedsDisplay];
+    }
+    if (self.drawnTabHighlightFrost) {
+        BOOL dark = self.drawnHost.overrideUserInterfaceStyle ==
+            UIUserInterfaceStyleDark;
+        self.drawnTabHighlightFrost.effect =
+            CodaHighlightGlassEffect(dark);
+    }
+    [self.drawnHost setNeedsLayout];
+    [self.drawnHost layoutIfNeeded];
+    [self.barHost setNeedsLayout];
+    [self.barHost layoutIfNeeded];
+    [self diagLog:@"FG glass-backdrop refresh n=%lu",
+        (unsigned long)glasses.count];
+}
+
 - (void)drawnForegroundReturn {
     if (!self.drawnActive) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse] ||
         ![self isPortraitInterface]) return;
     [self maintainDrawnBar];
+    [self refreshGlassBackdropsForForeground];
     CGFloat offset = self.drawnLastOffset;
     BOOL hasScroll = [self drawnCurrentOffset:&offset];
     if (hasScroll) {
