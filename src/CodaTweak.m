@@ -2414,6 +2414,49 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) NSInteger appearanceTraitFreezeNavDepth;
 @property (nonatomic, assign) NSInteger appearanceTraitFreezeSelectedIndex;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
+// v1.34 TEST (user 2026-12-16, on formal v1.33 3abd300f):
+// after pulling Control Center down and returning, a
+// momentum (inertia) scroll started within a short
+// window jumps back partway (log-proven: resign offset
+// 2105, scrolled to 2677, one frame reset to 2234,
+// delta -443, adjDelta 0, finger NOT tracking; earlier
+// -372/-229/-104/-106, all tracking=0 decel=0 pan=0 at
+// the jump frame). Finger-dragging in the same window
+// is fine, and waiting a while before scrolling is
+// fine. Hypothesis (unproven): plugin work that runs
+// on/after become-active -- installIfNeeded full style
+// re-apply, appearance sampling (window renderInContext
+// with hosts hidden/shown), resume burst, page-change
+// refresh + delayed rechecks, 1s heartbeat maintain /
+// bottom-chrome sweep, per-frame appearance re-assert
+// -- disturbs SwiftUI scroll state while it is still
+// settling after resign/become-active, and a stale
+// position is re-applied mid-deceleration. A finger
+// drag owns the offset so nothing can reset it; after
+// a wait the state has settled. Fix under test: NO
+// offset fighting / restore guard (rejected, looped).
+// Suppress plugin sampling/refresh/layout-triggering
+// work for 2.0s after become-active/foreground, and
+// while the main scroll view is decelerating (finger
+// off) within 6s of that arm; then ONE deferred
+// refresh catches colour/chrome up. Read-only offset
+// polling (jump detection, log only) is allowed.
+@property (nonatomic, assign) CFAbsoluteTime v134ArmTime;
+@property (nonatomic, assign) CFAbsoluteTime v134QuietUntil;
+@property (nonatomic, assign) CFAbsoluteTime v134ResignTime;
+@property (nonatomic, assign) CGFloat v134ResignOffsetY;
+@property (nonatomic, assign) BOOL v134ResignOffsetKnown;
+@property (nonatomic, assign) BOOL v134StyleAppliedOnce;
+@property (nonatomic, assign) NSUInteger v134QuietGeneration;
+@property (nonatomic, assign) CFAbsoluteTime v134LastSuppressLogTime;
+@property (nonatomic, strong) CADisplayLink *v134MonitorLink;
+@property (nonatomic, weak) UIScrollView *v134MonitorScroll;
+@property (nonatomic, assign) CGFloat v134MonitorLastOffsetY;
+@property (nonatomic, assign) BOOL v134MonitorHasLast;
+@property (nonatomic, assign) CGFloat v134MonitorPrevDeltaY;
+@property (nonatomic, assign) BOOL v134MonitorWasDecelerating;
+@property (nonatomic, assign) BOOL v134MonitorWasTracking;
+@property (nonatomic, assign) CFAbsoluteTime v134MonitorLastJumpLogTime;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
 // and reconciles on the next sync. playPauseShowsPlaying is what the
@@ -2726,6 +2769,11 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)diagLogAccessorySearchAcrossWindows;
 - (void)diagLogScrollHeartbeat;
 - (void)installForegroundObserver;
+// v1.34 test: post-activation quiet window (see property note).
+- (BOOL)v134ShouldSuppress:(NSString *)what;
+- (void)maintainSafariBar;
+- (void)v134ArmQuietWithReason:(NSString *)reason;
+- (void)v134NoteResignActive;
 - (UIScrollView *)mainScrollViewForSelectedTab;
 - (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
 - (BOOL)refreshTabBarController;
@@ -2790,7 +2838,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.33";
+    self.title = @"CodaTweak v1.34";
     return self;
 }
 
@@ -3549,7 +3597,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         tabs = [[self class] tabBarControllerIn:key.rootViewController];
     }
     if (!tabs) return; // not ready yet; the retry timer / next activation retries
+    // v1.34 test: DidBecomeActive (Control Center return)
+    // re-ran the FULL style apply every time -- hide tab
+    // bar, reposition accessory transform, rebuild/relayout
+    // hosts, refresh Now Playing. Already installed on the
+    // same tab controller + inside the quiet window: skip
+    // the re-apply entirely (deferred resume maintains
+    // once). A new tab controller or first install always
+    // applies exactly as before.
+    BOOL v134SameTabs = (tabs == self.tabBarController);
     self.tabBarController = tabs;
+    if (v134SameTabs && self.v134StyleAppliedOnce &&
+        [self isPortraitInterface] &&
+        [self v134ShouldSuppress:@"install-reapply"]) {
+        return;
+    }
 
     // v23/v24: attach the two-finger long-press entry (one
     // recogniser per window, re-attached by the 1s timer too, so a
@@ -3623,6 +3685,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.appearancePendingStyle =
             UIUserInterfaceStyleUnspecified;
         [self diagLog:@"FG appearance landscape-untouched style=%@", style];
+        self.v134StyleAppliedOnce = YES;
         [self removeAllPluginHostsForLandscape:@"apply"];
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
@@ -3659,6 +3722,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
     }
+    self.v134StyleAppliedOnce = YES;
 }
 
 #pragma mark - Diagnostic log (v1.26, eighth pass — LOG ONLY, no behaviour change)
@@ -3672,6 +3736,249 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// after a background return, what the bottom of the screen actually
 /// looks like while scrolling (the ghosting) and what the tab bar
 /// controller / scroll view / getter are doing at the same moment.
+
+
+#pragma mark - v1.34 test: post-activation quiet window
+
+/// Finger-off momentum only: isDecelerating can linger
+/// after a catch-drag (drawn state machine note), so a
+/// tracking finger or an active pan never counts.
+- (BOOL)v134ScrollDecelerating:(UIScrollView *)scroll {
+    if (!scroll) return NO;
+    UIGestureRecognizerState pan =
+        scroll.panGestureRecognizer.state;
+    return scroll.isDecelerating && !scroll.isTracking &&
+        pan != UIGestureRecognizerStateBegan &&
+        pan != UIGestureRecognizerStateChanged;
+}
+
+/// Cached scroll views only (no hierarchy walk per call):
+/// the one captured at arm/resign, the appearance
+/// resolver's last, and the drawn state machine's.
+- (UIScrollView *)v134DeceleratingScroll {
+    UIScrollView *candidates[3] = {
+        self.v134MonitorScroll,
+        self.appearanceLastScroll,
+        self.drawnScrollView };
+    for (int i = 0; i < 3; i++) {
+        if ([self v134ScrollDecelerating:candidates[i]])
+            return candidates[i];
+    }
+    return nil;
+}
+
+/// YES inside the 2.0s quiet window after
+/// become-active/foreground, or while decelerating
+/// within 6s of the arm. Portrait only: landscape is
+/// settled/untouched and never sampled anyway.
+- (BOOL)v134QuietActive:(NSString **)outReason {
+    if (outReason) *outReason = nil;
+    if (self.v134ArmTime <= 0) return NO;
+    if (![self isPortraitInterface]) return NO;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now < self.v134QuietUntil) {
+        if (outReason) *outReason = @"quiet";
+        return YES;
+    }
+    if (now - self.v134ArmTime < 6.0 &&
+        [self v134DeceleratingScroll]) {
+        if (outReason) *outReason = @"decel";
+        return YES;
+    }
+    return NO;
+}
+
+/// Gate for sampling/refresh/layout-triggering work.
+/// Log throttled to one line per 0.8s across all callers
+/// so a per-frame caller cannot flood the ring log.
+- (BOOL)v134ShouldSuppress:(NSString *)what {
+    NSString *reason = nil;
+    if (![self v134QuietActive:&reason]) return NO;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - self.v134LastSuppressLogTime >= 0.8) {
+        self.v134LastSuppressLogTime = now;
+        UIScrollView *scroll = self.v134MonitorScroll ?:
+            self.appearanceLastScroll;
+        [self diagLog:@"FG v134 suppress what=%@ reason=%@ "
+            "dt=%.2f offY=%.0f decel=%d tracking=%d",
+            what ?: @"-", reason ?: @"-",
+            now - self.v134ArmTime,
+            scroll ? scroll.contentOffset.y : -1.0,
+            (int)[self v134ScrollDecelerating:scroll],
+            (int)(scroll && scroll.isTracking)];
+    }
+    return YES;
+}
+
+/// Read-only offset monitor, armed with the quiet
+/// window and stopped ~1s after it (and any decel
+/// extension) ends. Logs decel/tracking transitions
+/// and single-frame offset jumps (log only -- it NEVER
+/// writes contentOffset; no restore guard).
+- (void)v134MonitorTick:(CADisplayLink *)link {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    UIScrollView *scroll = self.v134MonitorScroll;
+    if (!scroll || !scroll.window) {
+        scroll = [self mainScrollViewForSelectedTab];
+        if (scroll) self.v134MonitorScroll = scroll;
+    }
+    BOOL decel = [self v134ScrollDecelerating:scroll];
+    BOOL tracking = scroll && scroll.isTracking;
+    if (scroll && decel != self.v134MonitorWasDecelerating) {
+        self.v134MonitorWasDecelerating = decel;
+        [self diagLog:@"FG v134 decel %@ dt=%.2f offY=%.0f "
+            "tracking=%d",
+            decel ? @"start" : @"end",
+            now - self.v134ArmTime,
+            scroll.contentOffset.y, (int)tracking];
+    }
+    if (scroll && tracking != self.v134MonitorWasTracking) {
+        self.v134MonitorWasTracking = tracking;
+        [self diagLog:@"FG v134 tracking %@ dt=%.2f offY=%.0f "
+            "decel=%d",
+            tracking ? @"start" : @"end",
+            now - self.v134ArmTime,
+            scroll.contentOffset.y, (int)decel];
+    }
+    if (scroll) {
+        CGFloat offY = scroll.contentOffset.y;
+        if (self.v134MonitorHasLast) {
+            CGFloat delta = offY - self.v134MonitorLastOffsetY;
+            BOOL reversal = delta * self.v134MonitorPrevDeltaY < 0 &&
+                fabs(delta) > 40.0;
+            BOOL jump = !tracking &&
+                (fabs(delta) > 60.0 || reversal);
+            if (jump &&
+                now - self.v134MonitorLastJumpLogTime >= 0.3) {
+                self.v134MonitorLastJumpLogTime = now;
+                [self diagLog:@"FG v134 jump prev=%.0f offY=%.0f "
+                    "delta=%.0f prevDelta=%.0f dt=%.2f "
+                    "decel=%d tracking=%d pan=%ld adjTop=%.0f",
+                    self.v134MonitorLastOffsetY, offY, delta,
+                    self.v134MonitorPrevDeltaY,
+                    now - self.v134ArmTime, (int)decel,
+                    (int)tracking,
+                    (long)scroll.panGestureRecognizer.state,
+                    scroll.adjustedContentInset.top];
+            }
+            if (fabs(delta) > 1.0)
+                self.v134MonitorPrevDeltaY = delta;
+        }
+        self.v134MonitorLastOffsetY = offY;
+        self.v134MonitorHasLast = YES;
+    }
+    if (now - self.v134ArmTime > 7.0 && !decel) {
+        [link invalidate];
+        if (self.v134MonitorLink == link)
+            self.v134MonitorLink = nil;
+        [self diagLog:@"FG v134 monitor end dt=%.2f offY=%.0f",
+            now - self.v134ArmTime,
+            scroll ? scroll.contentOffset.y : -1.0];
+    }
+}
+
+- (void)v134StartMonitor {
+    if (self.v134MonitorLink) return;
+    CADisplayLink *link =
+        [CADisplayLink displayLinkWithTarget:self
+                                    selector:@selector(v134MonitorTick:)];
+    [link addToRunLoop:[NSRunLoop mainRunLoop]
+               forMode:NSRunLoopCommonModes];
+    self.v134MonitorLink = link;
+}
+
+/// One deferred catch-up once the quiet window (and any
+/// decel extension) is over: re-sample colour once and
+/// run one maintain so chrome drift is repaired. While
+/// still suppressed, re-check every 0.4s; the decel
+/// extension is capped at arm+6s by v134QuietActive,
+/// so this always terminates.
+- (void)v134DeferredResumeCheck:(NSUInteger)generation {
+    if (generation != self.v134QuietGeneration) return;
+    NSString *reason = nil;
+    if ([self v134QuietActive:&reason]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.4 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [weakSelf v134DeferredResumeCheck:generation];
+        });
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    UIScrollView *scroll = self.v134MonitorScroll ?:
+        self.appearanceLastScroll;
+    [self diagLog:@"FG v134 resumed dt=%.2f offY=%.0f "
+        "decel=%d tracking=%d verdict=%ld",
+        now - self.v134ArmTime,
+        scroll ? scroll.contentOffset.y : -1.0,
+        (int)[self v134ScrollDecelerating:scroll],
+        (int)(scroll && scroll.isTracking),
+        (long)self.sharedAppearanceStyle];
+    if (![self isPortraitInterface]) return;
+    self.appearanceSampleTime = 0;
+    [self updateSharedBarAppearance];
+    if ([[self readStyle] isEqualToString:kStyleScrollCollapse]) {
+        [self maintainDrawnBar];
+    } else if ([[self readStyle] isEqualToString:kStyleSafari]) {
+        [self maintainSafariBar];
+    }
+}
+
+/// Arm the quiet window. Called on DidBecomeActive
+/// (Control Center return: resign -> become, never
+/// WillEnterForeground) and on WillEnterForeground
+/// (background return fires foreground, then become-
+/// active re-arms, so the window runs from visible).
+- (void)v134ArmQuietWithReason:(NSString *)reason {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    self.v134ArmTime = now;
+    self.v134QuietUntil = now + 2.0;
+    NSUInteger generation = ++self.v134QuietGeneration;
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    if (scroll) self.v134MonitorScroll = scroll;
+    self.v134MonitorHasLast = NO;
+    self.v134MonitorPrevDeltaY = 0;
+    self.v134MonitorWasDecelerating =
+        [self v134ScrollDecelerating:scroll];
+    self.v134MonitorWasTracking = scroll && scroll.isTracking;
+    [self diagLog:@"FG v134 %@ quiet=2.0s resignDt=%.2f "
+        "resignOffY=%.0f offY=%.0f decel=%d tracking=%d "
+        "style=%@ verdict=%ld",
+        reason ?: @"become-active",
+        self.v134ResignTime > 0 ? now - self.v134ResignTime : -1.0,
+        self.v134ResignOffsetKnown ? self.v134ResignOffsetY : -1.0,
+        scroll ? scroll.contentOffset.y : -1.0,
+        (int)[self v134ScrollDecelerating:scroll],
+        (int)(scroll && scroll.isTracking),
+        [self readStyle], (long)self.sharedAppearanceStyle];
+    [self v134StartMonitor];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(2.05 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        [weakSelf v134DeferredResumeCheck:generation];
+    });
+}
+
+- (void)v134NoteResignActive {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    self.v134ResignTime = now;
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    if (scroll) {
+        self.v134MonitorScroll = scroll;
+        self.v134ResignOffsetY = scroll.contentOffset.y;
+        self.v134ResignOffsetKnown = YES;
+    } else {
+        self.v134ResignOffsetKnown = NO;
+    }
+    [self diagLog:@"FG v134 resign-active offY=%.0f decel=%d "
+        "tracking=%d style=%@",
+        scroll ? scroll.contentOffset.y : -1.0,
+        (int)[self v134ScrollDecelerating:scroll],
+        (int)(scroll && scroll.isTracking),
+        [self readStyle]];
+}
 
 /// Foreground-return timestamp for the heartbeat log. Only
 /// WillEnterForeground is observed (one fire per return;
@@ -3691,6 +3998,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                   usingBlock:^(NSNotification *note) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.enabled) return;
+        // v1.34 test: arm the quiet window first; the
+        // resume burst below is suppressed by it and the
+        // deferred resume refreshes once it ends.
+        [strongSelf v134ArmQuietWithReason:@"foreground"];
         // Landscape: remove plugin hosts before the first
         // visible frame, ahead of the dedupe below (apply's
         // landscape branch sweeps + restores original state).
@@ -3731,6 +4042,30 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 if (strongTap) [strongTap foregroundAutoTapCurrentTab];
             });
         }
+    }];
+    // v1.34 test: Control Center pull-down is resign ->
+    // become-active and NEVER fires WillEnterForeground,
+    // so the quiet window must arm on DidBecomeActive
+    // itself (background return re-arms there too, which
+    // is the visible moment). Resign only records the
+    // offset read-only for the jump log.
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.enabled) return;
+        [strongSelf v134ArmQuietWithReason:@"become-active"];
+    }];
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationWillResignActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.enabled) return;
+        [strongSelf v134NoteResignActive];
     }];
     // v1.32: remove plugin hosts BEFORE the background
     // snapshot is taken, so a landscape return never shows
@@ -4510,6 +4845,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
+    // v1.34 test: heartbeat/viewDidAppear maintain is
+    // layout-triggering work; quiet window skips it.
+    if ([self v134ShouldSuppress:@"maintain-scroll-collapse"]) return;
     // v1.30 fully drawn: heartbeat maintenance for the drawn
     // bar (native chrome stays hidden, behaviour stays Never).
     [self maintainDrawnBar];
@@ -4822,6 +5160,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL drawn = self.drawnActive &&
         [[self readStyle] isEqualToString:kStyleScrollCollapse];
     if (!drawn && ![[self readStyle] isEqualToString:kStyleSafari]) return;
+    // v1.34 test: hide chrome + accessory transform +
+    // z-order + appearance sample + bottom sweep, all
+    // suppressed in the quiet/decel window.
+    if ([self v134ShouldSuppress:@"maintain-safari"]) return;
     UITabBarController *tabs = self.tabBarController;
     // v11: hide the tab bar UNCONDITIONALLY here. The old code only
     // set it when CodaIsTabBarHidden said NO, but that getter can
@@ -8870,6 +9212,15 @@ static void collectAccessibleElementsInView(UIView *view,
     if (outOK) *outOK = NO;
     // v1.32: never sample (window render) in landscape.
     if (![self isPortraitInterface]) return -1;
+    // v1.34 test: no window renderInContext (hosts
+    // hidden/shown around it) in the quiet/decel window
+    // once a cached sample exists; a cold first sample
+    // is still allowed so the first verdict can form.
+    if (self.appearanceSampleTime > 0 &&
+        [self v134ShouldSuppress:@"sample"]) {
+        if (outOK) *outOK = YES;
+        return self.appearanceLuminance;
+    }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (self.appearanceSampleTime > 0 &&
         now - self.appearanceSampleTime < 0.4 &&
@@ -9255,6 +9606,28 @@ static void collectAccessibleElementsInView(UIView *view,
             return self.appearanceTraitFreezeStyle;
         }
     }
+    // v1.34 test: quiet/decel window keeps the current
+    // verdict without sampling, without opening the
+    // page-refresh window and without scheduling
+    // rechecks. Read-only anchors still track the page
+    // so the deferred resume judges identity correctly.
+    // Trait-change/modal bookkeeping above already ran
+    // (cheap state, no sampling/layout), so a theme
+    // toggle in Control Center still freezes at the new
+    // style; colour catch-up happens at resume.
+    if (current != UIUserInterfaceStyleUnspecified &&
+        [self v134ShouldSuppress:@"resolve"]) {
+        if (scroll != nil) {
+            self.appearanceLastScroll = scroll;
+            self.appearanceLastOffset = scroll.contentOffset;
+        }
+        self.appearanceLastResolveTime =
+            CFAbsoluteTimeGetCurrent();
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        if (outDetail) *outDetail = @"src=v134-quiet";
+        return current;
+    }
     // v1.32 test1 scroll freeze (see property note):
     // never re-judge colour from content scrolling under
     // the bar. A new scroll view (page push / tab
@@ -9603,6 +9976,10 @@ static void collectAccessibleElementsInView(UIView *view,
 
 - (void)appearanceResumeBurst {
     if (![self isPortraitInterface]) return;
+    // v1.34 test: the 0/0.1/0.25/0.5s burst samples are
+    // exactly the post-return work under suspicion;
+    // suppressed, one deferred sample at resume instead.
+    if ([self v134ShouldSuppress:@"resume-burst"]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     self.appearanceResumeStart = now;
     // liquidglass20: window covers the 0.5s retry phase
@@ -9659,6 +10036,20 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.appearanceTraitFreezeStyle !=
             UIUserInterfaceStyleUnspecified)
         return;
+    // v1.34 test: a probe landing in the quiet/decel
+    // window defers like a mid-scroll probe (bounded).
+    if (retry < 6 && [self v134ShouldSuppress:@"recheck-probe"]) {
+        __weak typeof(self) weakSelfQ = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.8 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [weakSelfQ appearanceDelayedRecheckProbe:generation
+                                               delay:delay
+                                              reason:reason
+                                               retry:retry + 1];
+        });
+        return;
+    }
     // v1.33 re-issue: a probe landing mid-scroll samples
     // cards, not the page background, and could flip the
     // verdict the immediate window just settled (iOS 26
@@ -9714,6 +10105,13 @@ static void collectAccessibleElementsInView(UIView *view,
 
 - (void)appearancePageChangeRefresh:(NSString *)reason {
     if (![self isPortraitInterface]) return;
+    // v1.34 test: will-appear/tab-switch bursts inside
+    // the quiet/decel window must not open the immediate
+    // sampling window; the deferred resume refresh
+    // judges the (possibly new) page once, after.
+    if ([self v134ShouldSuppress:
+            [NSString stringWithFormat:@"page-refresh-%@",
+                reason ?: @"-"]]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     // Trait freeze: will-appear bursts on the frozen page
     // (lazy hosting controllers while scrolling) must not
@@ -9903,6 +10301,14 @@ static void collectAccessibleElementsInView(UIView *view,
 /// page change flips all together immediately.
 - (void)updateSharedBarAppearance {
     if (![self isPortraitInterface]) return;
+    // v1.34 test: stops the drawn display link's
+    // per-frame resolve + colour/border/glass re-assert
+    // and the heartbeat/Now-Playing appearance refresh
+    // during the quiet/decel window. First verdict
+    // (unspecified) still resolves.
+    if (self.sharedAppearanceStyle !=
+            UIUserInterfaceStyleUnspecified &&
+        [self v134ShouldSuppress:@"shared-appearance"]) return;
     NSString *detail = nil;
     UIUserInterfaceStyle style =
         [self safariResolveAppearanceStyle:&detail];
@@ -10181,8 +10587,13 @@ static void collectAccessibleElementsInView(UIView *view,
                               elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
                          titleChanged:trackChanged
                              identity:identity];
-    [self safariUpdateAppearance];
-    [self refreshTabButtons];
+    // v1.34 test: metadata above still updates; the
+    // appearance/tab/z-order tail is suppressed in the
+    // quiet/decel window.
+    if (![self v134ShouldSuppress:@"nowplaying-tail"]) {
+        [self safariUpdateAppearance];
+        [self refreshTabButtons];
+    }
     [self refreshBarVisibility];
 }
 
@@ -10226,8 +10637,12 @@ static void collectAccessibleElementsInView(UIView *view,
     // of the native accessory. The retry's restore puts the
     // capsule back; skipping one visibility tick is harmless.
     if (self.revealRetryPending) return;
-    self.barHost.hidden = NO;
     UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
+    // v1.34 test: z-order/hidden re-assert suppressed in
+    // the quiet/decel window, except under a modal
+    // (host must stay below the sheet).
+    if (!top && [self v134ShouldSuppress:@"bar-visibility"]) return;
+    self.barHost.hidden = NO;
     UIView *topView = top ? top.view : nil;
     if (topView) {
         // v1.30: walk up from the presented view to the ancestor
@@ -12416,6 +12831,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     UIWindow *window = [self hostWindow];
     if (!window || self.drawnHost.superview != window) return;
     UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
+    // v1.34 test: per-frame z-order re-assert suppressed
+    // in the quiet/decel window, except under a modal.
+    if (!top && [self v134ShouldSuppress:@"drawn-zorder"]) return;
     UIView *topView = top ? top.view : nil;
     if (topView) {
         UIView *modalContainer = topView;
@@ -12528,6 +12946,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
+    // v1.34 test: quiet window skips drawn maintain too
+    // (the display-link morph/state machine still runs;
+    // it only reads offset and moves plugin hosts).
+    if (self.drawnActive &&
+        [self v134ShouldSuppress:@"maintain-drawn"]) return;
     if (!self.drawnActive) {
         [self applyDrawnStyle];
         return;
@@ -13655,6 +14078,15 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)defaultsDidChange:(NSNotification *)note {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self defaultsDidChange:note]; });
+        return;
+    }
+    // v1.34 test: any defaults write re-applied the full
+    // style; same style + already applied + quiet window
+    // skips it. A real style change always applies.
+    if (self.v134StyleAppliedOnce &&
+        [[self readStyle] isEqualToString:self.currentStyle] &&
+        [self isPortraitInterface] &&
+        [self v134ShouldSuppress:@"defaults-reapply"]) {
         return;
     }
     [self applyCurrentStyle];
