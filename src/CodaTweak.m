@@ -2351,6 +2351,19 @@ static NSString *CodaShortClassName(Class cls) {
 // before. Generation cancels probes on newer page
 // change / modal entry / same-page modal exit.
 @property (nonatomic, assign) NSUInteger appearanceRecheckGeneration;
+// v1.33 re-issue (user video 2026-12-15): toggling the
+// system light/dark mode inside the app recoloured the
+// page but not the bar - same-page scroll freeze/hold
+// blocked every re-judge and nothing watched the trait.
+// Track the window style across resolves; a change is a
+// genuine appearance change (like a page change), never
+// same-page scrolling, so it opens the immediate window
+// plus the finite delayed rechecks. If it happens while
+// a modal is up, the modal freeze still holds and the
+// refresh is deferred to modal exit instead of the
+// same-page keep.
+@property (nonatomic, assign) UIUserInterfaceStyle appearanceLastWindowStyle;
+@property (nonatomic, assign) BOOL appearanceTraitChangedWhileModal;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -2584,6 +2597,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)applyDrawnAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
 - (void)appearanceResumeBurst;
 - (void)appearancePageChangeRefresh:(NSString *)reason;
+- (void)scheduleAppearanceDelayedRecheck:(NSString *)reason;
 - (NSInteger)appearanceCurrentNavDepth;
 - (void)cancelDismissalShrinkForInteraction:(NSString *)reason;
 - (NSString *)readStyle;
@@ -8985,6 +8999,40 @@ static void collectAccessibleElementsInView(UIView *view,
     // invalidated so the page underneath is re-read at once.
     BOOL modalUp = tabs.presentedViewController != nil ||
         tabs.selectedViewController.presentedViewController != nil;
+    // System light/dark toggled in-app (see property
+    // note): window trait change opens the immediate
+    // recolour window + delayed rechecks, bypassing
+    // scroll freeze/hold and modal-exit grace for this
+    // finite window only; afterwards same-page freeze
+    // resumes exactly as before. While a modal is up
+    // the freeze is untouched and exit refreshes.
+    if (winStyle != UIUserInterfaceStyleUnspecified) {
+        BOOL traitChanged =
+            self.appearanceLastWindowStyle !=
+                UIUserInterfaceStyleUnspecified &&
+            winStyle != self.appearanceLastWindowStyle;
+        if (traitChanged) {
+            CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
+            [self diagLog:@"FG appearance trait-change "
+                "%ld->%ld modal=%d keep=%ld",
+                (long)self.appearanceLastWindowStyle,
+                (long)winStyle, (int)modalUp, (long)current];
+            if (modalUp) {
+                self.appearanceTraitChangedWhileModal = YES;
+            } else {
+                self.appearanceModalExitGraceUntil = 0;
+                self.appearancePageRefreshUntil = nowT + 0.6;
+                self.appearanceScrollFreezeUntil = 0;
+                self.appearanceScrollFrozen = NO;
+                self.appearanceSampleTime = 0;
+                self.appearancePendingStyle =
+                    UIUserInterfaceStyleUnspecified;
+                [self scheduleAppearanceDelayedRecheck:
+                    @"trait-change"];
+            }
+        }
+        self.appearanceLastWindowStyle = winStyle;
+    }
     if (modalUp && current != UIUserInterfaceStyleUnspecified) {
         if (!self.appearanceModalFrozen) {
             self.appearanceRecheckGeneration++;
@@ -9013,9 +9061,13 @@ static void collectAccessibleElementsInView(UIView *view,
         self.appearanceModalFrozen = NO;
         self.appearanceModalExitTime = nowM;
         NSInteger depthM = [self appearanceCurrentNavDepth];
-        if (self.appearanceModalAnchorNavDepth > 0 &&
+        BOOL traitWhileModal =
+            self.appearanceTraitChangedWhileModal;
+        self.appearanceTraitChangedWhileModal = NO;
+        if (traitWhileModal ||
+            (self.appearanceModalAnchorNavDepth > 0 &&
             depthM > 0 &&
-            depthM != self.appearanceModalAnchorNavDepth) {
+            depthM != self.appearanceModalAnchorNavDepth)) {
             // Destination was pushed before this resolve:
             // genuine navigation, not same-page exit.
             // Recolour immediately from the new page.
@@ -9026,9 +9078,12 @@ static void collectAccessibleElementsInView(UIView *view,
             self.appearancePendingStyle =
                 UIUserInterfaceStyleUnspecified;
             [self diagLog:@"FG appearance modal-exit-nav "
-                "depth=%ld->%ld refresh=1",
+                "depth=%ld->%ld refresh=1 trait=%d",
                 (long)self.appearanceModalAnchorNavDepth,
-                (long)depthM];
+                (long)depthM, (int)traitWhileModal];
+            [self scheduleAppearanceDelayedRecheck:
+                traitWhileModal ? @"trait-change"
+                                : @"modal-exit-nav"];
             // fall through to normal sampling below
         } else {
         if (depthM > 0)
