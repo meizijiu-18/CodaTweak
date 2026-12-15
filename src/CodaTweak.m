@@ -2814,6 +2814,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // v1.26 (thirteenth pass): the diagnostic-log on/off switch row.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaLyricsSwitchCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaAutoPlaySwitchCell"];
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
