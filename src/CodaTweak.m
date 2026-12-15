@@ -8966,7 +8966,12 @@ static void collectAccessibleElementsInView(UIView *view,
     self.scrollGuardScroll = ms;
     self.scrollGuardForeground = YES;
     self.scrollGuardAnchorOffsetY = anchor;
-    self.scrollGuardExpectedOffsetY = anchor;
+    // Expected follows the user's actual position from
+    // arm time (log 2026-12-15: anchor=765 but offY
+    // already 1291 at arm; expected=anchor made the
+    // restore test fail). Anchor is only the reset
+    // target direction, not the expected offset.
+    self.scrollGuardExpectedOffsetY = ms.contentOffset.y;
     self.scrollGuardLastOffsetY = ms.contentOffset.y;
     self.scrollGuardUntil = now + 3.0;
     if (!self.scrollGuardLink) {
@@ -9059,7 +9064,14 @@ static void collectAccessibleElementsInView(UIView *view,
         CGFloat anchor = self.scrollGuardAnchorOffsetY;
         CGFloat top = -ms.adjustedContentInset.top;
         CGFloat delta = offY - prev;
-        BOOL landedAnchor = fabs(offY - anchor) < 40.0;
+        // Log 2026-12-15: jumps 1291->919 (anchor 765)
+        // and 1716->1487 (anchor 1285) landed NEITHER
+        // at the anchor nor the top, so exact-landing
+        // tests never restored. Any large one-frame
+        // jump TOWARD the anchor/top is the reset,
+        // wherever it lands.
+        BOOL towardAnchor =
+            fabs(offY - anchor) < fabs(prev - anchor);
         BOOL landedTop = offY < top + 120.0;
         if (fabs(delta) > 40.0) {
             [self diagLog:@"FG scroll-guard fg jump "
@@ -9071,14 +9083,17 @@ static void collectAccessibleElementsInView(UIView *view,
                 (long)ms.panGestureRecognizer.state];
         }
         if (fabs(delta) > 180.0 &&
-            fabs(expected - offY) > 180.0 &&
-            (landedAnchor || landedTop)) {
+            (towardAnchor || landedTop)) {
+            // Restore the jump-BEFORE position (prev),
+            // which follows user scrolling frame by
+            // frame; expected mirrors prev here.
             [self diagLog:@"FG scroll-guard fg restore "
-                "%.0f->%.0f anchor=%.0f", offY, expected,
-                anchor];
+                "%.0f->%.0f anchor=%.0f expected=%.0f",
+                offY, prev, anchor, expected];
             ms.contentOffset =
-                CGPointMake(ms.contentOffset.x, expected);
-            self.scrollGuardLastOffsetY = expected;
+                CGPointMake(ms.contentOffset.x, prev);
+            self.scrollGuardExpectedOffsetY = prev;
+            self.scrollGuardLastOffsetY = prev;
             return;
         }
         self.scrollGuardExpectedOffsetY = offY;
