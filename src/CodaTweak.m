@@ -947,6 +947,10 @@ static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
 // bar follows that text (ON = pre-toggle behaviour) or only ever
 // shows the song's own title/artist/album (OFF).
 static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabled";
+// Test (autoplay toggle): 首次进入自动播放, default OFF. When ON,
+// the first entry into the app (once per process launch) starts
+// playing the current/restored song automatically.
+static NSString * const kAutoPlayOnLaunchDefaultsKey = @"CodaTweakAutoPlayOnLaunchEnabled";
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -2186,6 +2190,11 @@ static NSString *CodaShortClassName(Class cls) {
 // remembers the last raw title/artist seen so a suppressed lyric
 // line is logged once per line, not once per refresh.
 @property (nonatomic, assign) BOOL barLyricsEnabled;
+// Test (autoplay toggle): 首次进入自动播放, default OFF;
+// autoPlayOnLaunchDone makes it fire at most once per launch.
+@property (nonatomic, assign) BOOL autoPlayOnLaunchEnabled;
+@property (nonatomic, assign) BOOL autoPlayOnLaunchDone;
+@property (nonatomic, assign) NSInteger autoPlayOnLaunchAttempts;
 @property (nonatomic, copy) NSString *cachedSongTitle;
 @property (nonatomic, copy) NSString *cachedSongArtist;
 @property (nonatomic, copy) NSString *cachedSongAlbum;
@@ -2695,6 +2704,9 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)writeAccessoryBreadcrumb:(UIView *)view;
 - (void)setDiagLogEnabled:(BOOL)enabled;
 - (void)setBarLyricsEnabled:(BOOL)enabled;
+- (void)setAutoPlayOnLaunchEnabled:(BOOL)enabled;
+- (void)scheduleAutoPlayOnLaunchIfNeeded;
+- (void)handlePlayPauseTapWithSource:(NSString *)source;
 - (void)noteNowPlayingInfoWrite:(NSDictionary *)info;
 - (void)resolveBarMetadataFromInfo:(NSDictionary *)info
                              title:(NSString **)outTitle
@@ -2790,7 +2802,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.33";
+    self.title = @"CodaTweak v1.34";
     return self;
 }
 
@@ -2892,7 +2904,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
-    if (section == 1) return 1; // 底栏歌词显示, own section below style caption
+    if (section == 1) return 2; // 底栏歌词显示 + 首次进入自动播放, own section below style caption
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
@@ -3008,19 +3020,28 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
-    if (indexPath.section == 1 && indexPath.row == 0) {
-        // v1.33 test (lyrics toggle, own section below caption): 底栏歌词显示 switch,
-        // default OFF (bar shows song data only).
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaLyricsSwitchCell" forIndexPath:indexPath];
+    if (indexPath.section == 1) {
+        // Row 0: 底栏歌词显示 (default OFF). Row 1: 首次进入自动播放
+        // (test, default OFF; first app entry auto-plays current song).
+        BOOL isAutoPlay = (indexPath.row == 1);
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:
+            isAutoPlay ? @"CodaAutoPlaySwitchCell" : @"CodaLyricsSwitchCell"
+            forIndexPath:indexPath];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = @"底栏歌词显示";
+        cell.textLabel.text = isAutoPlay ? @"首次进入自动播放" : @"底栏歌词显示";
         UISwitch *sw = (UISwitch *)cell.accessoryView;
         if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
             sw = [[UISwitch alloc] init];
-            [sw addTarget:self action:@selector(barLyricsSwitchChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
         }
-        sw.on = [[CodaTweakManager sharedManager] barLyricsEnabled];
+        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+        [sw addTarget:self
+               action:isAutoPlay ? @selector(autoPlaySwitchChanged:)
+                                 : @selector(barLyricsSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+        sw.on = isAutoPlay
+            ? [[CodaTweakManager sharedManager] autoPlayOnLaunchEnabled]
+            : [[CodaTweakManager sharedManager] barLyricsEnabled];
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
@@ -3391,6 +3412,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[CodaTweakManager sharedManager] setBarLyricsEnabled:sender.isOn];
 }
 
+/// Test (autoplay toggle): 首次进入自动播放 switch.
+- (void)autoPlaySwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setAutoPlayOnLaunchEnabled:sender.isOn];
+}
+
 #pragma mark - Style change
 
 - (void)segmentedControlChanged:(UISegmentedControl *)sender {
@@ -3446,6 +3472,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // v1.33 test (lyrics toggle): default OFF.
         id lyricsEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarLyricsEnabledDefaultsKey];
         manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
+        // Test (autoplay toggle): default OFF.
+        id autoPlayEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kAutoPlayOnLaunchDefaultsKey];
+        manager.autoPlayOnLaunchEnabled = autoPlayEnabled ? [autoPlayEnabled boolValue] : NO;
         manager.lastInfoElapsed = -1;
         manager.realPlaybackAnchorElapsed = -1;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
@@ -3970,6 +3999,65 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG lyrics-toggle %@", enabled ? @"on" : @"off"];
     [self refreshNowPlaying];
     [self refreshDrawnNowPlaying];
+}
+
+/// Test (autoplay toggle): persist 首次进入自动播放. Turning it
+/// ON mid-session does not play right away; it takes effect on
+/// the next first entry (next process launch).
+- (void)setAutoPlayOnLaunchEnabled:(BOOL)enabled {
+    _autoPlayOnLaunchEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kAutoPlayOnLaunchDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG autoplay-toggle %@", enabled ? @"on" : @"off"];
+}
+
+/// Test (autoplay toggle): once per launch, after the restored
+/// current song is known, start playing it. Polls briefly
+/// because restoreState/metadata land after load; never toggles
+/// when real playback is already running (that would pause).
+- (void)scheduleAutoPlayOnLaunchIfNeeded {
+    if (!self.autoPlayOnLaunchEnabled || self.autoPlayOnLaunchDone) return;
+    [self diagLog:@"FG autoplay armed"];
+    [self autoPlayOnLaunchAttempt];
+}
+
+- (void)autoPlayOnLaunchAttempt {
+    if (!self.autoPlayOnLaunchEnabled || self.autoPlayOnLaunchDone) return;
+    self.autoPlayOnLaunchAttempts += 1;
+    if (self.seenRealPlaybackWrite || self.playIntentPlaying) {
+        self.autoPlayOnLaunchDone = YES;
+        [self diagLog:@"FG autoplay skip already-playing attempts=%ld",
+            (long)self.autoPlayOnLaunchAttempts];
+        return;
+    }
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    NSString *title = self.cachedSongTitle;
+    if (title.length == 0) title = info[MPMediaItemPropertyTitle];
+    BOOL appActive = [UIApplication sharedApplication].applicationState == UIApplicationStateActive;
+    if (title.length > 0 && appActive) {
+        self.autoPlayOnLaunchDone = YES;
+        [self diagLog:@"FG autoplay fire title=%@ attempts=%ld",
+            title, (long)self.autoPlayOnLaunchAttempts];
+        // Same path as tapping the bar play button (spinner,
+        // optimistic state, accessory/direct route). Cold-start
+        // guard keeps playPauseShowsPlaying NO until real
+        // playback, so this plays instead of pausing; force the
+        // intent flags clear first in case restore marked them.
+        self.playPauseShowsPlaying = NO;
+        [self handlePlayPauseTapWithSource:@"autoplay-first-entry"];
+        return;
+    }
+    if (self.autoPlayOnLaunchAttempts >= 20) {
+        self.autoPlayOnLaunchDone = YES;
+        [self diagLog:@"FG autoplay give-up no-song attempts=%ld title=%@ active=%d",
+            (long)self.autoPlayOnLaunchAttempts, title ?: @"", appActive];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf autoPlayOnLaunchAttempt];
+    });
 }
 
 /// v1.33 test (lyrics toggle): every MPNowPlayingInfoCenter
@@ -13940,6 +14028,9 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             if (manager.diagLogEnabled) [manager traceStart];
             [manager startInstallRetryTimer];
             [manager installIfNeeded];
+            // Test (autoplay toggle): first entry auto-play,
+            // once per launch, only when the switch is ON.
+            [manager scheduleAutoPlayOnLaunchIfNeeded];
             // Poll for the Settings page so its nav bar gets the
             // "x插件" entry button (v3) — backup to the swizzle.
             [manager startSettingsEntryTimer];
