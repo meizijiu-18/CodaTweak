@@ -1143,6 +1143,25 @@ static UIVisualEffect *CodaGlassEffect(void) {
     return cached;
 }
 
+/// Fresh (uncached) glass effect instance. On a verdict flip
+/// every glass view gets a fresh instance so the iOS 26
+/// material re-resolves for the new style in BOTH directions
+/// (dark->light could keep the dark material while explicit
+/// foregrounds already flipped, iOS 26 video 2026-12-15).
+static UIVisualEffect *CodaFreshGlassEffect(void) {
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (glassClass) {
+        UIVisualEffect *effect = nil;
+        SEL glassEffectSel = NSSelectorFromString(@"glassEffect");
+        if ([glassClass respondsToSelector:glassEffectSel]) {
+            effect = ((id (*)(id, SEL))objc_msgSend)(glassClass, glassEffectSel);
+        }
+        if (!effect) effect = [[glassClass alloc] init];
+        if ([effect isKindOfClass:[UIVisualEffect class]]) return effect;
+    }
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+}
+
 /// A FRESH glass effect for the selected-tab highlight, tinted
 /// for the current appearance. This must never reuse
 /// CodaGlassEffect's cached instance: tinting that shared
@@ -2364,6 +2383,17 @@ static NSString *CodaShortClassName(Class cls) {
 // same-page keep.
 @property (nonatomic, assign) UIUserInterfaceStyle appearanceLastWindowStyle;
 @property (nonatomic, assign) BOOL appearanceTraitChangedWhileModal;
+// v1.33 re-issue (iOS 26 video 2026-12-15): light->dark
+// settled, dark->light flipped back dark while scrolling.
+// The dark verdict gate was far easier to pass than the
+// light gate (darkFrac alone), so delayed rechecks /
+// identity-hop refreshes sampling colourful cards mid-
+// scroll re-flipped dark and the strict light gate never
+// recovered. For a finite window after a trait change
+// the new window style is authoritative unless the page
+// background is strongly opposite (light playlist page
+// in dark mode / dark artwork page in light mode).
+@property (nonatomic, assign) CFAbsoluteTime appearanceTraitRefreshUntil;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -9021,6 +9051,7 @@ static void collectAccessibleElementsInView(UIView *view,
                 self.appearanceTraitChangedWhileModal = YES;
             } else {
                 self.appearanceModalExitGraceUntil = 0;
+                self.appearanceTraitRefreshUntil = nowT + 3.2;
                 self.appearancePageRefreshUntil = nowT + 0.6;
                 self.appearanceScrollFreezeUntil = 0;
                 self.appearanceScrollFrozen = NO;
@@ -9072,6 +9103,8 @@ static void collectAccessibleElementsInView(UIView *view,
             // genuine navigation, not same-page exit.
             // Recolour immediately from the new page.
             self.appearanceModalExitGraceUntil = 0;
+            if (traitWhileModal)
+                self.appearanceTraitRefreshUntil = nowM + 3.2;
             self.appearancePageRefreshUntil = nowM + 0.6;
             self.appearanceScrollFreezeUntil = 0;
             self.appearanceSampleTime = 0;
@@ -9290,13 +9323,47 @@ static void collectAccessibleElementsInView(UIView *view,
     // with light cards can never flip the bar white;
     // dark when the margin background is dark or a
     // large share of the page is dark.
-    if (sampled && lum >= 0.65 &&
-        self.appearanceLightFrac >= 0.35 &&
-        self.appearanceDarkFrac <= 0.30) {
+    BOOL traitRefreshing =
+        CFAbsoluteTimeGetCurrent() <
+            self.appearanceTraitRefreshUntil &&
+        winStyle != UIUserInterfaceStyleUnspecified;
+    if (sampled && traitRefreshing) {
+        // New window style wins unless the page background
+        // is strongly opposite (see property note).
+        BOOL strongLight = lum >= 0.75 &&
+            self.appearanceLightFrac >= 0.35;
+        BOOL strongDark = lum <= 0.25 &&
+            self.appearanceDarkFrac >= 0.35;
+        if (winStyle == UIUserInterfaceStyleLight && strongDark) {
+            verdict = UIUserInterfaceStyleDark;
+        } else if (winStyle == UIUserInterfaceStyleDark && strongLight) {
+            verdict = UIUserInterfaceStyleLight;
+        } else {
+            verdict = winStyle;
+        }
+        src = @"trait-refresh";
+    } else if (sampled && lum >= 0.60 &&
+        self.appearanceLightFrac >= 0.30 &&
+        self.appearanceDarkFrac <= 0.45) {
+        // Symmetric gates (v1.33 re-issue): margin-strip
+        // background luminance decides; whole-page fractions
+        // only gate. The old dark gate (darkFrac alone)
+        // flipped light pages with dark cards back to dark
+        // during scroll-time rechecks, with no symmetric
+        // path back to light.
         verdict = UIUserInterfaceStyleLight; src = @"lum";
-    } else if (sampled && (lum <= 0.35 ||
-               self.appearanceDarkFrac >= 0.45)) {
+    } else if (sampled && lum <= 0.40 &&
+               self.appearanceDarkFrac >= 0.30 &&
+               self.appearanceLightFrac <= 0.45) {
         verdict = UIUserInterfaceStyleDark; src = @"lum";
+    } else if (sampled && pageRefreshing && lum < 0.50 &&
+               self.appearanceDarkFrac >= 0.55 &&
+               self.appearanceLightFrac <= 0.25) {
+        verdict = UIUserInterfaceStyleDark; src = @"lum-strong";
+    } else if (sampled && pageRefreshing && lum > 0.50 &&
+               self.appearanceLightFrac >= 0.55 &&
+               self.appearanceDarkFrac <= 0.25) {
+        verdict = UIUserInterfaceStyleLight; src = @"lum-strong";
     } else if (!sampled &&
                current != UIUserInterfaceStyleUnspecified &&
                (resuming || pageRefreshing || blackIgnored)) {
@@ -9460,36 +9527,68 @@ static void collectAccessibleElementsInView(UIView *view,
 /// resolver). While a modal is up the phases skip, so
 /// Now Playing's own colour is never sampled; modal
 /// exit re-opens the window in the resolver.
+- (void)appearanceDelayedRecheckProbe:(NSUInteger)generation
+                                delay:(double)delay
+                               reason:(NSString *)reason
+                                retry:(NSInteger)retry {
+    if (generation != self.appearanceRecheckGeneration) return;
+    if (![self isPortraitInterface]) return;
+    UITabBarController *tabs = self.tabBarController;
+    if (tabs.presentedViewController != nil ||
+        tabs.selectedViewController.presentedViewController != nil)
+        return;
+    if (CFAbsoluteTimeGetCurrent() <
+            self.appearanceModalExitGraceUntil)
+        return;
+    // v1.33 re-issue: a probe landing mid-scroll samples
+    // cards, not the page background, and could flip the
+    // verdict the immediate window just settled (iOS 26
+    // dark->light flipped back while scrolling). Defer
+    // the probe until scrolling settles (bounded).
+    UIScrollView *ms = [self mainScrollViewForSelectedTab];
+    BOOL scrollingNow = ms != nil &&
+        (ms.isDragging || ms.isDecelerating ||
+         ms.panGestureRecognizer.state ==
+             UIGestureRecognizerStateBegan ||
+         ms.panGestureRecognizer.state ==
+             UIGestureRecognizerStateChanged);
+    if (scrollingNow && retry < 4) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.8 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [weakSelf appearanceDelayedRecheckProbe:generation
+                                              delay:delay
+                                             reason:reason
+                                              retry:retry + 1];
+        });
+        return;
+    }
+    CFAbsoluteTime nowR = CFAbsoluteTimeGetCurrent();
+    self.appearancePageRefreshUntil = nowR + 0.35;
+    self.appearanceScrollFreezeUntil = 0;
+    self.appearanceSampleTime = 0;
+    self.appearancePendingStyle =
+        UIUserInterfaceStyleUnspecified;
+    [self diagLog:@"FG appearance delayed-recheck "
+        "delay=%.1f reason=%@ keep=%ld retry=%ld",
+        delay, reason ?: @"-",
+        (long)self.sharedAppearanceStyle, (long)retry];
+    [self updateSharedBarAppearance];
+}
+
 - (void)scheduleAppearanceDelayedRecheck:(NSString *)reason {
     NSUInteger generation = ++self.appearanceRecheckGeneration;
     __weak typeof(self) weakSelf = self;
     for (NSNumber *delay in @[@1.2, @2.4]) {
+        double d = [delay doubleValue];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)([delay doubleValue] * NSEC_PER_SEC)),
+            (int64_t)(d * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf ||
-                generation != strongSelf.appearanceRecheckGeneration)
-                return;
-            if (![strongSelf isPortraitInterface]) return;
-            UITabBarController *tabs = strongSelf.tabBarController;
-            if (tabs.presentedViewController != nil ||
-                tabs.selectedViewController.presentedViewController != nil)
-                return;
-            if (CFAbsoluteTimeGetCurrent() <
-                    strongSelf.appearanceModalExitGraceUntil)
-                return;
-            CFAbsoluteTime nowR = CFAbsoluteTimeGetCurrent();
-            strongSelf.appearancePageRefreshUntil = nowR + 0.35;
-            strongSelf.appearanceScrollFreezeUntil = 0;
-            strongSelf.appearanceSampleTime = 0;
-            strongSelf.appearancePendingStyle =
-                UIUserInterfaceStyleUnspecified;
-            [strongSelf diagLog:@"FG appearance delayed-recheck "
-                "delay=%.1f reason=%@ keep=%ld",
-                [delay doubleValue], reason ?: @"-",
-                (long)strongSelf.sharedAppearanceStyle];
-            [strongSelf updateSharedBarAppearance];
+            [weakSelf appearanceDelayedRecheckProbe:generation
+                                              delay:d
+                                             reason:reason
+                                              retry:0];
         });
     }
 }
@@ -9606,6 +9705,19 @@ static void collectAccessibleElementsInView(UIView *view,
     }
 }
 
+/// Fresh glass effect per visual-effect view on a verdict
+/// flip, so the material re-resolves atomically with the
+/// explicit foregrounds in both directions.
+- (void)safariRefreshGlassEffectsInView:(UIView *)view {
+    if ([view isKindOfClass:[UIVisualEffectView class]] &&
+        ((UIVisualEffectView *)view).effect != nil) {
+        ((UIVisualEffectView *)view).effect = CodaFreshGlassEffect();
+    }
+    for (UIView *sub in view.subviews) {
+        [self safariRefreshGlassEffectsInView:sub];
+    }
+}
+
 /// Apply the resolved style to the Safari host (glass +
 /// dynamic colours follow the override) with explicit
 /// foregrounds like the drawn bar: white content over a
@@ -9674,6 +9786,7 @@ static void collectAccessibleElementsInView(UIView *view,
     CGColorRef border = [[UIColor separatorColor]
         resolvedColorWithTraitCollection:traits].CGColor;
     [self safariRefreshGlassBordersInView:self.barRow border:border];
+    if (changed) [self safariRefreshGlassEffectsInView:self.barRow];
     [self refreshTabButtons];
     if (changed)
         [self diagLog:@"FG SAFARI appearance %@ %@",
@@ -11121,6 +11234,17 @@ static void collectAccessibleElementsInView(UIView *view,
         [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
     CGColorRef border = [[UIColor separatorColor]
         resolvedColorWithTraitCollection:traits].CGColor;
+    if (changed) {
+        // Fresh material instances so glass flips atomically
+        // with foregrounds dark->light as well as light->dark.
+        self.drawnExpandedPlayer.effect = CodaFreshGlassEffect();
+        self.drawnTabGlass.effect = CodaFreshGlassEffect();
+        self.drawnCapsule.effect = CodaFreshGlassEffect();
+        self.drawnPill.effect = CodaFreshGlassEffect();
+        if (!self.drawnTabDragLifted)
+            self.drawnTabHighlightFrost.effect =
+                CodaHighlightGlassEffect(dark);
+    }
     self.drawnExpandedPlayer.layer.borderColor = border;
     self.drawnTabGlass.layer.borderColor = border;
     self.drawnCapsule.layer.borderColor = border;
