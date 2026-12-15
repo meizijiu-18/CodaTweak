@@ -9509,7 +9509,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // takes its object from x20, not x0, so the call crashed the
     // app on launch. Deleted; never call a Swift getter address
     // for the icon again.)
-    NSString *rawTitle = info[MPMediaItemPropertyTitle].length > 0 ? title : nil;
+    NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0 ? title : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
     BOOL playing = NO;
     if (ratePlaying && hasRealTitle) {
@@ -12967,7 +12967,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 
     NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL ratePlaying = rate && [rate doubleValue] > 0.0;
-    NSString *rawTitle = info[MPMediaItemPropertyTitle].length > 0 ? title : nil;
+    NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0 ? title : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
     BOOL playing = NO;
     if (ratePlaying && hasRealTitle) {
