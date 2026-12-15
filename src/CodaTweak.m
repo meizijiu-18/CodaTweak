@@ -2244,6 +2244,20 @@ static NSString *CodaShortClassName(Class cls) {
 // Playing the bar wore the player page colour, then
 // corrected). Sampling resumes once dismissal completes.
 @property (nonatomic, assign) BOOL appearanceModalFrozen;
+// v1.33 test (iOS 26 video 2026-12-15): after leaving
+// Now Playing the bar flipped colour repeatedly while
+// scrolling the same page, until a tab tap stabilised
+// it. Modal exit used to open the page-change immediate
+// window, and the scroll-view identity / will-appear
+// refreshes after dismissal kept re-opening it, so
+// mid-scroll samples of colourful cards flipped the
+// verdict. Modal exit now keeps the pre-modal verdict,
+// closes any refresh window, re-anchors page identity,
+// and this grace period suppresses identity/will-appear
+// refreshes (extended while scrolling) until a real
+// tab switch or settled page change.
+@property (nonatomic, assign) CFAbsoluteTime appearanceModalExitGraceUntil;
+@property (nonatomic, assign) CFAbsoluteTime appearanceModalExitTime;
 // v1.32 test1: scroll freeze. iOS 26 report 2026-12-14:
 // scrolling the colourful 推荐 page flipped the bar
 // light/dark repeatedly (iOS 27 normal on the same
@@ -2631,7 +2645,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.32";
+    self.title = @"CodaTweak v1.33";
     return self;
 }
 
@@ -8614,14 +8628,35 @@ static void collectAccessibleElementsInView(UIView *view,
         return current;
     }
     if (!modalUp && self.appearanceModalFrozen) {
+        // v1.33: modal exit is NOT a page change — the
+        // page underneath is the same page, so keep the
+        // pre-modal verdict and do not open the immediate
+        // recolour window. Close any window a dismissal
+        // will-appear opened, re-anchor identity to the
+        // (possibly recreated) scroll view so its hop is
+        // not read as a page change, and freeze same-page
+        // scrolling from here.
+        CFAbsoluteTime nowM = CFAbsoluteTimeGetCurrent();
         self.appearanceModalFrozen = NO;
-        self.appearanceSampleTime = 0;
-        self.appearanceScrollFreezeUntil = 0;
-        self.appearancePageRefreshUntil =
-            CFAbsoluteTimeGetCurrent() + 0.6;
-        [self diagLog:@"FG appearance modal-freeze end keep=%ld "
-            "page-change refresh reason=modal-exit",
-            (long)current];
+        self.appearanceModalExitTime = nowM;
+        self.appearanceModalExitGraceUntil = nowM + 1.0;
+        self.appearancePageRefreshUntil = 0;
+        self.appearanceScrollFreezeUntil = nowM + 1.2;
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        if (scroll != nil) {
+            self.appearanceLastScroll = scroll;
+            self.appearanceLastOffset = scroll.contentOffset;
+        }
+        if (tabs && tabs.selectedIndex >= 0)
+            self.appearanceLastSelectedIndex = tabs.selectedIndex;
+        self.appearancePageIdentityKnown = YES;
+        [self diagLog:@"FG appearance modal-exit keep=%ld "
+            "freeze=1 grace=1.0 scroll=%p sel=%ld",
+            (long)current, scroll,
+            (long)(tabs ? tabs.selectedIndex : -1)];
+        if (outDetail) *outDetail = @"src=modal-exit-keep";
+        return current;
     }
     // v1.32 test1 scroll freeze (see property note):
     // never re-judge colour from content scrolling under
@@ -8639,12 +8674,25 @@ static void collectAccessibleElementsInView(UIView *view,
         // refresh at once); same-scroll scrolling below
         // stays frozen exactly as before.
         NSInteger selectedF = tabs ? tabs.selectedIndex : -1;
-        BOOL scrollActiveF = scroll != nil &&
-            (scroll.isDragging || scroll.isDecelerating ||
-             scroll.panGestureRecognizer.state ==
-                 UIGestureRecognizerStateBegan ||
-             scroll.panGestureRecognizer.state ==
-                 UIGestureRecognizerStateChanged);
+        UIScrollView *lastScrollF = self.appearanceLastScroll;
+        BOOL scrollActiveF =
+            (scroll != nil &&
+             (scroll.isDragging || scroll.isDecelerating ||
+              scroll.panGestureRecognizer.state ==
+                  UIGestureRecognizerStateBegan ||
+              scroll.panGestureRecognizer.state ==
+                  UIGestureRecognizerStateChanged)) ||
+            // v1.33: identity can hop to a nested scroll
+            // view that is not itself dragging while the
+            // previous one is — that hop is mid-scroll,
+            // not a page change.
+            (lastScrollF != nil && lastScrollF != scroll &&
+             (lastScrollF.isDragging ||
+              lastScrollF.isDecelerating ||
+              lastScrollF.panGestureRecognizer.state ==
+                  UIGestureRecognizerStateBegan ||
+              lastScrollF.panGestureRecognizer.state ==
+                  UIGestureRecognizerStateChanged));
         // v1.31 (iOS 26 still flipping while scrolling):
         // main-scroll identity can hop between nested
         // scroll views mid-scroll, and each hop opened
@@ -8653,12 +8701,18 @@ static void collectAccessibleElementsInView(UIView *view,
         // only counts as a page change when not actively
         // scrolling; real push/pop/tab changes also fire
         // willAppear/tab-switch refreshes.
+        BOOL tabChangedF = selectedF >= 0 &&
+            self.appearancePageIdentityKnown &&
+            selectedF != self.appearanceLastSelectedIndex;
+        if (tabChangedF)
+            self.appearanceModalExitGraceUntil = 0;
+        BOOL inModalGraceF =
+            nowF < self.appearanceModalExitGraceUntil;
         BOOL pageChanged = self.appearancePageIdentityKnown &&
             (((scroll != nil && self.appearanceLastScroll != nil &&
                scroll != self.appearanceLastScroll) &&
-              !scrollActiveF) ||
-             (selectedF >= 0 &&
-              selectedF != self.appearanceLastSelectedIndex));
+              !scrollActiveF && !inModalGraceF) ||
+             tabChangedF);
         if (selectedF >= 0)
             self.appearanceLastSelectedIndex = selectedF;
         if (scroll != nil || selectedF >= 0)
@@ -8696,6 +8750,8 @@ static void collectAccessibleElementsInView(UIView *view,
             self.appearanceLastOffset = scroll.contentOffset;
         }
         self.appearanceLastResolveTime = nowF;
+        if (scrolling && nowF < self.appearanceModalExitGraceUntil)
+            self.appearanceModalExitGraceUntil = nowF + 1.5;
         if (scrolling && !resumingF && !pageRefreshingF &&
             current != UIUserInterfaceStyleUnspecified) {
             self.appearanceScrollFreezeUntil = nowF + 1.2;
@@ -8936,6 +8992,33 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)appearancePageChangeRefresh:(NSString *)reason {
     if (![self isPortraitInterface]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // v1.33: dismissal will-appear bursts (and lazy
+    // hosting controllers appearing while scrolling
+    // after Now Playing exit) must not re-open the
+    // immediate recolour window on the same page.
+    // A real tab switch always refreshes and ends grace.
+    if ([reason isEqualToString:@"tab-switch"]) {
+        self.appearanceModalExitGraceUntil = 0;
+    } else if (now < self.appearanceModalExitGraceUntil) {
+        UIScrollView *ls = self.appearanceLastScroll;
+        BOOL scrollingNow = ls != nil &&
+            (ls.isDragging || ls.isDecelerating ||
+             ls.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateBegan ||
+             ls.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateChanged);
+        if (scrollingNow ||
+            now - self.appearanceModalExitTime < 1.0) {
+            static CFAbsoluteTime lastGraceLog = 0;
+            if (now - lastGraceLog > 2.0) {
+                lastGraceLog = now;
+                [self diagLog:@"FG appearance modal-exit grace "
+                    "suppress refresh reason=%@ scrolling=%d",
+                    reason ?: @"-", (int)scrollingNow];
+            }
+            return;
+        }
+    }
     // Coalesce: one push fires willAppear on several
     // nested controllers; one burst covers them all.
     if (now - self.appearancePageRefreshLastTrigger < 0.12 &&
