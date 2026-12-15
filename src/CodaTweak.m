@@ -1293,9 +1293,11 @@ static BOOL gPlayerShowNowPlayingResolved = NO;
 /// address, no valueForKey:, nothing that can crash. Once real
 /// playback is seen, the flag stays set for the session, so
 /// pause/resume and track changes follow the rate normally.
-static BOOL gCodaSeenRealPlayback = NO;
-static NSString *gCodaLastRawTitle = nil;
-static double gCodaLastElapsed = -1.0;
+// (v1.33: the read-side stale-rate guard globals are gone —
+// real playback is proven by write-side elapsed advance, see
+// seenRealPlaybackWrite. Read elapsed is extrapolated from the
+// stale rate and a restored title looks "changed", so the old
+// guard passed on cold start.)
 
 /// Convert a Mach-O file offset to a pointer into the mapped image:
 /// find the segment whose file range contains the offset and translate
@@ -2170,6 +2172,16 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, copy) NSString *cachedSongAlbum;
 @property (nonatomic, assign) double cachedSongDuration;
 @property (nonatomic, assign) double lastInfoElapsed;
+// v1.33 fix (cold-start play icon): Coda's restoreState writes
+// updateMetadata (rate 1.0, elapsed 0, playbackState .playing)
+// for the restored PAUSED track and never corrects it, so rate
+// alone says "playing" on first entry. Real playback is proven
+// only by Now Playing WRITES whose elapsed advances while
+// rate > 0 (samplePlaybackClock / lyric publishes); the
+// restore/metadata/artwork writes all carry elapsed 0 and the
+// toggle write only anchors. Until then the button shows play.
+@property (nonatomic, assign) BOOL seenRealPlaybackWrite;
+@property (nonatomic, assign) double realPlaybackAnchorElapsed;
 @property (nonatomic, copy) NSString *lastRawInfoTitle;
 @property (nonatomic, copy) NSString *lastRawInfoArtist;
 // v1.33 test (lyrics smooth): song-level identity/title last shown
@@ -3365,6 +3377,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         id lyricsEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarLyricsEnabledDefaultsKey];
         manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
         manager.lastInfoElapsed = -1;
+        manager.realPlaybackAnchorElapsed = -1;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
         manager.lastDiagSelectedIndex = -1;
         manager.lastDiagGetter = -99;
@@ -3909,6 +3922,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.cachedSongAlbum = nil;
         self.cachedSongDuration = 0;
         self.lastInfoElapsed = -1;
+        self.seenRealPlaybackWrite = NO;
+        self.realPlaybackAnchorElapsed = -1;
         self.lastRawInfoTitle = nil;
         self.lastRawInfoArtist = nil;
         return;
@@ -3965,6 +3980,26 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self diagLog:@"FG lyrics-suppressed toggle=%@ rawTitle=%@ rawArtist=%@ keep=%@ elapsed=%.1f",
             self.barLyricsEnabled ? @"on" : @"off",
             title, artist ?: @"", self.cachedSongTitle ?: @"", elapsed];
+    }
+    // Cold-start guard evidence (see seenRealPlaybackWrite):
+    // anchor on the first rate>0 write past 0, prove playback
+    // when a later write's elapsed has advanced past it.
+    double writeRate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+    if (writeRate > 0 && (elapsed > 0.01 ||
+        (self.playIntentPlaying && elapsed >= 0))) {
+        if (self.realPlaybackAnchorElapsed < 0) {
+            self.realPlaybackAnchorElapsed = elapsed;
+        } else if (!self.seenRealPlaybackWrite &&
+                   elapsed > self.realPlaybackAnchorElapsed + 0.4) {
+            self.seenRealPlaybackWrite = YES;
+            [self diagLog:@"FG play-state real-playback-write elapsed=%.1f anchor=%.1f",
+                elapsed, self.realPlaybackAnchorElapsed];
+        }
+    } else if (writeRate <= 0 || elapsed < 0 ||
+               (elapsed <= 0.01 && !self.playIntentPlaying)) {
+        // Pause / metadata / restore write: re-anchor next play.
+        if (!self.seenRealPlaybackWrite)
+            self.realPlaybackAnchorElapsed = -1;
     }
     self.lastRawInfoTitle = title;
     self.lastRawInfoArtist = artist;
@@ -7348,7 +7383,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return;
     }
     if (self.playLoading) {
-        if (ratePlaying && elapsedAdvanced) {
+        if (ratePlaying && elapsedAdvanced && self.seenRealPlaybackWrite) {
             NSTimeInterval waited = self.playLoadingSince ?
                 [[NSDate date] timeIntervalSinceDate:self.playLoadingSince] : 0;
             [self diagLog:@"FG play-state playing detected waited=%.1fs", waited];
@@ -9751,23 +9786,12 @@ static void collectAccessibleElementsInView(UIView *view,
     NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0
         ? (songTitle.length > 0 ? songTitle : title) : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
-    BOOL playing = NO;
-    if (ratePlaying && hasRealTitle) {
-        BOOL titleChanged = gCodaLastRawTitle != nil && ![rawTitle isEqualToString:gCodaLastRawTitle];
-        NSNumber *elapsedNum = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
-        BOOL elapsedAdvanced = NO;
-        if (elapsedNum) {
-            double elapsed = [elapsedNum doubleValue];
-            if (gCodaLastElapsed >= 0 && elapsed > gCodaLastElapsed) elapsedAdvanced = YES;
-            gCodaLastElapsed = elapsed;
-        }
-        if (titleChanged || elapsedAdvanced) gCodaSeenRealPlayback = YES;
-        playing = gCodaSeenRealPlayback;
-        // Only track the title while rate > 0: a title change that
-        // happens while paused must still count as "changed" when
-        // the user presses play afterwards.
-        gCodaLastRawTitle = [rawTitle copy];
-    }
+    // v1.33: rate is only trusted after a real-playback write
+    // (elapsed advancing in writes); Coda's restore write says
+    // rate 1.0 for a paused track, and read-side elapsed is
+    // extrapolated from that rate, so neither proves playback.
+    BOOL playing = ratePlaying && hasRealTitle &&
+        self.seenRealPlaybackWrite;
     // v1.27 optimistic play/pause: the tap already flipped the icon.
     // The sync is the source of truth and always wins — except for a
     // short grace window right after the tap, while the player state
@@ -13227,21 +13251,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0
         ? (songTitle.length > 0 ? songTitle : title) : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
-    BOOL playing = NO;
-    if (ratePlaying && hasRealTitle) {
-        BOOL titleChanged = gCodaLastRawTitle != nil &&
-                            ![rawTitle isEqualToString:gCodaLastRawTitle];
-        NSNumber *elapsedNum = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
-        BOOL elapsedAdvanced = NO;
-        if (elapsedNum) {
-            double elapsed = [elapsedNum doubleValue];
-            if (gCodaLastElapsed >= 0 && elapsed > gCodaLastElapsed) elapsedAdvanced = YES;
-            gCodaLastElapsed = elapsed;
-        }
-        if (titleChanged || elapsedAdvanced) gCodaSeenRealPlayback = YES;
-        playing = gCodaSeenRealPlayback;
-        gCodaLastRawTitle = [rawTitle copy];
-    }
+    // v1.33: rate is only trusted after a real-playback write
+    // (elapsed advancing in writes); Coda's restore write says
+    // rate 1.0 for a paused track, and read-side elapsed is
+    // extrapolated from that rate, so neither proves playback.
+    BOOL playing = ratePlaying && hasRealTitle &&
+        self.seenRealPlaybackWrite;
     // v1.33 test (lyrics smooth): spinner identity is the song,
     // so a lyric line never re-enters loading.
     NSString *identity = rawTitle.length > 0 ? songIdentity : nil;
