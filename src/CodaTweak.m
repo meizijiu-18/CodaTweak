@@ -4104,10 +4104,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // cold-start restore write says rate 1.0 for a paused
     // track, so rate alone proves nothing either).
     double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
-    BOOL reallyPlaying = rate > 0 && self.seenRealPlaybackWrite;
+    // Foreground return: rate > 0 is real playback (a pause in
+    // the player page / lock screen / control center / headset
+    // disconnect writes rate 0; only the cold-launch restore
+    // write fakes rate 1.0, so launch still needs the
+    // real-playback-write proof). This also covers play
+    // started in the player page moments before entry, before
+    // seenRealPlaybackWrite could prove it — firing then
+    // would toggle-pause a playing song.
+    BOOL reallyPlaying = rate > 0 &&
+        (self.seenRealPlaybackWrite ||
+         ![reason isEqualToString:@"launch"]);
     if (reallyPlaying) {
-        [self diagLog:@"FG autoplay skip already-playing reason=%@ attempts=%ld rate=%.2f",
-            reason, (long)self.autoPlayAttempts, rate];
+        [self diagLog:@"FG autoplay skip already-playing reason=%@ attempts=%ld rate=%.2f seenReal=%d intent=%d loading=%d",
+            reason, (long)self.autoPlayAttempts, rate,
+            (int)self.seenRealPlaybackWrite,
+            (int)self.playIntentPlaying, (int)self.playLoading];
         return;
     }
     if (self.playLoading) {
