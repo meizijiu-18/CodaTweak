@@ -2394,6 +2394,25 @@ static NSString *CodaShortClassName(Class cls) {
 // background is strongly opposite (light playlist page
 // in dark mode / dark artwork page in light mode).
 @property (nonatomic, assign) CFAbsoluteTime appearanceTraitRefreshUntil;
+// v1.33 re-issue (iOS 26, user 2026-12-15): the finite
+// 3.2s trait-refresh window was not enough - dark->light
+// still flipped repeatedly while scrolling (delayed
+// recheck probes deferred by scrolling landed after the
+// window expired and re-opened the immediate window on
+// card samples; scroll-view identity hops / will-appear
+// refreshes did the same), and only entering an album
+// page and coming back settled it. A trait change now
+// freezes the verdict at the NEW window style until a
+// genuine page navigation (tab switch or nav-depth
+// push/pop) - same-page scrolling, identity hops,
+// will-appear bursts and recheck probes can never flip
+// it. Genuine navigation ends the freeze and the normal
+// page-change judgement decides (light playlist page in
+// dark mode / dark album page in light mode preserved).
+// Unspecified style = freeze inactive.
+@property (nonatomic, assign) UIUserInterfaceStyle appearanceTraitFreezeStyle;
+@property (nonatomic, assign) NSInteger appearanceTraitFreezeNavDepth;
+@property (nonatomic, assign) NSInteger appearanceTraitFreezeSelectedIndex;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -9050,16 +9069,29 @@ static void collectAccessibleElementsInView(UIView *view,
             if (modalUp) {
                 self.appearanceTraitChangedWhileModal = YES;
             } else {
+                // Freeze at the new style until genuine
+                // navigation (see property note); cancel
+                // pending recheck probes so none can land
+                // later and re-open judgement on this page.
                 self.appearanceModalExitGraceUntil = 0;
-                self.appearanceTraitRefreshUntil = nowT + 3.2;
-                self.appearancePageRefreshUntil = nowT + 0.6;
+                self.appearanceTraitRefreshUntil = 0;
+                self.appearanceTraitFreezeStyle = winStyle;
+                self.appearanceTraitFreezeNavDepth =
+                    [self appearanceCurrentNavDepth];
+                self.appearanceTraitFreezeSelectedIndex =
+                    tabs ? tabs.selectedIndex : -1;
+                self.appearanceRecheckGeneration++;
+                self.appearancePageRefreshUntil = 0;
                 self.appearanceScrollFreezeUntil = 0;
                 self.appearanceScrollFrozen = NO;
                 self.appearanceSampleTime = 0;
                 self.appearancePendingStyle =
                     UIUserInterfaceStyleUnspecified;
-                [self scheduleAppearanceDelayedRecheck:
-                    @"trait-change"];
+                [self diagLog:@"FG appearance trait-freeze "
+                    "keep=%ld depth=%ld sel=%ld",
+                    (long)winStyle,
+                    (long)self.appearanceTraitFreezeNavDepth,
+                    (long)self.appearanceTraitFreezeSelectedIndex];
             }
         }
         self.appearanceLastWindowStyle = winStyle;
@@ -9095,16 +9127,16 @@ static void collectAccessibleElementsInView(UIView *view,
         BOOL traitWhileModal =
             self.appearanceTraitChangedWhileModal;
         self.appearanceTraitChangedWhileModal = NO;
-        if (traitWhileModal ||
-            (self.appearanceModalAnchorNavDepth > 0 &&
+        if (self.appearanceModalAnchorNavDepth > 0 &&
             depthM > 0 &&
-            depthM != self.appearanceModalAnchorNavDepth)) {
+            depthM != self.appearanceModalAnchorNavDepth) {
             // Destination was pushed before this resolve:
             // genuine navigation, not same-page exit.
-            // Recolour immediately from the new page.
+            // Recolour immediately from the new page; any
+            // trait freeze ends here too.
             self.appearanceModalExitGraceUntil = 0;
-            if (traitWhileModal)
-                self.appearanceTraitRefreshUntil = nowM + 3.2;
+            self.appearanceTraitFreezeStyle =
+                UIUserInterfaceStyleUnspecified;
             self.appearancePageRefreshUntil = nowM + 0.6;
             self.appearanceScrollFreezeUntil = 0;
             self.appearanceSampleTime = 0;
@@ -9115,9 +9147,37 @@ static void collectAccessibleElementsInView(UIView *view,
                 (long)self.appearanceModalAnchorNavDepth,
                 (long)depthM, (int)traitWhileModal];
             [self scheduleAppearanceDelayedRecheck:
-                traitWhileModal ? @"trait-change"
-                                : @"modal-exit-nav"];
+                @"modal-exit-nav"];
             // fall through to normal sampling below
+        } else if (traitWhileModal &&
+                   winStyle != UIUserInterfaceStyleUnspecified) {
+            // Theme toggled inside the modal (Coda settings
+            // sheet), back on the same page: freeze at the
+            // new style until genuine navigation, exactly
+            // like a non-modal trait change.
+            self.appearanceTraitFreezeStyle = winStyle;
+            self.appearanceTraitFreezeNavDepth = depthM;
+            self.appearanceTraitFreezeSelectedIndex =
+                tabs ? tabs.selectedIndex : -1;
+            self.appearanceRecheckGeneration++;
+            self.appearanceModalExitGraceUntil = nowM + 1.0;
+            self.appearancePageRefreshUntil = 0;
+            self.appearanceScrollFreezeUntil = 0;
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            if (scroll != nil) {
+                self.appearanceLastScroll = scroll;
+                self.appearanceLastOffset = scroll.contentOffset;
+            }
+            if (tabs && tabs.selectedIndex >= 0)
+                self.appearanceLastSelectedIndex = tabs.selectedIndex;
+            self.appearancePageIdentityKnown = YES;
+            [self diagLog:@"FG appearance trait-freeze "
+                "keep=%ld depth=%ld sel=%ld modal-exit",
+                (long)winStyle, (long)depthM,
+                (long)self.appearanceTraitFreezeSelectedIndex];
+            if (outDetail) *outDetail = @"src=trait-freeze";
+            return winStyle;
         } else {
         if (depthM > 0)
             self.appearanceModalAnchorNavDepth = depthM;
@@ -9140,6 +9200,59 @@ static void collectAccessibleElementsInView(UIView *view,
             (long)(tabs ? tabs.selectedIndex : -1)];
         if (outDetail) *outDetail = @"src=modal-exit-keep";
         return current;
+        }
+    }
+    // Trait freeze gate (see property note): hold the
+    // new-mode verdict on this page no matter what
+    // scrolling / identity hops / will-appear bursts do;
+    // only a tab switch or nav-depth push/pop is genuine
+    // navigation and ends it with a normal page-change
+    // judgement.
+    if (self.appearanceTraitFreezeStyle !=
+            UIUserInterfaceStyleUnspecified) {
+        NSInteger selTF = tabs ? tabs.selectedIndex : -1;
+        NSInteger depthTF = [self appearanceCurrentNavDepth];
+        BOOL tabNavTF = selTF >= 0 &&
+            self.appearanceTraitFreezeSelectedIndex >= 0 &&
+            selTF != self.appearanceTraitFreezeSelectedIndex;
+        BOOL depthNavTF =
+            self.appearanceTraitFreezeNavDepth > 0 &&
+            depthTF > 0 &&
+            depthTF != self.appearanceTraitFreezeNavDepth;
+        if (tabNavTF || depthNavTF) {
+            CFAbsoluteTime nowTF = CFAbsoluteTimeGetCurrent();
+            [self diagLog:@"FG appearance trait-freeze end "
+                "reason=%@ depth=%ld->%ld sel=%ld->%ld",
+                tabNavTF ? @"tab" : @"nav",
+                (long)self.appearanceTraitFreezeNavDepth,
+                (long)depthTF,
+                (long)self.appearanceTraitFreezeSelectedIndex,
+                (long)selTF];
+            self.appearanceTraitFreezeStyle =
+                UIUserInterfaceStyleUnspecified;
+            self.appearanceModalExitGraceUntil = 0;
+            self.appearancePageRefreshUntil = nowTF + 0.6;
+            self.appearanceScrollFreezeUntil = 0;
+            self.appearanceSampleTime = 0;
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            [self scheduleAppearanceDelayedRecheck:
+                @"trait-freeze-end"];
+            // fall through to normal sampling below
+        } else {
+            if (scroll != nil) {
+                self.appearanceLastScroll = scroll;
+                self.appearanceLastOffset = scroll.contentOffset;
+            }
+            if (selTF >= 0)
+                self.appearanceLastSelectedIndex = selTF;
+            self.appearancePageIdentityKnown = YES;
+            self.appearanceLastResolveTime =
+                CFAbsoluteTimeGetCurrent();
+            self.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            if (outDetail) *outDetail = @"src=trait-freeze";
+            return self.appearanceTraitFreezeStyle;
         }
     }
     // v1.32 test1 scroll freeze (see property note):
@@ -9540,6 +9653,12 @@ static void collectAccessibleElementsInView(UIView *view,
     if (CFAbsoluteTimeGetCurrent() <
             self.appearanceModalExitGraceUntil)
         return;
+    // Trait freeze: a probe must never re-open judgement
+    // on the frozen page (probes deferred by scrolling
+    // landing after the old finite window were the flip).
+    if (self.appearanceTraitFreezeStyle !=
+            UIUserInterfaceStyleUnspecified)
+        return;
     // v1.33 re-issue: a probe landing mid-scroll samples
     // cards, not the page background, and could flip the
     // verdict the immediate window just settled (iOS 26
@@ -9596,6 +9715,45 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)appearancePageChangeRefresh:(NSString *)reason {
     if (![self isPortraitInterface]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // Trait freeze: will-appear bursts on the frozen page
+    // (lazy hosting controllers while scrolling) must not
+    // re-open the immediate window. A tab switch or a
+    // nav-depth change is genuine navigation: end the
+    // freeze and refresh normally.
+    if (self.appearanceTraitFreezeStyle !=
+            UIUserInterfaceStyleUnspecified) {
+        UITabBarController *tabsTF = self.tabBarController;
+        NSInteger selTF = tabsTF ? tabsTF.selectedIndex : -1;
+        NSInteger depthTF = [self appearanceCurrentNavDepth];
+        BOOL genuineTF =
+            [reason isEqualToString:@"tab-switch"] ||
+            (selTF >= 0 &&
+             self.appearanceTraitFreezeSelectedIndex >= 0 &&
+             selTF != self.appearanceTraitFreezeSelectedIndex) ||
+            (self.appearanceTraitFreezeNavDepth > 0 &&
+             depthTF > 0 &&
+             depthTF != self.appearanceTraitFreezeNavDepth);
+        if (!genuineTF) {
+            static CFAbsoluteTime lastTFLog = 0;
+            if (now - lastTFLog > 2.0) {
+                lastTFLog = now;
+                [self diagLog:@"FG appearance trait-freeze "
+                    "suppress refresh reason=%@ keep=%ld",
+                    reason ?: @"-",
+                    (long)self.appearanceTraitFreezeStyle];
+            }
+            return;
+        }
+        [self diagLog:@"FG appearance trait-freeze end "
+            "reason=%@ depth=%ld->%ld sel=%ld->%ld",
+            reason ?: @"-",
+            (long)self.appearanceTraitFreezeNavDepth,
+            (long)depthTF,
+            (long)self.appearanceTraitFreezeSelectedIndex,
+            (long)selTF];
+        self.appearanceTraitFreezeStyle =
+            UIUserInterfaceStyleUnspecified;
+    }
     // v1.33: dismissal will-appear bursts (and lazy
     // hosting controllers appearing while scrolling
     // after Now Playing exit) must not re-open the
