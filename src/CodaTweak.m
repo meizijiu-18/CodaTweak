@@ -2344,6 +2344,13 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) NSInteger appearanceLastSelectedIndex;
 @property (nonatomic, assign) BOOL appearancePageIdentityKnown;
 @property (nonatomic, assign) CFAbsoluteTime appearancePageRefreshLastTrigger;
+// v1.33 delayed recheck (user 2026-12-15): a new page's
+// background can load slowly (light first, dark seconds
+// later) after the immediate page-change verdict. Two
+// finite probes at +1.2s/+2.4s re-judge, then freeze as
+// before. Generation cancels probes on newer page
+// change / modal entry / same-page modal exit.
+@property (nonatomic, assign) NSUInteger appearanceRecheckGeneration;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -8980,6 +8987,7 @@ static void collectAccessibleElementsInView(UIView *view,
         tabs.selectedViewController.presentedViewController != nil;
     if (modalUp && current != UIUserInterfaceStyleUnspecified) {
         if (!self.appearanceModalFrozen) {
+            self.appearanceRecheckGeneration++;
             self.appearanceModalFrozen = YES;
             self.appearanceModalAnchorNavDepth =
                 [self appearanceCurrentNavDepth];
@@ -9025,6 +9033,7 @@ static void collectAccessibleElementsInView(UIView *view,
         } else {
         if (depthM > 0)
             self.appearanceModalAnchorNavDepth = depthM;
+        self.appearanceRecheckGeneration++;
         self.appearanceModalExitGraceUntil = nowM + 1.0;
         self.appearancePageRefreshUntil = 0;
         self.appearanceScrollFreezeUntil = nowM + 1.2;
@@ -9132,6 +9141,7 @@ static void collectAccessibleElementsInView(UIView *view,
             [self diagLog:@"FG appearance page-change refresh "
                 "reason=identity sel=%ld scroll=%p keep=%ld",
                 (long)selectedF, scroll, (long)current];
+            [self scheduleAppearanceDelayedRecheck:@"identity"];
         }
         BOOL pageRefreshingF =
             nowF < self.appearancePageRefreshUntil;
@@ -9395,6 +9405,40 @@ static void collectAccessibleElementsInView(UIView *view,
 /// resolver). While a modal is up the phases skip, so
 /// Now Playing's own colour is never sampled; modal
 /// exit re-opens the window in the resolver.
+- (void)scheduleAppearanceDelayedRecheck:(NSString *)reason {
+    NSUInteger generation = ++self.appearanceRecheckGeneration;
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *delay in @[@1.2, @2.4]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)([delay doubleValue] * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf ||
+                generation != strongSelf.appearanceRecheckGeneration)
+                return;
+            if (![strongSelf isPortraitInterface]) return;
+            UITabBarController *tabs = strongSelf.tabBarController;
+            if (tabs.presentedViewController != nil ||
+                tabs.selectedViewController.presentedViewController != nil)
+                return;
+            if (CFAbsoluteTimeGetCurrent() <
+                    strongSelf.appearanceModalExitGraceUntil)
+                return;
+            CFAbsoluteTime nowR = CFAbsoluteTimeGetCurrent();
+            strongSelf.appearancePageRefreshUntil = nowR + 0.35;
+            strongSelf.appearanceScrollFreezeUntil = 0;
+            strongSelf.appearanceSampleTime = 0;
+            strongSelf.appearancePendingStyle =
+                UIUserInterfaceStyleUnspecified;
+            [strongSelf diagLog:@"FG appearance delayed-recheck "
+                "delay=%.1f reason=%@ keep=%ld",
+                [delay doubleValue], reason ?: @"-",
+                (long)strongSelf.sharedAppearanceStyle];
+            [strongSelf updateSharedBarAppearance];
+        });
+    }
+}
+
 - (void)appearancePageChangeRefresh:(NSString *)reason {
     if (![self isPortraitInterface]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -9471,6 +9515,7 @@ static void collectAccessibleElementsInView(UIView *view,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(0.35 * NSEC_PER_SEC)),
         dispatch_get_main_queue(), phase);
+    [self scheduleAppearanceDelayedRecheck:reason];
 }
 
 #pragma mark - Safari appearance mirroring
