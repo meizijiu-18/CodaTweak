@@ -9057,7 +9057,7 @@ static void collectAccessibleElementsInView(UIView *view,
         // counteract only a one-frame teleport landing
         // back at the captured anchor or the top. A
         // finger/momentum frame moves far less than
-        // 180pt, so normal scrolling is never fought.
+        // 60pt, and userScrolling gates it anyway.
         CGFloat offY = ms.contentOffset.y;
         CGFloat prev = self.scrollGuardLastOffsetY;
         CGFloat expected = self.scrollGuardExpectedOffsetY;
@@ -9082,7 +9082,20 @@ static void collectAccessibleElementsInView(UIView *view,
                 (int)ms.isTracking, (int)ms.isDecelerating,
                 (long)ms.panGestureRecognizer.state];
         }
-        if (fabs(delta) > 180.0 &&
+        // Log 2026-12-15 (guard2): jump 2430->2326
+        // delta=-104 tracking=0 decel=0 pan=0 was the
+        // reset but under the 180pt threshold, so no
+        // restore. 60pt one-frame with NO finger and
+        // NO momentum is still far beyond a finger/
+        // inertia frame; tracking/decel/pan evidence
+        // keeps normal scrolling untouched.
+        BOOL userScrolling = ms.isTracking ||
+            ms.isDecelerating ||
+            ms.panGestureRecognizer.state ==
+                UIGestureRecognizerStateBegan ||
+            ms.panGestureRecognizer.state ==
+                UIGestureRecognizerStateChanged;
+        if (!userScrolling && fabs(delta) > 60.0 &&
             (towardAnchor || landedTop)) {
             // Restore the jump-BEFORE position (prev),
             // which follows user scrolling frame by
