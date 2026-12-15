@@ -940,6 +940,13 @@ static NSString * const kStyleDefaultsKey = @"settings.bottomBarStyle";
 // v1.26 (thirteenth pass): diagnostic-log on/off switch, persisted
 // separately from the style so the switch survives restarts.
 static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
+// v1.33 test (lyrics toggle): Coda 0.1.8 lock-screen lyrics write
+// the current lyric line into MPNowPlayingInfoCenter (title /
+// artist), so the plugin bar followed the lyric. This switch
+// (settings row 底栏歌词显示, default OFF) decides whether the
+// bar follows that text (ON = pre-toggle behaviour) or only ever
+// shows the song's own title/artist/album (OFF).
+static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabled";
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -2147,6 +2154,20 @@ static NSString *CodaShortClassName(Class cls) {
 // records nothing new; the existing lines stay until the user
 // clears them.
 @property (nonatomic, assign) BOOL diagLogEnabled;
+// v1.33 test (lyrics toggle): 底栏歌词显示, default OFF. The
+// cached* fields hold the true song metadata captured from the
+// track-start Now Playing write (see noteNowPlayingInfoWrite:);
+// lyric-line writes after that never replace them. lastRaw*
+// remembers the last raw title/artist seen so a suppressed lyric
+// line is logged once per line, not once per refresh.
+@property (nonatomic, assign) BOOL barLyricsEnabled;
+@property (nonatomic, copy) NSString *cachedSongTitle;
+@property (nonatomic, copy) NSString *cachedSongArtist;
+@property (nonatomic, copy) NSString *cachedSongAlbum;
+@property (nonatomic, assign) double cachedSongDuration;
+@property (nonatomic, assign) double lastInfoElapsed;
+@property (nonatomic, copy) NSString *lastRawInfoTitle;
+@property (nonatomic, copy) NSString *lastRawInfoArtist;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
@@ -2502,6 +2523,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)drawnStopDisplayLink;
 - (void)restoreHiddenBottomViews;
 - (void)drawnForegroundReturn;
+- (void)refreshNowPlaying;
 - (void)refreshDrawnNowPlaying;
 - (void)applyPlayButtonState;
 - (void)setPlayLoading:(BOOL)loading reason:(NSString *)reason;
@@ -2565,6 +2587,12 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc;
 - (void)writeAccessoryBreadcrumb:(UIView *)view;
 - (void)setDiagLogEnabled:(BOOL)enabled;
+- (void)setBarLyricsEnabled:(BOOL)enabled;
+- (void)noteNowPlayingInfoWrite:(NSDictionary *)info;
+- (void)resolveBarMetadataFromInfo:(NSDictionary *)info
+                             title:(NSString **)outTitle
+                            artist:(NSString **)outArtist
+                             album:(NSString **)outAlbum;
 // TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
 // and run the report-only symbol scan once. Additive only.
 - (void)traceStart;
@@ -2656,6 +2684,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagClearCell"];
     // v1.26 (thirteenth pass): the diagnostic-log on/off switch row.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaLyricsSwitchCell"];
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
@@ -2745,7 +2774,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // log switch, clear, copy to clipboard.
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
-    if (section == 0) return 1;
+    if (section == 0) return 2;
     if (section == 1) return 4;
     return 2;
 }
@@ -2852,6 +2881,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        // v1.33 test (lyrics toggle): 底栏歌词显示 switch,
+        // default OFF (bar shows song data only).
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaLyricsSwitchCell" forIndexPath:indexPath];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = @"底栏歌词显示";
+        UISwitch *sw = (UISwitch *)cell.accessoryView;
+        if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+            sw = [[UISwitch alloc] init];
+            [sw addTarget:self action:@selector(barLyricsSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+        }
+        sw.on = [[CodaTweakManager sharedManager] barLyricsEnabled];
+        return cell;
+    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (!self.styleSegmentedControl) {
@@ -2876,7 +2920,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) return 70;
+    if (indexPath.section == 0 && indexPath.row == 0) return 70;
     if (indexPath.section == 1 && indexPath.row == 0) return UITableViewAutomaticDimension;
     return 56;
 }
@@ -3207,6 +3251,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[CodaTweakManager sharedManager] setDiagLogEnabled:sender.isOn];
 }
 
+/// v1.33 test (lyrics toggle): 底栏歌词显示 switch.
+- (void)barLyricsSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setBarLyricsEnabled:sender.isOn];
+}
+
 #pragma mark - Style change
 
 - (void)segmentedControlChanged:(UISegmentedControl *)sender {
@@ -3259,6 +3308,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // is OFF.
         id diagEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kDiagLogEnabledDefaultsKey];
         manager.diagLogEnabled = diagEnabled ? [diagEnabled boolValue] : NO;
+        // v1.33 test (lyrics toggle): default OFF.
+        id lyricsEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarLyricsEnabledDefaultsKey];
+        manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
+        manager.lastInfoElapsed = -1;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
         manager.lastDiagSelectedIndex = -1;
         manager.lastDiagGetter = -99;
@@ -3769,6 +3822,130 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[NSUserDefaults standardUserDefaults] synchronize];
     if (enabled) [self traceStart];
     else [self traceStop];
+}
+
+/// v1.33 test (lyrics toggle): persist 底栏歌词显示 and refresh
+/// both bars at once so flipping it mid-song takes effect
+/// immediately.
+- (void)setBarLyricsEnabled:(BOOL)enabled {
+    _barLyricsEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBarLyricsEnabledDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG lyrics-toggle %@", enabled ? @"on" : @"off"];
+    [self refreshNowPlaying];
+    [self refreshDrawnNowPlaying];
+}
+
+/// v1.33 test (lyrics toggle): every MPNowPlayingInfoCenter
+/// write passes here first (swizzled setter, installed in the
+/// constructor before playback can start). Coda 0.1.8's
+/// lock-screen lyrics (NowPlayingManager.publishLyric /
+/// NowPlayingLyricsFormat.metadata(song:artist:lyric:)) rewrite
+/// title/artist with the current lyric line while duration,
+/// album and artwork stay the song's. The track-start write
+/// (updateMetadata: elapsed 0, no artwork yet, new duration /
+/// album) carries the true song data — cache that, and treat
+/// later title/artist changes on the same duration+album as
+/// lyric lines that must not reach the bar while the toggle is
+/// OFF. The cache is maintained regardless of the toggle so
+/// flipping OFF mid-song restores the song text at once.
+- (void)noteNowPlayingInfoWrite:(NSDictionary *)info {
+    if (![info isKindOfClass:[NSDictionary class]] || info.count == 0) {
+        self.cachedSongTitle = nil;
+        self.cachedSongArtist = nil;
+        self.cachedSongAlbum = nil;
+        self.cachedSongDuration = 0;
+        self.lastInfoElapsed = -1;
+        self.lastRawInfoTitle = nil;
+        self.lastRawInfoArtist = nil;
+        return;
+    }
+    NSString *title = info[MPMediaItemPropertyTitle];
+    if (![title isKindOfClass:[NSString class]] || title.length == 0) return;
+    NSString *artist = info[MPMediaItemPropertyArtist];
+    if (![artist isKindOfClass:[NSString class]]) artist = nil;
+    NSString *album = info[MPMediaItemPropertyAlbumTitle];
+    if (![album isKindOfClass:[NSString class]]) album = nil;
+    double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+    double elapsed = info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+        ? [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
+    BOOL hasArtwork = info[MPMediaItemPropertyArtwork] != nil;
+    BOOL titleChanged = ![title isEqualToString:self.lastRawInfoTitle ?: @""];
+    BOOL artistChanged = ![(artist ?: @"") isEqualToString:self.lastRawInfoArtist ?: @""];
+
+    NSString *reason = nil;
+    if (!self.cachedSongTitle) {
+        reason = @"first";
+    } else if (duration > 0 && self.cachedSongDuration > 0 &&
+               fabs(duration - self.cachedSongDuration) > 1.5) {
+        reason = @"duration";
+    } else if (album.length > 0 && self.cachedSongAlbum.length > 0 &&
+               ![album isEqualToString:self.cachedSongAlbum]) {
+        reason = @"album";
+    } else if (elapsed >= 0 && elapsed <= 1.0 && !hasArtwork &&
+               (titleChanged || artistChanged)) {
+        // Track-start write: elapsed reset and artwork not loaded
+        // yet. A seek back to 0 republishes the lyric WITH the
+        // artwork already in the info dict, so it cannot poison
+        // the cache through this branch.
+        reason = @"track-start";
+    }
+    if (reason) {
+        BOOL sameSong = [title isEqualToString:self.cachedSongTitle ?: @""] &&
+            [(artist ?: @"") isEqualToString:self.cachedSongArtist ?: @""] &&
+            [(album ?: @"") isEqualToString:self.cachedSongAlbum ?: @""];
+        self.cachedSongTitle = title;
+        self.cachedSongArtist = artist;
+        self.cachedSongAlbum = album;
+        if (duration > 0) self.cachedSongDuration = duration;
+        if (!sameSong) {
+            [self diagLog:@"FG lyrics-song-cache reason=%@ title=%@ artist=%@ album=%@ dur=%.0f elapsed=%.1f artwork=%d",
+                reason, title, artist ?: @"", album ?: @"",
+                duration, elapsed, hasArtwork];
+        }
+    } else if ((titleChanged || artistChanged) &&
+               (![title isEqualToString:self.cachedSongTitle ?: @""] ||
+                ![(artist ?: @"") isEqualToString:self.cachedSongArtist ?: @""])) {
+        // Same song (duration+album unchanged), text moved: a
+        // lyric line. Logged once per line; the bar resolver
+        // keeps showing the cached song while the toggle is OFF.
+        [self diagLog:@"FG lyrics-suppressed toggle=%@ rawTitle=%@ rawArtist=%@ keep=%@ elapsed=%.1f",
+            self.barLyricsEnabled ? @"on" : @"off",
+            title, artist ?: @"", self.cachedSongTitle ?: @"", elapsed];
+    }
+    self.lastRawInfoTitle = title;
+    self.lastRawInfoArtist = artist;
+    if (elapsed >= 0) self.lastInfoElapsed = elapsed;
+}
+
+/// v1.33 test (lyrics toggle): the ONLY title/artist/album
+/// source for both bars (Safari capsule + drawn players).
+/// Toggle ON: raw Now Playing text, exactly the pre-toggle
+/// behaviour (bar follows the lock-screen lyric). Toggle OFF:
+/// the cached song data whenever the cache matches the current
+/// duration; raw text only when there is no usable cache yet
+/// (e.g. first poll before any track-start write was seen).
+- (void)resolveBarMetadataFromInfo:(NSDictionary *)info
+                             title:(NSString **)outTitle
+                            artist:(NSString **)outArtist
+                             album:(NSString **)outAlbum {
+    NSString *rawTitle = info[MPMediaItemPropertyTitle];
+    NSString *rawArtist = info[MPMediaItemPropertyArtist];
+    NSString *rawAlbum = info[MPMediaItemPropertyAlbumTitle];
+    if (!self.barLyricsEnabled && self.cachedSongTitle.length > 0) {
+        double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+        BOOL durationMatches = duration <= 0 || self.cachedSongDuration <= 0 ||
+            fabs(duration - self.cachedSongDuration) <= 1.5;
+        if (durationMatches) {
+            if (outTitle) *outTitle = self.cachedSongTitle;
+            if (outArtist) *outArtist = self.cachedSongArtist;
+            if (outAlbum) *outAlbum = self.cachedSongAlbum;
+            return;
+        }
+    }
+    if (outTitle) *outTitle = rawTitle;
+    if (outArtist) *outArtist = rawArtist;
+    if (outAlbum) *outAlbum = rawAlbum;
 }
 
 /// The main VERTICAL scroll view of the currently selected tab —
@@ -9226,10 +9403,14 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.drawnActive) [self refreshDrawnNowPlaying];
     if (!self.barHost) return;
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
-    NSString *title = info[MPMediaItemPropertyTitle];
+    // v1.33 test (lyrics toggle): resolved song text (toggle
+    // OFF) or raw Now Playing text (toggle ON) — see
+    // resolveBarMetadataFromInfo:.
+    NSString *title = nil;
+    NSString *artist = nil;
+    NSString *album = nil;
+    [self resolveBarMetadataFromInfo:info title:&title artist:&artist album:&album];
     if (title.length == 0) title = @"未在播放";
-    NSString *artist = info[MPMediaItemPropertyArtist];
-    NSString *album = info[MPMediaItemPropertyAlbumTitle];
     NSString *subtitle = [self subtitleForArtist:artist album:album];
 
     BOOL trackChanged = ![title isEqualToString:self.lastTrackTitle ?: @""];
@@ -9328,7 +9509,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // takes its object from x20, not x0, so the call crashed the
     // app on launch. Deleted; never call a Swift getter address
     // for the icon again.)
-    NSString *rawTitle = info[MPMediaItemPropertyTitle];
+    NSString *rawTitle = info[MPMediaItemPropertyTitle].length > 0 ? title : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
     BOOL playing = NO;
     if (ratePlaying && hasRealTitle) {
@@ -12707,10 +12888,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)refreshDrawnNowPlaying {
     if (!self.drawnHost) return;
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
-    NSString *title = info[MPMediaItemPropertyTitle];
+    // v1.33 test (lyrics toggle): resolved song text (toggle
+    // OFF) or raw Now Playing text (toggle ON) — see
+    // resolveBarMetadataFromInfo:.
+    NSString *title = nil;
+    NSString *artist = nil;
+    NSString *album = nil;
+    [self resolveBarMetadataFromInfo:info title:&title artist:&artist album:&album];
     if (title.length == 0) title = @"未在播放";
-    NSString *artist = info[MPMediaItemPropertyArtist];
-    NSString *album = info[MPMediaItemPropertyAlbumTitle];
     NSString *subtitle = [self subtitleForArtist:artist album:album];
 
     BOOL trackChanged = ![title isEqualToString:self.lastTrackTitle ?: @""];
@@ -12782,7 +12967,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 
     NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL ratePlaying = rate && [rate doubleValue] > 0.0;
-    NSString *rawTitle = info[MPMediaItemPropertyTitle];
+    NSString *rawTitle = info[MPMediaItemPropertyTitle].length > 0 ? title : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
     BOOL playing = NO;
     if (ratePlaying && hasRealTitle) {
@@ -12997,6 +13182,35 @@ static void CodaInstallSelectedIndexSwizzle(void) {
     });
 }
 
+/// v1.33 test (lyrics toggle): observe every Now Playing write
+/// so the true song metadata is cached at track start, before
+/// 0.1.8's lock-screen lyric lines overwrite title/artist.
+/// Observation only — the info dict is passed through untouched,
+/// so the lock screen keeps showing lyrics either way.
+@interface MPNowPlayingInfoCenter (CodaTweakLyrics)
+- (void)codaTweak_setNowPlayingInfo:(NSDictionary *)info;
+@end
+
+@implementation MPNowPlayingInfoCenter (CodaTweakLyrics)
+- (void)codaTweak_setNowPlayingInfo:(NSDictionary *)info {
+    [[CodaTweakManager sharedManager] noteNowPlayingInfoWrite:info];
+    // After the exchange this selector holds the ORIGINAL setter.
+    [self codaTweak_setNowPlayingInfo:info];
+}
+@end
+
+static void CodaInstallNowPlayingInfoSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [MPNowPlayingInfoCenter class];
+        Method orig = class_getInstanceMethod(cls, @selector(setNowPlayingInfo:));
+        Method replacement = class_getInstanceMethod(cls, @selector(codaTweak_setNowPlayingInfo:));
+        if (orig && replacement) {
+            method_exchangeImplementations(orig, replacement);
+        }
+    });
+}
+
 #pragma mark - Constructor (entry point)
 
 __attribute__((constructor)) static void CodaTweakInit(void) {
@@ -13008,6 +13222,10 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // playback still works) in builds other than build 15.
         if (![manager checkTargetApp]) return;
         manager.enabled = YES;
+        // v1.33 test (lyrics toggle): hook Now Playing writes
+        // now, synchronously at load, so the first track-start
+        // write is seen and cached.
+        CodaInstallNowPlayingInfoSwizzle();
         manager.directPlaybackAvailable = [manager checkDirectPlayback];
 
         // v1.27 crash fix #2 — crash breadcrumbs: the in-memory log
