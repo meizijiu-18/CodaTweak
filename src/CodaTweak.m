@@ -2413,6 +2413,28 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) UIUserInterfaceStyle appearanceTraitFreezeStyle;
 @property (nonatomic, assign) NSInteger appearanceTraitFreezeNavDepth;
 @property (nonatomic, assign) NSInteger appearanceTraitFreezeSelectedIndex;
+// v1.33 re-issue (iOS 26+27, user video 2026-12-15):
+// dark->light STILL flipped while scrolling and the page
+// jumped back to its start shortly after a light/dark
+// toggle. Two holes: (1) the nav-depth probe (BFS over
+// child controllers) changes value as lazy SwiftUI pages
+// materialise while scrolling, so depthNav ended the
+// trait freeze mid-page and card samples flipped the
+// verdict again; (2) luminance sampling renders the
+// whole window (renderInContext) and apply churn ran
+// every display-link frame, disturbing the SwiftUI
+// scroll view right after the trait change. Freeze now
+// anchors the scroll identity too: depth changes on the
+// SAME scroll view are absorbed, never navigation.
+// Sampling never runs while scrolling and preserves the
+// offset around the render; a short scroll guard after
+// a trait change restores the offset if it teleports
+// to the top in a single frame.
+@property (nonatomic, weak) UIScrollView *appearanceTraitFreezeScroll;
+@property (nonatomic, weak) UIScrollView *scrollGuardScroll;
+@property (nonatomic, assign) CGFloat scrollGuardLastOffsetY;
+@property (nonatomic, assign) CFAbsoluteTime scrollGuardUntil;
+@property (nonatomic, strong) CADisplayLink *scrollGuardLink;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -8855,6 +8877,56 @@ static void collectAccessibleElementsInView(UIView *view,
 
 #pragma mark - Page luminance appearance (liquidglass18)
 
+/// Scroll guard after a light/dark toggle: for a few
+/// seconds, watch the anchored scroll view each frame.
+/// A legitimate fling moves at most ~60pt per frame; a
+/// single-frame teleport of >180pt back toward the top
+/// is the SwiftUI scroll view resetting itself after
+/// the trait change (user video 2026-12-15) — restore
+/// the previous offset at once. Identity change (real
+/// navigation) disarms the guard.
+- (void)armScrollGuardAfterTraitChange:(UIScrollView *)scroll {
+    UIScrollView *ms = scroll ?: [self mainScrollViewForSelectedTab];
+    if (!ms) return;
+    self.scrollGuardScroll = ms;
+    self.scrollGuardLastOffsetY = ms.contentOffset.y;
+    self.scrollGuardUntil = CFAbsoluteTimeGetCurrent() + 4.0;
+    if (!self.scrollGuardLink) {
+        CADisplayLink *link =
+            [CADisplayLink displayLinkWithTarget:self
+                selector:@selector(scrollGuardTick:)];
+        [link addToRunLoop:[NSRunLoop mainRunLoop]
+                   forMode:NSRunLoopCommonModes];
+        self.scrollGuardLink = link;
+    }
+    [self diagLog:@"FG scroll-guard arm offY=%.0f scroll=%p",
+        ms.contentOffset.y, ms];
+}
+
+- (void)scrollGuardTick:(CADisplayLink *)link {
+    (void)link;
+    UIScrollView *ms = self.scrollGuardScroll;
+    if (!ms || !ms.window ||
+        CFAbsoluteTimeGetCurrent() > self.scrollGuardUntil) {
+        [self.scrollGuardLink invalidate];
+        self.scrollGuardLink = nil;
+        self.scrollGuardScroll = nil;
+        return;
+    }
+    CGFloat offY = ms.contentOffset.y;
+    CGFloat prev = self.scrollGuardLastOffsetY;
+    CGFloat top = -ms.adjustedContentInset.top;
+    if (prev > top + 180.0 && prev - offY > 180.0 &&
+        offY < top + 120.0) {
+        [self diagLog:@"FG scroll-guard restore %.0f->%.0f",
+            offY, prev];
+        ms.contentOffset = CGPointMake(ms.contentOffset.x, prev);
+        self.scrollGuardLastOffsetY = prev;
+        return;
+    }
+    self.scrollGuardLastOffsetY = offY;
+}
+
 /// Sample the page's own luminance (window rendered at
 /// 6% scale with both plugin hosts hidden, rows 5%-85%
 /// so chrome/accessory areas do not vote). Native iOS 26
@@ -8880,6 +8952,28 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     UIWindow *window = [self hostWindow];
     if (!window || window.bounds.size.width < 10) return -1;
+    // Never render the window mid-scroll: renderInContext
+    // forces a full layer-tree display pass and, right
+    // after a light/dark toggle, the SwiftUI scroll view
+    // answered it by resetting to its start (user video
+    // 2026-12-15, iOS 27 + 26). The verdict is frozen
+    // while scrolling anyway; sampling resumes settled.
+    UIScrollView *guardScroll = [self mainScrollViewForSelectedTab];
+    if (guardScroll &&
+        (guardScroll.isDragging || guardScroll.isDecelerating ||
+         guardScroll.isTracking ||
+         guardScroll.panGestureRecognizer.state ==
+             UIGestureRecognizerStateBegan ||
+         guardScroll.panGestureRecognizer.state ==
+             UIGestureRecognizerStateChanged)) {
+        if (self.appearanceSampleTime > 0) {
+            if (outOK) *outOK = YES;
+            return self.appearanceLuminance;
+        }
+        return -1;
+    }
+    CGPoint guardOffset = guardScroll ? guardScroll.contentOffset
+                                      : CGPointZero;
     CGFloat scale = 0.06;
     CGSize size = CGSizeMake(window.bounds.size.width * scale,
                              window.bounds.size.height * scale);
@@ -8895,6 +8989,16 @@ static void collectAccessibleElementsInView(UIView *view,
     UIGraphicsEndImageContext();
     self.barHost.layer.hidden = barHidden;
     self.drawnHost.layer.hidden = drawnHidden;
+    // Offset preservation: if the render disturbed the
+    // scroll view, put it back exactly where it was.
+    if (guardScroll && guardScroll.window &&
+        (fabs(guardScroll.contentOffset.x - guardOffset.x) > 1.0 ||
+         fabs(guardScroll.contentOffset.y - guardOffset.y) > 1.0)) {
+        [self diagLog:@"FG appearance sample offset-restore "
+            "%.0f->%.0f", guardScroll.contentOffset.y,
+            guardOffset.y];
+        guardScroll.contentOffset = guardOffset;
+    }
     CGImageRef cg = img.CGImage;
     if (!cg) return -1;
     size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
@@ -9080,6 +9184,8 @@ static void collectAccessibleElementsInView(UIView *view,
                     [self appearanceCurrentNavDepth];
                 self.appearanceTraitFreezeSelectedIndex =
                     tabs ? tabs.selectedIndex : -1;
+                self.appearanceTraitFreezeScroll = scroll;
+                [self armScrollGuardAfterTraitChange:scroll];
                 self.appearanceRecheckGeneration++;
                 self.appearancePageRefreshUntil = 0;
                 self.appearanceScrollFreezeUntil = 0;
@@ -9159,6 +9265,8 @@ static void collectAccessibleElementsInView(UIView *view,
             self.appearanceTraitFreezeNavDepth = depthM;
             self.appearanceTraitFreezeSelectedIndex =
                 tabs ? tabs.selectedIndex : -1;
+            self.appearanceTraitFreezeScroll = scroll;
+            [self armScrollGuardAfterTraitChange:scroll];
             self.appearanceRecheckGeneration++;
             self.appearanceModalExitGraceUntil = nowM + 1.0;
             self.appearancePageRefreshUntil = 0;
@@ -9215,10 +9323,35 @@ static void collectAccessibleElementsInView(UIView *view,
         BOOL tabNavTF = selTF >= 0 &&
             self.appearanceTraitFreezeSelectedIndex >= 0 &&
             selTF != self.appearanceTraitFreezeSelectedIndex;
-        BOOL depthNavTF =
+        BOOL depthChangedTF =
             self.appearanceTraitFreezeNavDepth > 0 &&
             depthTF > 0 &&
             depthTF != self.appearanceTraitFreezeNavDepth;
+        // Depth alone is NOT navigation: the BFS depth
+        // probe grows as lazy SwiftUI hosting controllers
+        // materialise while scrolling the same page, and
+        // ending the freeze on it re-opened card sampling
+        // mid-scroll (iOS 26 dark->light kept flipping).
+        // Genuine push/pop replaces the scroll view; a
+        // depth change on the anchored scroll view is
+        // absorbed into the anchor instead.
+        BOOL sameScrollTF = scroll != nil &&
+            self.appearanceTraitFreezeScroll != nil &&
+            scroll == self.appearanceTraitFreezeScroll;
+        BOOL depthNavTF = depthChangedTF && !sameScrollTF;
+        if (depthChangedTF && sameScrollTF) {
+            static CFAbsoluteTime lastAbsorbLog = 0;
+            CFAbsoluteTime nowAbsorb =
+                CFAbsoluteTimeGetCurrent();
+            if (nowAbsorb - lastAbsorbLog > 2.0) {
+                lastAbsorbLog = nowAbsorb;
+                [self diagLog:@"FG appearance trait-freeze "
+                    "absorb depth=%ld->%ld same-scroll=1",
+                    (long)self.appearanceTraitFreezeNavDepth,
+                    (long)depthTF];
+            }
+            self.appearanceTraitFreezeNavDepth = depthTF;
+        }
         if (tabNavTF || depthNavTF) {
             CFAbsoluteTime nowTF = CFAbsoluteTimeGetCurrent();
             [self diagLog:@"FG appearance trait-freeze end "
@@ -9725,14 +9858,21 @@ static void collectAccessibleElementsInView(UIView *view,
         UITabBarController *tabsTF = self.tabBarController;
         NSInteger selTF = tabsTF ? tabsTF.selectedIndex : -1;
         NSInteger depthTF = [self appearanceCurrentNavDepth];
+        UIScrollView *msTF = [self mainScrollViewForSelectedTab];
+        BOOL sameScrollTF = msTF != nil &&
+            self.appearanceTraitFreezeScroll != nil &&
+            msTF == self.appearanceTraitFreezeScroll;
         BOOL genuineTF =
             [reason isEqualToString:@"tab-switch"] ||
             (selTF >= 0 &&
              self.appearanceTraitFreezeSelectedIndex >= 0 &&
              selTF != self.appearanceTraitFreezeSelectedIndex) ||
-            (self.appearanceTraitFreezeNavDepth > 0 &&
+            (!sameScrollTF &&
+             self.appearanceTraitFreezeNavDepth > 0 &&
              depthTF > 0 &&
              depthTF != self.appearanceTraitFreezeNavDepth);
+        if (!genuineTF && depthTF > 0)
+            self.appearanceTraitFreezeNavDepth = depthTF;
         if (!genuineTF) {
             static CFAbsoluteTime lastTFLog = 0;
             if (now - lastTFLog > 2.0) {
@@ -9910,10 +10050,20 @@ static void collectAccessibleElementsInView(UIView *view,
     self.sharedAppearanceStyle = style;
     self.safariAppearanceStyle = style;
     self.drawnAppearanceStyle = style;
+    // Change-only apply: this runs every display-link
+    // frame in drawn style, and re-asserting tints /
+    // borders / icon images each frame churns layout
+    // right after a trait change (scroll-jump report).
+    // A host whose override already matches needs no
+    // work; tab-selection refresh has its own paths.
     if (self.barHost && !self.drawnActive &&
-        [[self readStyle] isEqualToString:kStyleSafari])
+        [[self readStyle] isEqualToString:kStyleSafari] &&
+        (changed ||
+         self.barHost.overrideUserInterfaceStyle != style))
         [self applySafariAppearanceStyle:style detail:detail];
-    if (self.drawnHost)
+    if (self.drawnHost &&
+        (changed ||
+         self.drawnHost.overrideUserInterfaceStyle != style))
         [self applyDrawnAppearanceStyle:style detail:detail];
     if (changed)
         [self diagLog:@"FG appearance shared-safari-player "
