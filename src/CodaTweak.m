@@ -2012,6 +2012,10 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)restartScroll {
     _scrollGeneration++;
     _scrolling = NO;
+    // v1.33 test (lyrics smooth): a lyric line replaces the title
+    // mid-scroll; cancel the old scroll animation first or it keeps
+    // dragging the label to the old target under the new text.
+    [_label.layer removeAllAnimations];
     _label.frame = CGRectMake(0, _label.frame.origin.y,
                               _label.frame.size.width, _label.frame.size.height);
     if (![self needsScroll]) return;
@@ -2168,6 +2172,14 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) double lastInfoElapsed;
 @property (nonatomic, copy) NSString *lastRawInfoTitle;
 @property (nonatomic, copy) NSString *lastRawInfoArtist;
+// v1.33 test (lyrics smooth): song-level identity/title last shown
+// on the bars, independent of the lyric line currently displayed,
+// plus the last display title (for once-per-line logging) and the
+// song identity each surface's cover was last set for.
+@property (nonatomic, copy) NSString *lastBarSongIdentity;
+@property (nonatomic, copy) NSString *lastBarDisplayTitle;
+@property (nonatomic, copy) NSString *lastSafariCoverIdentity;
+@property (nonatomic, copy) NSString *lastDrawnCoverIdentity;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
@@ -2593,6 +2605,16 @@ static NSString *CodaShortClassName(Class cls) {
                              title:(NSString **)outTitle
                             artist:(NSString **)outArtist
                              album:(NSString **)outAlbum;
+- (NSString *)subtitleForArtist:(NSString *)artist album:(NSString *)album;
+- (NSString *)barSongIdentityForInfo:(NSDictionary *)info
+                        displayTitle:(NSString *)displayTitle
+                              artist:(NSString *)artist
+                               album:(NSString *)album
+                           songTitle:(NSString **)outSongTitle;
+- (NSString *)barSubtitleForDisplayTitle:(NSString *)title
+                                  artist:(NSString *)artist
+                                   album:(NSString *)album;
+- (void)noteBarDisplayTitle:(NSString *)title songIdentity:(NSString *)identity;
 // TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
 // and run the report-only symbol scan once. Additive only.
 - (void)traceStart;
@@ -3947,6 +3969,70 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (outTitle) *outTitle = rawTitle;
     if (outArtist) *outArtist = rawArtist;
     if (outAlbum) *outAlbum = rawAlbum;
+}
+
+/// v1.33 test (lyrics smooth): song-level identity for the bars,
+/// modelled on the lock-screen player — there the title follows
+/// the lyric line while the song (subtitle, artwork, transport)
+/// stays put, so a lyric line must never look like a track
+/// change. Identity therefore comes from the cached song data
+/// whenever the cache matches the current duration, whichever
+/// way the lyrics toggle is set; only with no usable cache does
+/// it fall back to the display text. Also returns the true song
+/// title (for the stale-rate guard / accessibility matching).
+- (NSString *)barSongIdentityForInfo:(NSDictionary *)info
+                        displayTitle:(NSString *)displayTitle
+                              artist:(NSString *)artist
+                               album:(NSString *)album
+                           songTitle:(NSString **)outSongTitle {
+    double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+    if (self.cachedSongTitle.length > 0) {
+        BOOL durationMatches = duration <= 0 || self.cachedSongDuration <= 0 ||
+            fabs(duration - self.cachedSongDuration) <= 1.5;
+        if (durationMatches) {
+            if (outSongTitle) *outSongTitle = self.cachedSongTitle;
+            return [NSString stringWithFormat:@"%@|%@|%@|%.0f",
+                self.cachedSongTitle, self.cachedSongArtist ?: @"",
+                self.cachedSongAlbum ?: @"",
+                duration > 0 ? duration : self.cachedSongDuration];
+        }
+    }
+    if (outSongTitle) *outSongTitle = displayTitle;
+    if (displayTitle.length == 0) return nil;
+    return [NSString stringWithFormat:@"%@|%@|%@|%.0f",
+        displayTitle, artist ?: @"", album ?: @"", duration];
+}
+
+/// v1.33 test (lyrics smooth): subtitle shown while a lyric line
+/// is the title. The lock screen shows "song · artist" there
+/// (that composite is exactly what Coda writes into the artist
+/// field for a lyric line), so use it as-is instead of appending
+/// the album again. Constant across lyric lines of one song, so
+/// its marquee is never restarted by a line change.
+- (NSString *)barSubtitleForDisplayTitle:(NSString *)title
+                                  artist:(NSString *)artist
+                                   album:(NSString *)album {
+    if (self.barLyricsEnabled && self.cachedSongTitle.length > 0 &&
+        title.length > 0 && ![title isEqualToString:self.cachedSongTitle] &&
+        artist.length > 0) {
+        return artist;
+    }
+    return [self subtitleForArtist:artist album:album];
+}
+
+/// v1.33 test (lyrics smooth): log a lyric-line-only update once
+/// per line (the shared last-display-title makes the second bar
+/// refresh in the same tick a no-op here).
+- (void)noteBarDisplayTitle:(NSString *)title songIdentity:(NSString *)identity {
+    BOOL changed = ![title isEqualToString:self.lastBarDisplayTitle ?: @""];
+    self.lastBarDisplayTitle = title;
+    if (changed && self.barLyricsEnabled &&
+        self.cachedSongTitle.length > 0 &&
+        ![title isEqualToString:self.cachedSongTitle]) {
+        [self diagLog:@"FG lyrics-smooth lyric-only title=%@ song=%@",
+            title, self.cachedSongTitle];
+    }
+    (void)identity;
 }
 
 /// The main VERTICAL scroll view of the currently selected tab —
@@ -9412,9 +9498,25 @@ static void collectAccessibleElementsInView(UIView *view,
     NSString *album = nil;
     [self resolveBarMetadataFromInfo:info title:&title artist:&artist album:&album];
     if (title.length == 0) title = @"未在播放";
-    NSString *subtitle = [self subtitleForArtist:artist album:album];
-
-    BOOL trackChanged = ![title isEqualToString:self.lastTrackTitle ?: @""];
+    NSString *subtitle = [self barSubtitleForDisplayTitle:title artist:artist album:album];
+    // v1.33 test (lyrics smooth): track change is judged on the
+    // SONG identity, not the display title — with lyrics ON the
+    // title is a lyric line and changes every few seconds, which
+    // used to crossfade the whole capsule and re-enter the
+    // loading spinner per line. A lyric-only change now falls
+    // into the plain applyText path: title text swaps in place,
+    // subtitle/cover/transport are untouched.
+    NSString *songTitle = nil;
+    NSString *songIdentity = [self barSongIdentityForInfo:info
+                                             displayTitle:title
+                                                   artist:artist
+                                                    album:album
+                                                songTitle:&songTitle];
+    BOOL trackChanged = songIdentity.length > 0 &&
+        self.lastBarSongIdentity.length > 0 &&
+        ![songIdentity isEqualToString:self.lastBarSongIdentity];
+    if (songIdentity.length > 0) self.lastBarSongIdentity = songIdentity;
+    [self noteBarDisplayTitle:title songIdentity:songIdentity];
     // Swipe slide: the new track's metadata may not have arrived
     // yet when this refresh runs (the track is still loading), so
     // do NOT consume slidePending on a refresh where the title
@@ -9444,9 +9546,11 @@ static void collectAccessibleElementsInView(UIView *view,
             // next refresh will check again.
         }
     }
-    self.lastTrackTitle = title;
+    self.lastTrackTitle = songTitle.length > 0 ? songTitle : title;
 
     void (^applyText)(void) = ^{
+        // Marquee setText already no-ops on identical text, so an
+        // unchanged subtitle keeps its scroll position/offset.
         self.titleMarquee.text = title;
         self.subtitleMarquee.text = subtitle;
     };
@@ -9488,12 +9592,24 @@ static void collectAccessibleElementsInView(UIView *view,
         applyText();
     }
 
+    // v1.33 test (lyrics smooth): artwork belongs to the song,
+    // not the lyric line — only (re)set it when this surface has
+    // not shown this song's cover yet. Reassigning a freshly
+    // rendered image every refresh flickered the whole player.
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
     if (artwork) {
-        UIImage *image = [artwork imageWithSize:CGSizeMake(60, 60)];
-        if (image) self.coverView.image = image;
-    } else {
+        if (![songIdentity isEqualToString:self.lastSafariCoverIdentity ?: @""] ||
+            !self.coverView.image) {
+            UIImage *image = [artwork imageWithSize:CGSizeMake(60, 60)];
+            if (image) {
+                self.coverView.image = image;
+                self.lastSafariCoverIdentity = songIdentity;
+            }
+        }
+    } else if (self.coverView.image &&
+               ![songIdentity isEqualToString:self.lastSafariCoverIdentity ?: @""]) {
         self.coverView.image = nil;
+        self.lastSafariCoverIdentity = songIdentity;
     }
     NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL ratePlaying = rate && [rate doubleValue] > 0.0;
@@ -9510,7 +9626,10 @@ static void collectAccessibleElementsInView(UIView *view,
     // takes its object from x20, not x0, so the call crashed the
     // app on launch. Deleted; never call a Swift getter address
     // for the icon again.)
-    NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0 ? title : nil;
+    // v1.33 test (lyrics smooth): stale-rate guard keys on the
+    // song title, not the lyric line.
+    NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0
+        ? (songTitle.length > 0 ? songTitle : title) : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
     BOOL playing = NO;
     if (ratePlaying && hasRealTitle) {
@@ -9539,13 +9658,9 @@ static void collectAccessibleElementsInView(UIView *view,
     // the next sync applies the true state, so a failed toggle
     // self-corrects within ~2s.
     // liquidglass21: loading spinner / grace handled centrally.
-    NSString *identity = nil;
-    if (rawTitle.length > 0) {
-        NSNumber *dur = info[MPMediaItemPropertyPlaybackDuration];
-        identity = [NSString stringWithFormat:@"%@|%@|%@|%.0f",
-            rawTitle, artist ?: @"", album ?: @"",
-            dur ? [dur doubleValue] : 0.0];
-    }
+    // v1.33 test (lyrics smooth): spinner identity is the song,
+    // so a lyric line never re-enters loading.
+    NSString *identity = rawTitle.length > 0 ? songIdentity : nil;
     [self notePlaybackSyncRatePlaying:ratePlaying
                               playing:playing
                               elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
@@ -12897,9 +13012,21 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     NSString *album = nil;
     [self resolveBarMetadataFromInfo:info title:&title artist:&artist album:&album];
     if (title.length == 0) title = @"未在播放";
-    NSString *subtitle = [self subtitleForArtist:artist album:album];
-
-    BOOL trackChanged = ![title isEqualToString:self.lastTrackTitle ?: @""];
+    NSString *subtitle = [self barSubtitleForDisplayTitle:title artist:artist album:album];
+    // v1.33 test (lyrics smooth): same song-identity rule as the
+    // Safari capsule — lyric lines swap only the title text, no
+    // crossfade/slide/spinner, subtitle marquee uninterrupted.
+    NSString *songTitle = nil;
+    NSString *songIdentity = [self barSongIdentityForInfo:info
+                                             displayTitle:title
+                                                   artist:artist
+                                                    album:album
+                                                songTitle:&songTitle];
+    BOOL trackChanged = songIdentity.length > 0 &&
+        self.lastBarSongIdentity.length > 0 &&
+        ![songIdentity isEqualToString:self.lastBarSongIdentity];
+    if (songIdentity.length > 0) self.lastBarSongIdentity = songIdentity;
+    [self noteBarDisplayTitle:title songIdentity:songIdentity];
     BOOL slide = NO;
     BOOL slideLeft = self.slideNext;
     if (self.slidePending) {
@@ -12917,7 +13044,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
             }
         }
     }
-    self.lastTrackTitle = title;
+    self.lastTrackTitle = songTitle.length > 0 ? songTitle : title;
 
     void (^applyText)(void) = ^{
         self.drawnExpandedTitle.text = title;
@@ -12961,14 +13088,24 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         applyText();
     }
 
+    // v1.33 test (lyrics smooth): covers are per-song (see the
+    // Safari capsule) — set once per song per surface, so lyric
+    // lines do not flicker the artwork.
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
-    UIImage *image = artwork ? [artwork imageWithSize:CGSizeMake(60, 60)] : nil;
-    self.drawnExpandedCover.image = image;
-    self.drawnPillCover.image = image;
+    if (![songIdentity isEqualToString:self.lastDrawnCoverIdentity ?: @""] ||
+        (artwork && !self.drawnExpandedCover.image)) {
+        UIImage *image = artwork ? [artwork imageWithSize:CGSizeMake(60, 60)] : nil;
+        if (image || !artwork) {
+            self.drawnExpandedCover.image = image;
+            self.drawnPillCover.image = image;
+            self.lastDrawnCoverIdentity = songIdentity;
+        }
+    }
 
     NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL ratePlaying = rate && [rate doubleValue] > 0.0;
-    NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0 ? title : nil;
+    NSString *rawTitle = ((NSString *)info[MPMediaItemPropertyTitle]).length > 0
+        ? (songTitle.length > 0 ? songTitle : title) : nil;
     BOOL hasRealTitle = rawTitle.length > 0;
     BOOL playing = NO;
     if (ratePlaying && hasRealTitle) {
@@ -12985,13 +13122,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         playing = gCodaSeenRealPlayback;
         gCodaLastRawTitle = [rawTitle copy];
     }
-    NSString *identity = nil;
-    if (rawTitle.length > 0) {
-        NSNumber *dur = info[MPMediaItemPropertyPlaybackDuration];
-        identity = [NSString stringWithFormat:@"%@|%@|%@|%.0f",
-            rawTitle, artist ?: @"", album ?: @"",
-            dur ? [dur doubleValue] : 0.0];
-    }
+    // v1.33 test (lyrics smooth): spinner identity is the song,
+    // so a lyric line never re-enters loading.
+    NSString *identity = rawTitle.length > 0 ? songIdentity : nil;
     [self notePlaybackSyncRatePlaying:ratePlaying
                               playing:playing
                               elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
