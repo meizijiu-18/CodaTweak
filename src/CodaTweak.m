@@ -2451,6 +2451,10 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) BOOL scrollGuardForeground;
 @property (nonatomic, assign) CGFloat scrollGuardAnchorOffsetY;
 @property (nonatomic, assign) CGFloat scrollGuardExpectedOffsetY;
+@property (nonatomic, assign) NSInteger scrollGuardRestoreCount;
+@property (nonatomic, assign) NSInteger scrollGuardJumpLogCount;
+@property (nonatomic, assign) NSInteger scrollGuardSuppressedCount;
+@property (nonatomic, assign) CGFloat scrollGuardLastAdjustedTop;
 @property (nonatomic, assign) CGFloat drawnTabPressFingerX;
 // v1.27 optimistic play/pause: the tap flips the icon at once so it
 // feels instant; the 1s timer / 0.5s refresh is the source of truth
@@ -8935,9 +8939,12 @@ static void collectAccessibleElementsInView(UIView *view,
     self.fgCapturedTime = CFAbsoluteTimeGetCurrent();
     UIWindow *win = ms.window ?: [self keyWindow];
     [self diagLog:@"FG scroll-guard fg capture reason=%@ "
-        "offY=%.0f top=%.0f scroll=%p trait=%ld style=%@",
+        "offY=%.0f top=%.0f adjTop=%.0f insetTop=%.0f "
+        "safeTop=%.0f scroll=%p trait=%ld style=%@",
         reason, ms.contentOffset.y,
-        -ms.adjustedContentInset.top, ms,
+        -ms.adjustedContentInset.top,
+        ms.adjustedContentInset.top, ms.contentInset.top,
+        ms.safeAreaInsets.top, ms,
         (long)win.traitCollection.userInterfaceStyle,
         [self readStyle]];
 }
@@ -8974,6 +8981,11 @@ static void collectAccessibleElementsInView(UIView *view,
     self.scrollGuardExpectedOffsetY = ms.contentOffset.y;
     self.scrollGuardLastOffsetY = ms.contentOffset.y;
     self.scrollGuardUntil = now + 3.0;
+    self.scrollGuardRestoreCount = 0;
+    self.scrollGuardJumpLogCount = 0;
+    self.scrollGuardSuppressedCount = 0;
+    self.scrollGuardLastAdjustedTop =
+        ms.adjustedContentInset.top;
     if (!self.scrollGuardLink) {
         CADisplayLink *link =
             [CADisplayLink displayLinkWithTarget:self
@@ -8984,10 +8996,13 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     [self diagLog:@"FG scroll-guard fg arm reason=%@ "
         "anchor=%.0f offY=%.0f top=%.0f sameScroll=%d "
-        "capturedAge=%.1fs trait=%ld style=%@ scroll=%p",
+        "capturedAge=%.1fs adjTop=%.0f insetTop=%.0f "
+        "safeTop=%.0f trait=%ld style=%@ scroll=%p",
         reason, anchor, ms.contentOffset.y,
         -ms.adjustedContentInset.top, (int)sameScroll,
         capturedFresh ? now - self.fgCapturedTime : -1.0,
+        ms.adjustedContentInset.top, ms.contentInset.top,
+        ms.safeAreaInsets.top,
         (long)win.traitCollection.userInterfaceStyle,
         [self readStyle], ms];
     // Already reset before we armed: put it back now.
@@ -9041,10 +9056,14 @@ static void collectAccessibleElementsInView(UIView *view,
         CFAbsoluteTimeGetCurrent() > self.scrollGuardUntil) {
         if (self.scrollGuardForeground && ms) {
             [self diagLog:@"FG scroll-guard fg disarm "
-                "timeout offY=%.0f expected=%.0f anchor=%.0f",
+                "timeout offY=%.0f expected=%.0f anchor=%.0f "
+                "restores=%ld suppressed=%ld adjTop=%.0f",
                 ms.contentOffset.y,
                 self.scrollGuardExpectedOffsetY,
-                self.scrollGuardAnchorOffsetY];
+                self.scrollGuardAnchorOffsetY,
+                (long)self.scrollGuardRestoreCount,
+                (long)self.scrollGuardSuppressedCount,
+                ms.adjustedContentInset.top];
         }
         [self.scrollGuardLink invalidate];
         self.scrollGuardLink = nil;
@@ -9073,14 +9092,32 @@ static void collectAccessibleElementsInView(UIView *view,
         BOOL towardAnchor =
             fabs(offY - anchor) < fabs(prev - anchor);
         BOOL landedTop = offY < top + 120.0;
+        CGFloat adjTop = ms.adjustedContentInset.top;
+        CGFloat adjDelta =
+            adjTop - self.scrollGuardLastAdjustedTop;
         if (fabs(delta) > 40.0) {
-            [self diagLog:@"FG scroll-guard fg jump "
-                "%.0f->%.0f delta=%.0f expected=%.0f "
-                "anchor=%.0f top=%.0f tracking=%d "
-                "decel=%d pan=%ld",
-                prev, offY, delta, expected, anchor, top,
-                (int)ms.isTracking, (int)ms.isDecelerating,
-                (long)ms.panGestureRecognizer.state];
+            // Throttle: log 2026-12-15 repeated the same
+            // jump/restore ~60x in 0.9s. First 3 only,
+            // rest counted in the disarm summary.
+            if (self.scrollGuardJumpLogCount < 3) {
+                self.scrollGuardJumpLogCount++;
+                [self diagLog:@"FG scroll-guard fg jump "
+                    "%.0f->%.0f delta=%.0f expected=%.0f "
+                    "anchor=%.0f top=%.0f adjTop=%.0f "
+                    "adjDelta=%.0f insetTop=%.0f "
+                    "safeTop=%.0f tracking=%d "
+                    "decel=%d pan=%ld restores=%ld",
+                    prev, offY, delta, expected, anchor,
+                    top, adjTop, adjDelta,
+                    ms.contentInset.top,
+                    ms.safeAreaInsets.top,
+                    (int)ms.isTracking,
+                    (int)ms.isDecelerating,
+                    (long)ms.panGestureRecognizer.state,
+                    (long)self.scrollGuardRestoreCount];
+            } else {
+                self.scrollGuardSuppressedCount++;
+            }
         }
         // Log 2026-12-15 (guard2): jump 2430->2326
         // delta=-104 tracking=0 decel=0 pan=0 was the
@@ -9095,6 +9132,42 @@ static void collectAccessibleElementsInView(UIView *view,
                 UIGestureRecognizerStateBegan ||
             ms.panGestureRecognizer.state ==
                 UIGestureRecognizerStateChanged;
+        // Inset compensation is NOT a reset: if the
+        // adjusted top inset grew by ~106 while the
+        // offset fell by ~106, offY+adjTop is constant
+        // and the visible position never moved — the
+        // system re-applying it each frame is what made
+        // guard3 fight ~60x in 0.9s (log 2026-12-15).
+        // Accept it and follow.
+        if (fabs(delta) > 40.0 && fabs(adjDelta) > 1.0 &&
+            fabs(delta + adjDelta) < 2.0) {
+            [self diagLog:@"FG scroll-guard fg "
+                "inset-compensate delta=%.0f adjDelta=%.0f "
+                "offY=%.0f adjTop=%.0f",
+                delta, adjDelta, offY, adjTop];
+            self.scrollGuardLastAdjustedTop = adjTop;
+            self.scrollGuardExpectedOffsetY = offY;
+            self.scrollGuardLastOffsetY = offY;
+            return;
+        }
+        if (!userScrolling && fabs(delta) > 60.0 &&
+            (towardAnchor || landedTop) &&
+            self.scrollGuardRestoreCount >= 2) {
+            // System keeps re-setting the offset every
+            // frame; restoring again only fights it.
+            // Accept its position and disarm.
+            [self diagLog:@"FG scroll-guard fg give-up "
+                "restores=%ld offY=%.0f anchor=%.0f "
+                "adjTop=%.0f suppressed=%ld",
+                (long)self.scrollGuardRestoreCount, offY,
+                anchor, adjTop,
+                (long)self.scrollGuardSuppressedCount];
+            [self.scrollGuardLink invalidate];
+            self.scrollGuardLink = nil;
+            self.scrollGuardScroll = nil;
+            self.scrollGuardForeground = NO;
+            return;
+        }
         if (!userScrolling && fabs(delta) > 60.0 &&
             (towardAnchor || landedTop)) {
             // Restore the jump-BEFORE position (prev),
@@ -9105,10 +9178,13 @@ static void collectAccessibleElementsInView(UIView *view,
                 offY, prev, anchor, expected];
             ms.contentOffset =
                 CGPointMake(ms.contentOffset.x, prev);
+            self.scrollGuardRestoreCount++;
+            self.scrollGuardLastAdjustedTop = adjTop;
             self.scrollGuardExpectedOffsetY = prev;
             self.scrollGuardLastOffsetY = prev;
             return;
         }
+        self.scrollGuardLastAdjustedTop = adjTop;
         self.scrollGuardExpectedOffsetY = offY;
         self.scrollGuardLastOffsetY = offY;
         return;
