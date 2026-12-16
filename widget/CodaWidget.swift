@@ -14,6 +14,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   d?.synchronize()
   CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
+  for _ in 0..<3{ try? await Task.sleep(nanoseconds:400_000_000); CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true) }
   return .result()
  }
 }
