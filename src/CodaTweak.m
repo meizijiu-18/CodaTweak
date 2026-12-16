@@ -1949,10 +1949,13 @@ static NSString *CodaShortClassName(Class cls) {
 
 #pragma mark - Marquee label
 
-/// A single-line label that scrolls horizontally (marquee) when its text
-/// is too long for the available width, and stays still when it fits.
-/// Mirrors the fork's MarqueeText: ~30pt/s, 1s pause at each end, restart
-/// on text/width change. Never scrolls with Reduce Motion on.
+/// A single-line label that scrolls horizontally when its text is too
+/// long for the available width, and stays still when it fits.
+/// v1.34 (user direction 2026-12-16): no ping-pong marquee — like the
+/// lock-screen player, long text scrolls continuously in one
+/// direction, a second copy following after a gap so the loop wraps
+/// seamlessly with no pause, no scroll-back and no jump/reset.
+/// Never scrolls with Reduce Motion on.
 @interface CodaMarqueeLabel : UIView
 
 @property (nonatomic, copy) NSString *text;
@@ -1964,10 +1967,17 @@ static NSString *CodaShortClassName(Class cls) {
 
 @end
 
+/// Gap between the end of the text and its repeating copy, so the
+/// wrap reads as one continuous lock-screen-style scroll.
+static const CGFloat kScrollRepeatGap = 40.0;
+
 @implementation CodaMarqueeLabel {
+    UIView *_scrollContent;
     UILabel *_label;
+    UILabel *_label2;
     NSInteger _scrollGeneration;
     BOOL _scrolling;
+    CGFloat _scrollDistance;
 }
 
 - (instancetype)initWithFont:(UIFont *)font textColor:(UIColor *)color {
@@ -1976,11 +1986,19 @@ static NSString *CodaShortClassName(Class cls) {
     self.clipsToBounds = YES;
     self.font = font;
     self.textColor = color;
+    _scrollContent = [[UIView alloc] init];
+    [self addSubview:_scrollContent];
     _label = [[UILabel alloc] init];
     _label.font = font;
     _label.textColor = color;
     _label.numberOfLines = 1;
-    [self addSubview:_label];
+    [_scrollContent addSubview:_label];
+    _label2 = [[UILabel alloc] init];
+    _label2.font = font;
+    _label2.textColor = color;
+    _label2.numberOfLines = 1;
+    _label2.hidden = YES;
+    [_scrollContent addSubview:_label2];
     return self;
 }
 
@@ -1988,6 +2006,7 @@ static NSString *CodaShortClassName(Class cls) {
     if ([_text isEqualToString:text]) return;
     _text = [text copy];
     _label.text = _text;
+    _label2.text = _text;
     [self setNeedsLayout];
     [self restartScroll];
 }
@@ -1995,6 +2014,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)setFont:(UIFont *)font {
     _font = font;
     _label.font = font;
+    _label2.font = font;
     [self setNeedsLayout];
     [self restartScroll];
 }
@@ -2002,6 +2022,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)setTextColor:(UIColor *)textColor {
     _textColor = textColor;
     _label.textColor = textColor;
+    _label2.textColor = textColor;
 }
 
 - (void)setAvailableWidth:(CGFloat)availableWidth {
@@ -2018,13 +2039,13 @@ static NSString *CodaShortClassName(Class cls) {
         _availableWidth = w;
         [self restartScroll];
     }
-    // Keep the label vertically centred; its x is driven by the scroll.
+    _scrollContent.frame = self.bounds;
+    // Keep both copies vertically centred; x is driven by the
+    // continuous scroll animation on the content layer.
     CGSize size = [_label sizeThatFits:CGSizeMake(CGFLOAT_MAX, self.bounds.size.height)];
-    CGRect f = _label.frame;
-    f.origin.y = (self.bounds.size.height - size.height) / 2.0;
-    f.size = size;
-    if (!_scrolling) f.origin.x = 0;
-    _label.frame = f;
+    CGFloat y = (self.bounds.size.height - size.height) / 2.0;
+    _label.frame = CGRectMake(0, y, size.width, size.height);
+    _label2.frame = CGRectMake(_scrollDistance, y, size.width, size.height);
 }
 
 - (CGFloat)textWidth {
@@ -2039,57 +2060,44 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)restartScroll {
     _scrollGeneration++;
     _scrolling = NO;
-    // v1.33 test (lyrics smooth): a lyric line replaces the title
-    // mid-scroll; cancel the old scroll animation first or it keeps
-    // dragging the label to the old target under the new text.
-    [_label.layer removeAllAnimations];
-    _label.frame = CGRectMake(0, _label.frame.origin.y,
-                              _label.frame.size.width, _label.frame.size.height);
+    // A lyric line replaces the title mid-scroll; cancel the old
+    // scroll animation first or it keeps dragging the label under
+    // the new text.
+    [_scrollContent.layer removeAllAnimations];
+    _scrollContent.transform = CGAffineTransformIdentity;
+    _label2.hidden = YES;
+    _scrollDistance = 0;
     if (![self needsScroll]) return;
     _scrolling = YES;
-    NSInteger generation = _scrollGeneration;
-    [self scheduleScrollStep:generation];
+    _scrollDistance = [self textWidth] + kScrollRepeatGap;
+    _label2.hidden = NO;
+    [self setNeedsLayout];
+    // One direction, constant speed, repeating: when the first copy
+    // has scrolled exactly one text+gap width, the second copy sits
+    // where the first started, so the repeat is invisible.
+    CABasicAnimation *scroll =
+        [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+    scroll.fromValue = @0;
+    scroll.toValue = @(-_scrollDistance);
+    scroll.duration = _scrollDistance / kMarqueeSpeed;
+    scroll.repeatCount = HUGE_VALF;
+    scroll.timingFunction =
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    scroll.removedOnCompletion = NO;
+    [_scrollContent.layer addAnimation:scroll forKey:@"CodaContinuousScroll"];
 }
 
-/// Pause 1s, scroll to the end, pause 1s, scroll back, repeat.
-- (void)scheduleScrollStep:(NSInteger)generation {
-    if (generation != _scrollGeneration) return;
-    CGFloat overflow = [self textWidth] - _availableWidth;
-    if (overflow <= 0) { _scrolling = NO; return; }
-    NSTimeInterval duration = MAX(2.0, overflow / kMarqueeSpeed);
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || generation != strongSelf->_scrollGeneration) return;
-        [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveLinear animations:^{
-            CGRect f = strongSelf->_label.frame;
-            f.origin.x = -overflow;
-            strongSelf->_label.frame = f;
-        } completion:^(BOOL finished) {
-            __strong typeof(weakSelf) s2 = weakSelf;
-            if (!s2 || !finished || generation != s2->_scrollGeneration) return;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) s3 = weakSelf;
-                if (!s3 || generation != s3->_scrollGeneration) return;
-                [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveLinear animations:^{
-                    CGRect f = s3->_label.frame;
-                    f.origin.x = 0;
-                    s3->_label.frame = f;
-                } completion:^(BOOL finished2) {
-                    __strong typeof(weakSelf) s4 = weakSelf;
-                    if (!s4 || !finished2 || generation != s4->_scrollGeneration) return;
-                    [s4 scheduleScrollStep:generation];
-                }];
-            });
-        }];
-    });
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    // Layer animations do not survive being taken out of the window;
+    // restart the continuous scroll when the bar comes back.
+    if (self.window) [self restartScroll];
 }
 
 - (void)removeFromSuperview {
     _scrollGeneration++;
     _scrolling = NO;
+    [_scrollContent.layer removeAllAnimations];
     [super removeFromSuperview];
 }
 
