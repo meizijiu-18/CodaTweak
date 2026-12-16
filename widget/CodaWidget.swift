@@ -41,7 +41,7 @@ struct Provider:TimelineProvider{
 }
 func fmt(_ s:Double)->String{let v=max(0,Int(s));return String(format:"%d:%02d",v/60,v%60)}
 struct DigitText:View{var text:String
- var body:some View{HStack(spacing:0){ForEach(Array(text.enumerated()),id:\.offset){_,ch in Text(String(ch)).monospacedDigit()}}}}
+ var body:some View{HStack(spacing:0){ForEach(Array(text.enumerated()),id:\.offset){i,ch in Text(String(ch)).monospacedDigit().id("\(i)-\(ch)").transaction{tx in tx.animation=nil}.contentTransition(.identity)}}}}
 struct TimeView:View{var entry:Entry;var size:CGFloat
  var body:some View{HStack(spacing:0){
   DigitText(text:fmt(entry.elapsed))
@@ -51,26 +51,29 @@ struct TimeView:View{var entry:Entry;var size:CGFloat
 struct WidgetView:View{
  var entry:Entry
  @Environment(\.widgetFamily) var family
+ @Environment(\.colorScheme) var scheme
+ var bg:Color{scheme == .dark ? .black : .white}
+ var fg:Color{scheme == .dark ? .white : .black}
  var body:some View{
   GeometryReader{g in
    let w=g.size.width,h=g.size.height
    ZStack{
-    Color.black.frame(width:w,height:h)
+    bg.frame(width:w,height:h)
     if let img=entry.cover{
      if entry.playing && family == .systemMedium{
       HStack(spacing:14){
        Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).rotationEffect(.degrees(entry.elapsed*30))
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
-       VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(.white).lineLimit(2);Text(entry.artist).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
+       VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.artist).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
        Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else if entry.playing{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
        .rotationEffect(.degrees(entry.elapsed*30))
-       .overlay(Circle().stroke(Color.white.opacity(0.5),lineWidth:1))
+       .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:-w*0.16)
-      VStack(spacing:3){Spacer();Text(entry.artist).font(.system(size:11)).foregroundColor(.gray).lineLimit(1);Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(.white).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
+      VStack(spacing:3){Spacer();Text(entry.artist).font(.system(size:11)).foregroundColor(.gray).lineLimit(1);Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
      }else{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h).clipped()
      }
@@ -79,14 +82,18 @@ struct WidgetView:View{
      Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
     }
    }.frame(width:w,height:h).clipped()
+    .modifier(AdaptiveBG(bg:bg))
   }
  }
 }
+struct AdaptiveBG:ViewModifier{var bg:Color
+ func body(content:Content)->some View{
+  if #available(iOS 17.0,*){content.containerBackground(bg,for:.widget)}else{content}
+ }}
 struct CodaWidget:Widget{
  var body:some WidgetConfiguration{
   StaticConfiguration(kind:"CodaPlayerWidget",provider:Provider()){entry in
-   if #available(iOS 17.0,*){WidgetView(entry:entry).containerBackground(Color.black,for:.widget)}
-   else{WidgetView(entry:entry)}
+   WidgetView(entry:entry)
   }.configurationDisplayName("Coda").description("正在播放").supportedFamilies([.systemSmall,.systemMedium]).contentMarginsDisabled()
  }
 }
