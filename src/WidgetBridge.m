@@ -35,21 +35,26 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
 - (void)cwb_setNowPlayingInfo:(NSDictionary *)info{ [self cwb_setNowPlayingInfo:info]; writeInfo(info,NO); }
 @end
 static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*obj,CFDictionaryRef u){
- NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
- double stamp=[d doubleForKey:@"commandStamp"]; if(stamp<=0||stamp==handledStamp) return; handledStamp=stamp;
- desiredPlaying=[d boolForKey:@"desiredPlaying"]; lastCommand=CFAbsoluteTimeGetCurrent();
- // toggle only if real rate differs from desired
- NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
- BOOL real=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]>0.01;
- if(real!=desiredPlaying){
+ // Command comes via a file in the App Group container: cross-process
+ // NSUserDefaults reads in the app can be stale (cfprefsd cache), which made
+ // bridge2 see an old commandStamp and drop every tap in both directions.
+ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+ NSString *txt=dir?[NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"command.txt"] encoding:NSUTF8StringEncoding error:nil]:nil;
+ NSArray *parts=[txt componentsSeparatedByString:@" "];
+ if(parts.count<2) return;
+ double stamp=[parts[0] doubleValue]; if(stamp<=0||stamp==handledStamp) return; handledStamp=stamp; if([NSDate date].timeIntervalSince1970-stamp>60) return; // stale command from before relaunch
+ desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent();
+ dispatch_async(dispatch_get_main_queue(),^{
+   // Toggle unconditionally once per command. Do NOT gate on the rate in
+   // nowPlayingInfo: Coda's stored rate can be stale, which also dropped taps.
    typedef id (*SharedFn)(void); typedef void (*ToggleFn)(id);
    SharedFn shared=(SharedFn)dlsym(RTLD_DEFAULT,"_$s8CodaCore13PlayerServiceC6sharedACvpZ");
    ToggleFn toggle=(ToggleFn)dlsym(RTLD_DEFAULT,"_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF");
    if(shared&&toggle){ id svc=shared(); if(svc) toggle(svc); }
- }
- writeInfo(info,YES);
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-   writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
+   writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+     writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
+   });
  });
 }
 __attribute__((constructor)) static void initBridge(void){
@@ -63,7 +68,7 @@ __attribute__((constructor)) static void initBridge(void){
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t){
-   NSUserDefaults *dd=[[NSUserDefaults alloc] initWithSuiteName:G]; if([dd doubleForKey:@"commandStamp"]>handledStamp) onToggle(NULL,NULL,NULL,NULL,NULL);
+   onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
    NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
    NSString *key=[NSString stringWithFormat:@"%@|%@|%.0f",info[MPMediaItemPropertyTitle]?:@"",info[MPMediaItemPropertyArtist]?:@"",[info[MPMediaItemPropertyPlaybackDuration] doubleValue]];
    BOOL playing=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]>0.01;
