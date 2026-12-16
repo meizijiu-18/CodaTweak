@@ -1,7 +1,7 @@
 
 import WidgetKit
 import SwiftUI
-let groupID="group.wow.caicai.coda.widget"
+let groupID="group.a4cb01159be1f588.1"
 struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;let phase:Double}
 struct Provider:TimelineProvider{
  func load(_ date:Date)->Entry{
