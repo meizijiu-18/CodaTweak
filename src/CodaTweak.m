@@ -1093,7 +1093,7 @@ static const CGFloat kBarElementGap = 13.0;      // gap between the 3 elements
 static const CGFloat kBarHorizontalMargin = 27.0; // side margins
 static const CGFloat kBarBottomGap = -6.0;       // vs safe-area bottom edge
 static const CGFloat kBarBottomMin = 8.0;        // never closer to the physical bottom
-static const CGFloat kCoverSize = 30.0;
+static const CGFloat kCoverSize = 36.0; // v1.36 test: Safari cover enlarged to match scroll-collapse (user: too small)
 static const CGFloat kSwipeCommitDistance = 28.0; // swipe-up / horizontal commit threshold
 static const CGFloat kSwipePredictedDistance = 72.0;
 static const NSTimeInterval kSlidePendingTimeout = 2.0; // swipe slide: wait this long for the new title
@@ -6029,7 +6029,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     cover.translatesAutoresizingMaskIntoConstraints = NO;
     cover.contentMode = UIViewContentModeScaleAspectFill;
     cover.clipsToBounds = YES;
-    cover.layer.cornerRadius = 10;
+    cover.layer.cornerRadius = 11;
     cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
     self.coverView = cover;
@@ -10965,7 +10965,7 @@ static void collectAccessibleElementsInView(UIView *view,
     cover.contentMode = UIViewContentModeScaleAspectFill;
     cover.clipsToBounds = YES;
     // v1.36 test (user 2026-12-16): scroll-collapse cover
-    // (expanded and collapsed) is larger; Safari keeps 30pt.
+    // (expanded and collapsed) is larger; Safari also 36pt.
     cover.layer.cornerRadius = 11;
     cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
