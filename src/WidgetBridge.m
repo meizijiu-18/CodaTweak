@@ -3,6 +3,10 @@
 #import <MediaPlayer/MediaPlayer.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#include <string.h>
 static NSString *const G=@"group.a4cb01159be1f588.1";
 static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); id center=[c performSelector:@selector(sharedCenter)]; [center performSelector:@selector(reloadAllTimelines)]; }
@@ -34,6 +38,26 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
 @implementation MPNowPlayingInfoCenter(CWB)
 - (void)cwb_setNowPlayingInfo:(NSDictionary *)info{ [self cwb_setNowPlayingInfo:info]; writeInfo(info,NO); }
 @end
+
+static void blog(NSString *msg){ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G]; if(!dir)return; NSString *line=[NSString stringWithFormat:@"%.3f %@\n",[NSDate date].timeIntervalSince1970,msg]; NSURL *u=[dir URLByAppendingPathComponent:@"bridge-log.txt"]; NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:u.path]; if(!h){[line writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil];return;} [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile]; }
+static uint32_t codaImageIndex(void){ uint32_t n=_dyld_image_count(); for(uint32_t i=0;i<n;i++){const char *name=_dyld_get_image_name(i); if(!name)continue; const char *b=strrchr(name,'/'); b=b?b+1:name; if(strcmp(b,"CodaIOS")==0||strstr(name,"CodaIOS.app"))return i;} return 0; }
+static const void *fileOffPtr(const struct mach_header_64 *h,uint32_t off,uintptr_t slide){ uintptr_t cur=(uintptr_t)(h+1); for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SEGMENT_64){struct segment_command_64 *seg=(struct segment_command_64*)lc; if(off>=seg->fileoff&&off<seg->fileoff+seg->filesize)return (const void*)(seg->vmaddr+(off-seg->fileoff)+slide);} cur+=lc->cmdsize;} return NULL; }
+static uintptr_t lookupSym(const char *name){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h||h->magic!=MH_MAGIC_64)return 0; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); struct symtab_command *st=NULL; for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SYMTAB){st=(struct symtab_command*)lc;break;} cur+=lc->cmdsize;} if(!st)return 0; const struct nlist_64 *syms=fileOffPtr(h,st->symoff,slide); const char *strs=fileOffPtr(h,st->stroff,slide); if(!syms||!strs)return 0; size_t len=strlen(name); for(uint32_t i=0;i<st->nsyms;i++){const struct nlist_64 *nl=&syms[i]; if(!nl->n_un.n_strx||nl->n_un.n_strx>=st->strsize||!nl->n_value||!nl->n_sect)continue; const char *sn=strs+nl->n_un.n_strx; if(strncmp(sn,name,len)==0&&sn[len]=='\0')return (uintptr_t)nl->n_value+slide;} return 0; }
+static BOOL inSeg(uintptr_t a,const char *segName){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h)return NO; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SEGMENT_64){struct segment_command_64 *seg=(struct segment_command_64*)lc; if(strncmp(seg->segname,segName,sizeof(seg->segname))==0){uintptr_t s=seg->vmaddr+slide; return a>=s&&a<s+seg->vmsize;}} cur+=lc->cmdsize;} return NO; }
+__asm__(".text\n.globl _CWBSwiftCallVoid\n.private_extern _CWBSwiftCallVoid\n_CWBSwiftCallVoid:\n stp x20,x30,[sp,#-16]!\n mov x16,x0\n mov x20,x1\n mov x0,#0\n blr x16\n ldp x20,x30,[sp],#16\n ret\n");
+extern void CWBSwiftCallVoid(uintptr_t fn,id self);
+static BOOL realPlaying(void){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; double rate=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]; return rate>0.01; }
+static BOOL doToggle(NSString *why){
+ uintptr_t storage=lookupSym("_$s8CodaCore13PlayerServiceC6sharedACvpZ");
+ uintptr_t toggle=lookupSym("_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF");
+ uintptr_t meta=lookupSym("_$s8CodaCore13PlayerServiceCMa");
+ blog([NSString stringWithFormat:@"toggle why=%@ storage=%p toggle=%p meta=%p real=%d desired=%d",why,(void*)storage,(void*)toggle,(void*)meta,realPlaying(),desiredPlaying]);
+ if(!storage||!toggle||!meta||!(inSeg(storage,"__DATA")||inSeg(storage,"__DATA_CONST"))||!inSeg(toggle,"__TEXT")||!inSeg(meta,"__TEXT")){blog(@"toggle resolve-failed");return NO;}
+ void *raw=*(void**)storage; if(!raw){blog(@"toggle svc-nil");return NO;}
+ typedef void *(*MetaFn)(long); void *expected=((MetaFn)meta)(0); uintptr_t p=(uintptr_t)raw;
+ if((p&0xF)||p<0x100000000ULL||!expected||(*(void**)p!=expected&&*(void**)(p+8)!=expected)){blog(@"toggle svc-invalid");return NO;}
+ CWBSwiftCallVoid(toggle,(__bridge id)raw); blog(@"toggle called"); return YES;
+}
 static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*obj,CFDictionaryRef u){
  // Command comes via a file in the App Group container: cross-process
  // NSUserDefaults reads in the app can be stale (cfprefsd cache), which made
@@ -44,16 +68,24 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  if(parts.count<2) return;
  double stamp=[parts[0] doubleValue]; if(stamp<=0||stamp==handledStamp) return; handledStamp=stamp; if([NSDate date].timeIntervalSince1970-stamp>60) return; // stale command from before relaunch
  desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent();
+ double cmdStamp=stamp;
  dispatch_async(dispatch_get_main_queue(),^{
-   // Toggle unconditionally once per command. Do NOT gate on the rate in
-   // nowPlayingInfo: Coda's stored rate can be stale, which also dropped taps.
-   typedef id (*SharedFn)(void); typedef void (*ToggleFn)(id);
-   SharedFn shared=(SharedFn)dlsym(RTLD_DEFAULT,"_$s8CodaCore13PlayerServiceC6sharedACvpZ");
-   ToggleFn toggle=(ToggleFn)dlsym(RTLD_DEFAULT,"_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF");
-   if(shared&&toggle){ id svc=shared(); if(svc) toggle(svc); }
+   // State machine: command carries DESIRED state. Only toggle if real
+   // state differs; never blind-toggle (repeated/optimistic taps flipped
+   // form without matching song). Verify after, retry once if needed.
+   blog([NSString stringWithFormat:@"cmd stamp=%.3f desired=%d real=%d",cmdStamp,desiredPlaying,realPlaying()]);
+   if(realPlaying()!=desiredPlaying) doToggle(@"cmd");
+   else blog(@"cmd already-desired no-toggle");
    writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
-   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-     writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+     if(cmdStamp!=handledStamp) return;
+     blog([NSString stringWithFormat:@"verify desired=%d real=%d",desiredPlaying,realPlaying()]);
+     if(realPlaying()!=desiredPlaying){ doToggle(@"verify-retry"); }
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+       if(cmdStamp!=handledStamp) return;
+       // Final write is REAL state, not desired: form must match song.
+       lastCommand=0; writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
+     });
    });
  });
 }
