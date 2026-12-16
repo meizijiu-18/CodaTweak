@@ -2805,9 +2805,6 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"首次进入自动播放：杀掉软件重新打开那一次自动播放，切后台回来不算。\n每次打开自动播放：杀掉重开、切后台回来，都会自动播放。";
-}
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaAutoPlayOptionCell"
                                                             forIndexPath:indexPath];
@@ -2921,7 +2918,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)refreshSegmentedControl {
     CodaTweakManager *manager = [CodaTweakManager sharedManager];
     NSString *current = [manager readStyle];
-    NSInteger index = 2; // Safari default
+    NSInteger index = 0; // 原始版本 default
     if ([current isEqualToString:kStyleOriginal]) index = 0;
     else if ([current isEqualToString:kStyleScrollCollapse]) index = 1;
     else index = 2;
@@ -2964,9 +2961,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
-    }
-    if (section == 1) {
-        return @"首次进入自动播放：杀掉软件重新打开那一次自动播放，切后台回来不算。每次打开自动播放：切后台回来也自动播放。";
     }
     if (section == 2) {
         // v1.26 (thirteenth pass): footer mentions the switch and the
@@ -3656,7 +3650,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [style isEqualToString:kStyleSafari]) {
         return style;
     }
-    return kStyleSafari; // default
+    return kStyleOriginal; // default (user 2026-12-16: 默认原始)
 }
 
 /// Write a new bar style and apply it immediately. Ignores unknown

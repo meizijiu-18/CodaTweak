@@ -20,7 +20,7 @@
 			<key>Key</key>
 			<string>settings.bottomBarStyle</string>
 			<key>DefaultValue</key>
-			<string>safari</string>
+			<string>original</string>
 			<key>Titles</key>
 			<array>
 				<string>原始版本</string>
