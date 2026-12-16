@@ -4,7 +4,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 static NSString *const G=@"group.a4cb01159be1f588.1";
-static double lastCommand=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
+static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); id center=[c performSelector:@selector(sharedCenter)]; [center performSelector:@selector(reloadTimelinesOfKind:) withObject:@"CodaPlayerWidget"]; }
 static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(!info) return;
@@ -36,7 +36,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
 @end
 static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*obj,CFDictionaryRef u){
  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
- double stamp=[d doubleForKey:@"commandStamp"]; if(stamp<=0) return;
+ double stamp=[d doubleForKey:@"commandStamp"]; if(stamp<=0||stamp==handledStamp) return; handledStamp=stamp;
  desiredPlaying=[d boolForKey:@"desiredPlaying"]; lastCommand=CFAbsoluteTimeGetCurrent();
  // toggle only if real rate differs from desired
  NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
@@ -58,10 +58,12 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
+ [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t){
+   NSUserDefaults *dd=[[NSUserDefaults alloc] initWithSuiteName:G]; if([dd doubleForKey:@"commandStamp"]>handledStamp) onToggle(NULL,NULL,NULL,NULL,NULL);
    NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
    NSString *key=[NSString stringWithFormat:@"%@|%@|%.0f",info[MPMediaItemPropertyTitle]?:@"",info[MPMediaItemPropertyArtist]?:@"",[info[MPMediaItemPropertyPlaybackDuration] doubleValue]];
    BOOL playing=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]>0.01;
