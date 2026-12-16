@@ -36,15 +36,17 @@ struct Provider:TimelineProvider{
  func placeholder(in context:Context)->Entry{load(Date())}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){completion(load(Date()))}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
-  let now=Date(); completion(Timeline(entries:(0..<120).map{load(now.addingTimeInterval(Double($0)*0.5))},policy:.after(now.addingTimeInterval(60))))
+  let now=Date(); completion(Timeline(entries:(0..<60).map{load(now.addingTimeInterval(Double($0)))},policy:.after(now.addingTimeInterval(60))))
  }
 }
 func fmt(_ s:Double)->String{let v=max(0,Int(s));return String(format:"%d:%02d",v/60,v%60)}
+struct DigitText:View{var text:String
+ var body:some View{HStack(spacing:0){ForEach(Array(text.enumerated()),id:\.offset){_,ch in Text(String(ch)).monospacedDigit()}}}}
 struct TimeView:View{var entry:Entry;var size:CGFloat
  var body:some View{HStack(spacing:0){
-  if entry.playing{Text(Date(timeIntervalSinceNow:-entry.elapsed),style:.timer).monospacedDigit()}
-  else{Text(fmt(entry.elapsed)).monospacedDigit()}
-  Text(" / \(fmt(entry.duration))").monospacedDigit()
+  DigitText(text:fmt(entry.elapsed))
+  Text(" / ").monospacedDigit()
+  DigitText(text:fmt(entry.duration))
  }.font(.system(size:size)).foregroundColor(.gray)}}
 struct WidgetView:View{
  var entry:Entry
