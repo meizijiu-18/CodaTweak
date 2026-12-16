@@ -2965,6 +2965,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (section == 0) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
     }
+    if (section == 1) {
+        return @"打开后只有滚动收缩和 Safari 风格才能显示歌词";
+    }
     if (section == 2) {
         // v1.26 (thirteenth pass): footer mentions the switch and the
         // copy button, so the section explains itself.
