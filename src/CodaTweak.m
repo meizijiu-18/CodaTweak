@@ -6029,7 +6029,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     cover.translatesAutoresizingMaskIntoConstraints = NO;
     cover.contentMode = UIViewContentModeScaleAspectFill;
     cover.clipsToBounds = YES;
-    cover.layer.cornerRadius = 11;
+    cover.layer.cornerRadius = 10;
     cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
     self.coverView = cover;
