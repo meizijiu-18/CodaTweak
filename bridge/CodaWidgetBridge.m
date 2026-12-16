@@ -51,7 +51,7 @@ static void HandleWrite(NSDictionary *info) {
     if (![artist isKindOfClass:[NSString class]]) artist = nil;
     NSString *album = info[MPMediaItemPropertyAlbumTitle];
     if (![album isKindOfClass:[NSString class]]) album = nil;
-    double duration = [info[MPNowPlayingInfoPropertyPlaybackDuration] doubleValue];
+    double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
     double elapsed = info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
         ? [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
     BOOL hasArt = info[MPMediaItemPropertyArtwork] != nil;
