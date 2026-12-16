@@ -2216,6 +2216,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) NSInteger autoPlayMode;
 @property (nonatomic, assign) NSInteger autoPlayEntryID;
 @property (nonatomic, assign) NSInteger autoPlayAttempts;
+// v1.37 test (autoplay latch): fires this entry + elapsed at
+// last fire, for post-fire verification / bounded retry.
+@property (nonatomic, assign) NSInteger autoPlayFireCount;
+@property (nonatomic, assign) double autoPlayFireElapsed;
+@property (nonatomic, assign) BOOL autoPlayForceNextAttempt;
 // v1.35 test: default OFF.
 @property (nonatomic, assign) BOOL exploreTopSearchEnabled;
 @property (nonatomic, copy) NSString *cachedSongTitle;
@@ -2865,7 +2870,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.36";
+    self.title = @"CodaTweak v1.37";
     return self;
 }
 
@@ -4200,6 +4205,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!isLaunch && self.autoPlayMode != 2) return;
     self.autoPlayEntryID += 1;
     self.autoPlayAttempts = 0;
+    self.autoPlayFireCount = 0;
+    self.autoPlayFireElapsed = -1;
     NSInteger entryID = self.autoPlayEntryID;
     [self diagLog:@"FG autoplay armed reason=%@ mode=%ld entry=%ld",
         reason, (long)self.autoPlayMode, (long)entryID];
@@ -4228,7 +4235,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // started in the player page moments before entry, before
     // seenRealPlaybackWrite could prove it — firing then
     // would toggle-pause a playing song.
-    BOOL reallyPlaying = rate > 0 &&
+    // v1.37 test (autoplay latch): a FAILED fire leaves
+    // playLoading=YES forever (spinner only ends on elapsed
+    // advancing) with rate possibly stuck at 1.0. Trusting
+    // rate>0 on foreground then skipped every later entry —
+    // one failed autoplay latched all following ones until a
+    // manual play+pause cleared loading. A loading state
+    // older than 4s is a failed/stale load, never proof of
+    // playback: fall through to clear-stale + fire below.
+    NSTimeInterval entryLoadingAge = self.playLoadingSince ?
+        [[NSDate date] timeIntervalSinceDate:self.playLoadingSince] : 999;
+    BOOL staleLoading = self.playLoading && entryLoadingAge > 4.0;
+    BOOL forceAttempt = self.autoPlayForceNextAttempt;
+    self.autoPlayForceNextAttempt = NO;
+    BOOL reallyPlaying = rate > 0 && !staleLoading && !forceAttempt &&
         (self.seenRealPlaybackWrite ||
          ![reason isEqualToString:@"launch"]);
     if (reallyPlaying) {
@@ -4257,9 +4277,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // Stale spinner (paused in the player page while
         // loading): clear it so the fire below is a play,
         // not a tap-during-loading pause.
-        [self diagLog:@"FG autoplay clear-stale-loading reason=%@ age=%.1f",
-            reason, loadingAge];
+        [self diagLog:@"FG autoplay clear-stale-loading reason=%@ age=%.1f rate=%.2f intent=%d fires=%ld",
+            reason, loadingAge, rate,
+            (int)self.playIntentPlaying, (long)self.autoPlayFireCount];
         [self setPlayLoading:NO reason:@"autoplay-entry"];
+        self.playIntentPlaying = NO;
+        self.playPauseShowsPlaying = NO;
     }
     if (self.playIntentPlaying && rate <= 0) {
         // External pause left the intent set; clear it so this
@@ -4278,7 +4301,44 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // Same path as tapping the bar play button (spinner,
         // optimistic state, accessory/direct route).
         self.playPauseShowsPlaying = NO;
+        self.autoPlayFireCount += 1;
+        self.autoPlayFireElapsed =
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] ?
+            [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
         [self handlePlayPauseTapWithSource:@"autoplay-entry"];
+        // v1.37 test: verify the fire actually landed. Still
+        // loading with frozen elapsed after 6s = failed fire;
+        // clear the latch and retry (max 2 fires per entry).
+        // Playing (loading ended / elapsed advanced) = done,
+        // never toggle again this entry.
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || entryID != strongSelf.autoPlayEntryID ||
+                strongSelf.autoPlayMode == 0) return;
+            NSDictionary *vinfo = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+            double vrate = [vinfo[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+            double velapsed = vinfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] ?
+                [vinfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
+            BOOL advanced = velapsed >= 0 && strongSelf.autoPlayFireElapsed >= 0 &&
+                velapsed > strongSelf.autoPlayFireElapsed + 0.4;
+            if (!strongSelf.playLoading || advanced) {
+                [strongSelf diagLog:@"FG autoplay verify-ok reason=%@ fires=%ld rate=%.2f elapsed=%.1f loading=%d",
+                    reason, (long)strongSelf.autoPlayFireCount, vrate, velapsed,
+                    (int)strongSelf.playLoading];
+                return;
+            }
+            [strongSelf diagLog:@"FG autoplay verify-failed reason=%@ fires=%ld rate=%.2f elapsed=%.1f fireElapsed=%.1f intent=%d",
+                reason, (long)strongSelf.autoPlayFireCount, vrate, velapsed,
+                strongSelf.autoPlayFireElapsed, (int)strongSelf.playIntentPlaying];
+            if (strongSelf.autoPlayFireCount >= 2) return;
+            [strongSelf setPlayLoading:NO reason:@"autoplay-verify-retry"];
+            strongSelf.playIntentPlaying = NO;
+            strongSelf.playPauseShowsPlaying = NO;
+            strongSelf.autoPlayForceNextAttempt = YES;
+            [strongSelf autoPlayAttemptForEntry:entryID reason:reason];
+        });
         return;
     }
     if (self.autoPlayAttempts >= 20) {
