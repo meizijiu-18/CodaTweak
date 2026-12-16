@@ -2216,7 +2216,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) NSInteger autoPlayMode;
 @property (nonatomic, assign) NSInteger autoPlayEntryID;
 @property (nonatomic, assign) NSInteger autoPlayAttempts;
-// v1.37 test (autoplay latch): fires this entry + elapsed at
+// v1.36 (autoplay latch): fires this entry + elapsed at
 // last fire, for post-fire verification / bounded retry.
 @property (nonatomic, assign) NSInteger autoPlayFireCount;
 @property (nonatomic, assign) double autoPlayFireElapsed;
@@ -2870,7 +2870,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.37";
+    self.title = @"CodaTweak v1.36";
     return self;
 }
 
@@ -4235,7 +4235,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // started in the player page moments before entry, before
     // seenRealPlaybackWrite could prove it — firing then
     // would toggle-pause a playing song.
-    // v1.37 test (autoplay latch): a FAILED fire leaves
+    // v1.36 (autoplay latch): a FAILED fire leaves
     // playLoading=YES forever (spinner only ends on elapsed
     // advancing) with rate possibly stuck at 1.0. Trusting
     // rate>0 on foreground then skipped every later entry —
@@ -4306,7 +4306,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] ?
             [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
         [self handlePlayPauseTapWithSource:@"autoplay-entry"];
-        // v1.37 test: verify the fire actually landed. Still
+        // v1.36: verify the fire actually landed. Still
         // loading with frozen elapsed after 6s = failed fire;
         // clear the latch and retry (max 2 fires per entry).
         // Playing (loading ended / elapsed advanced) = done,
