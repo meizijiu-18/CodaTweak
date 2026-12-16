@@ -2870,7 +2870,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.36";
+    self.title = @"CodaTweak v1.37";
     return self;
 }
 
@@ -4366,6 +4366,36 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// lyric lines that must not reach the bar while the toggle is
 /// OFF. The cache is maintained regardless of the toggle so
 /// flipping OFF mid-song restores the song text at once.
+
+/// v1.37 widget: publish true song data to App Group.
+- (void)publishWidgetInfo:(NSDictionary *)info {
+    static NSTimeInterval lastPublish = 0;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (now - lastPublish < 0.9) return;
+    lastPublish = now;
+    NSString *group = @"group.wow.caicai.coda.widget";
+    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:group];
+    if (!defaults) { [self diagLog:@"FG widget no-app-group"]; return; }
+    NSString *title = self.cachedSongTitle ?: info[MPMediaItemPropertyTitle];
+    NSString *artist = self.cachedSongArtist ?: info[MPMediaItemPropertyArtist];
+    [defaults setObject:title ?: @"" forKey:@"title"];
+    [defaults setObject:artist ?: @"" forKey:@"artist"];
+    [defaults setDouble:[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] forKey:@"elapsed"];
+    [defaults setDouble:[info[MPMediaItemPropertyPlaybackDuration] doubleValue] forKey:@"duration"];
+    [defaults setBool:[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue] > 0 forKey:@"playing"];
+    [defaults setDouble:now forKey:@"stamp"];
+    MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
+    if (artwork) {
+        UIImage *image = [artwork imageWithSize:CGSizeMake(500, 500)];
+        NSData *jpeg = UIImageJPEGRepresentation(image, 0.85);
+        NSURL *container = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:group];
+        if (jpeg && container) [jpeg writeToURL:[container URLByAppendingPathComponent:@"cover.jpg"] atomically:YES];
+    }
+    Class centerClass = NSClassFromString(@"WGWidgetCenter");
+    id center = [centerClass performSelector:NSSelectorFromString(@"sharedCenter")];
+    [center performSelector:NSSelectorFromString(@"reloadAllTimelines")];
+}
+
 - (void)noteNowPlayingInfoWrite:(NSDictionary *)info {
     if (![info isKindOfClass:[NSDictionary class]] || info.count == 0) {
         self.cachedSongTitle = nil;
@@ -4455,6 +4485,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.lastRawInfoTitle = title;
     self.lastRawInfoArtist = artist;
     if (elapsed >= 0) self.lastInfoElapsed = elapsed;
+    [self publishWidgetInfo:info];
 }
 
 /// v1.33 test (lyrics toggle): the ONLY title/artist/album
