@@ -8,7 +8,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
  func perform()async throws->some IntentResult{
   let d=UserDefaults(suiteName:groupID)
   let cur=d?.bool(forKey:"playing") ?? false
-  let desired=!cur
+  let desired = !cur
   d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
   d?.set(Date().timeIntervalSince1970,forKey:"commandStamp"); d?.set(Date().timeIntervalSince1970,forKey:"stamp")
   d?.synchronize()
