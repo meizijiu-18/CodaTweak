@@ -38,13 +38,21 @@ struct Provider:TimelineProvider{
 func fmt(_ s:Double)->String{let v=max(0,Int(s));return String(format:"%d:%02d",v/60,v%60)}
 struct WidgetView:View{
  var entry:Entry
+ @Environment(\.widgetFamily) var family
  var body:some View{
   GeometryReader{g in
    let w=g.size.width,h=g.size.height
    ZStack{
     Color.black
     if let img=entry.cover{
-     if entry.playing{
+     if entry.playing && family==.systemMedium{
+      HStack(spacing:14){
+       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).rotationEffect(.degrees(entry.elapsed*30))
+        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
+       VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(.white).lineLimit(2);Text(entry.artist).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);Text("\(fmt(entry.elapsed)) / \(fmt(entry.duration))").font(.system(size:13)).foregroundColor(.gray)}
+       Spacer()
+      }.padding(.horizontal,14).frame(width:w,height:h)
+     }else if entry.playing{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
        .rotationEffect(.degrees(entry.elapsed*30))
        .overlay(Circle().stroke(Color.white.opacity(0.5),lineWidth:1))
@@ -67,7 +75,7 @@ struct CodaWidget:Widget{
   StaticConfiguration(kind:"CodaPlayerWidget",provider:Provider()){entry in
    if #available(iOS 17.0,*){WidgetView(entry:entry).containerBackground(.black,for:.widget)}
    else{WidgetView(entry:entry)}
-  }.configurationDisplayName("Coda").description("正在播放").supportedFamilies([.systemSmall]).contentMarginsDisabled()
+  }.configurationDisplayName("Coda").description("正在播放").supportedFamilies([.systemSmall,.systemMedium]).contentMarginsDisabled()
  }
 }
 @main struct CodaWidgetBundle:WidgetBundle{var body:some Widget{CodaWidget()}}
