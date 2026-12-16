@@ -2805,6 +2805,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"首次进入自动播放：杀掉软件重新打开那一次自动播放，切后台回来不算。\n每次打开自动播放：杀掉重开、切后台回来，都会自动播放。";
+}
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaAutoPlayOptionCell"
                                                             forIndexPath:indexPath];
