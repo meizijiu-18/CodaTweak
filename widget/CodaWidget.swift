@@ -47,7 +47,7 @@ struct WidgetView:View{
   GeometryReader{g in
    let w=g.size.width,h=g.size.height
    ZStack{
-    Color.black
+    Color.black.frame(width:w,height:h)
     if let img=entry.cover{
      if entry.playing && family == .systemMedium{
       HStack(spacing:14){
@@ -77,7 +77,7 @@ struct WidgetView:View{
 struct CodaWidget:Widget{
  var body:some WidgetConfiguration{
   StaticConfiguration(kind:"CodaPlayerWidget",provider:Provider()){entry in
-   if #available(iOS 17.0,*){WidgetView(entry:entry).containerBackground(.black,for:.widget)}
+   if #available(iOS 17.0,*){WidgetView(entry:entry).containerBackground(Color.black,for:.widget)}
    else{WidgetView(entry:entry)}
   }.configurationDisplayName("Coda").description("正在播放").supportedFamilies([.systemSmall,.systemMedium]).contentMarginsDisabled()
  }
