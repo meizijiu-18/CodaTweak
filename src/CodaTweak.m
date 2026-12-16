@@ -2967,7 +2967,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
-    if (section == 1) return 3; // 底栏歌词显示 + 自动播放 + 顶部点探索搜索
+    if (section == 1) return 3; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
@@ -3085,12 +3085,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (indexPath.section == 1) {
         if (indexPath.row == 2) {
-            // v1.35 test: 顶部点探索搜索 (default OFF).
+            // v1.35 test: 探索按钮搜索开关 (default OFF).
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaExploreSearchSwitchCell"];
             if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                                       reuseIdentifier:@"CodaExploreSearchSwitchCell"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.text = @"顶部点探索搜索";
+            cell.textLabel.text = @"探索按钮搜索开关";
             cell.detailTextLabel.text = @"探索页已在顶部时，点击底部探索弹出搜索输入";
             cell.detailTextLabel.numberOfLines = 0;
             cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
@@ -3107,7 +3107,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             sw.on = [[CodaTweakManager sharedManager] exploreTopSearchEnabled];
             return cell;
         }
-        if (indexPath.row == 1) {
+        if (indexPath.row == 0) {
             // Test (autoplay mode): selection row -> push list
             // 关闭 / 首次进入自动播放 / 每次打开自动播放.
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaAutoPlayModeCell"];
@@ -3122,7 +3122,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = nil;
             return cell;
         }
-        // Row 0: 底栏歌词显示 (default OFF). Caption is the
+        // Row 1: 底栏歌词显示 (default OFF). Caption is the
         // subtitle inside this row, under the title (user
         // 2026-12-16), not a section footer below the card.
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaLyricsSwitchCell"];
@@ -3171,7 +3171,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) return 70;
-    if (indexPath.section == 1 && indexPath.row == 0) return 88; // title + subtitle
+    if (indexPath.section == 1 && indexPath.row == 1) return 88; // title + subtitle
     if (indexPath.section == 1 && indexPath.row == 2) return 88; // title + subtitle
     if (indexPath.section == 2 && indexPath.row == 0 &&
         [[CodaTweakManager sharedManager] diagLogEnabled])
@@ -3187,7 +3187,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 1 && indexPath.row == 1) {
+    if (indexPath.section == 1 && indexPath.row == 0) {
         CodaAutoPlayModeViewController *vc = [[CodaAutoPlayModeViewController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
         return;
@@ -3521,7 +3521,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[CodaTweakManager sharedManager] setBarLyricsEnabled:sender.isOn];
 }
 
-/// v1.35 test: 顶部点探索搜索 switch (default OFF).
+/// v1.35 test: 探索按钮搜索开关 switch (default OFF).
 - (void)exploreTopSearchSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setExploreTopSearchEnabled:sender.isOn];
 }
@@ -4133,7 +4133,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG autoplay-mode %ld", (long)_autoPlayMode];
 }
 
-/// v1.35 test: persist 顶部点探索搜索 (default OFF).
+/// v1.35 test: persist 探索按钮搜索开关 (default OFF).
 - (void)setExploreTopSearchEnabled:(BOOL)enabled {
     _exploreTopSearchEnabled = enabled;
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kExploreTopSearchDefaultsKey];
