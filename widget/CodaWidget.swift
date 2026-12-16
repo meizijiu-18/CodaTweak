@@ -67,7 +67,7 @@ struct CodaWidget:Widget{
   StaticConfiguration(kind:"CodaPlayerWidget",provider:Provider()){entry in
    if #available(iOS 17.0,*){WidgetView(entry:entry).containerBackground(.white,for:.widget)}
    else{WidgetView(entry:entry)}
-  }.configurationDisplayName("Coda 播放器").description("正在播放").supportedFamilies([.systemSmall])
+  }.configurationDisplayName("Coda").description("正在播放").supportedFamilies([.systemSmall])
  }
 }
 @main struct CodaWidgetBundle:WidgetBundle{var body:some Widget{CodaWidget()}}
