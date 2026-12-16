@@ -2859,7 +2859,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.34";
+    self.title = @"CodaTweak v1.35";
     return self;
 }
 
@@ -7449,7 +7449,38 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)swipeUpToExplore {
     [self cancelDismissalShrinkForInteraction:@"swipe-up-explore"];
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs || tabs.selectedIndex == 1) return;
+    if (!tabs) return;
+    if (tabs.selectedIndex == 1) {
+        // v1.35 test (user 2026-12-16): already on 探索 — swipe up
+        // on the bar returns the page to its top instead of doing
+        // nothing. Pushed stack pops to root first (native
+        // re-tap behaviour); otherwise animate the main scroll
+        // view to -adjustedContentInset.top.
+        UIViewController *vc = tabs.selectedViewController;
+        UINavigationController *nav =
+            [vc isKindOfClass:[UINavigationController class]]
+                ? (UINavigationController *)vc
+                : vc.navigationController;
+        if (nav && nav.viewControllers.count > 1) {
+            [self diagLog:@"FG safari swipe-up-top pop-to-root depth=%ld",
+                (long)nav.viewControllers.count];
+            [nav popToRootViewControllerAnimated:YES];
+            return;
+        }
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        if (!scroll) {
+            [self diagLog:@"FG safari swipe-up-top no-scroll"];
+            return;
+        }
+        CGFloat topOffset = -scroll.adjustedContentInset.top;
+        [self diagLog:@"FG safari swipe-up-top fromOffY=%.0f topOffY=%.0f insetTop=%.0f",
+            scroll.contentOffset.y, topOffset,
+            scroll.adjustedContentInset.top];
+        [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,
+                                              topOffset)
+                        animated:YES];
+        return;
+    }
     tabs.selectedIndex = 1;
     [self refreshTabButtons];
 }
