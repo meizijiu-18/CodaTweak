@@ -2853,7 +2853,6 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagClearCell"];
     // v1.26 (thirteenth pass): the diagnostic-log on/off switch row.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
-    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaLyricsSwitchCell"];
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
@@ -2964,9 +2963,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
-    }
-    if (section == 1) {
-        return @"打开后只有滚动收缩和 Safari 风格才能显示歌词";
     }
     if (section == 2) {
         // v1.26 (thirteenth pass): footer mentions the switch and the
@@ -3080,11 +3076,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = nil;
             return cell;
         }
-        // Row 0: 底栏歌词显示 (default OFF).
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaLyricsSwitchCell"
-                                                                forIndexPath:indexPath];
+        // Row 0: 底栏歌词显示 (default OFF). Caption is the
+        // subtitle inside this row, under the title (user
+        // 2026-12-16), not a section footer below the card.
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaLyricsSwitchCell"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                  reuseIdentifier:@"CodaLyricsSwitchCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.text = @"底栏歌词显示";
+        cell.detailTextLabel.text = @"打开后只有滚动收缩和 Safari 风格才能显示歌词";
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         cell.accessoryType = UITableViewCellAccessoryNone;
         UISwitch *sw = (UISwitch *)cell.accessoryView;
         if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
@@ -3122,6 +3125,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) return 70;
+    if (indexPath.section == 1 && indexPath.row == 0) return 88; // title + subtitle
     if (indexPath.section == 2 && indexPath.row == 0 &&
         [[CodaTweakManager sharedManager] diagLogEnabled])
         return UITableViewAutomaticDimension;
