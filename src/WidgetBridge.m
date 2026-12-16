@@ -9,7 +9,8 @@
 #include <string.h>
 static NSString *const G=@"group.a4cb01159be1f588.1";
 static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
-static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); id center=[c performSelector:@selector(sharedCenter)]; [center performSelector:@selector(reloadAllTimelines)]; }
+static void blog(NSString *msg);
+static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); if(!c)c=NSClassFromString(@"WidgetKit.WidgetCenter"); id center=c?[c performSelector:@selector(sharedCenter)]:nil; if(!center){blog(@"reload no-center");return;} SEL kindSel=@selector(reloadTimelinesOfKind:); if([center respondsToSelector:kindSel]) [center performSelector:kindSel withObject:@"CodaPlayerWidget"]; if([center respondsToSelector:@selector(reloadAllTimelines)]) [center performSelector:@selector(reloadAllTimelines)]; }
 static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(!info) return;
  NSString *title=info[MPMediaItemPropertyTitle]?:@""; NSString *artist=info[MPMediaItemPropertyArtist]?:@"";
