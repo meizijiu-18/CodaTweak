@@ -2865,7 +2865,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.35";
+    self.title = @"CodaTweak v1.36";
     return self;
 }
 
@@ -7627,10 +7627,37 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     if (tabs.selectedIndex == index) {
-        // Reselect: pop to root, like the fork's popToRoot.
+        // v1.36 test (user 2026-12-16): Safari side buttons
+        // (推荐/音乐库) re-tapped on their own page must return
+        // to the top, like native re-tap. Previously this only
+        // popped a pushed stack and did nothing at the root, so
+        // a scrolled root page never went back up. Same route
+        // as the v1.35 explore swipe-up-top: pushed stack pops
+        // to root first, otherwise animate the main scroll view
+        // to -adjustedContentInset.top.
         UIViewController *vc = tabs.selectedViewController;
-        if ([vc isKindOfClass:[UINavigationController class]]) {
-            [(UINavigationController *)vc popToRootViewControllerAnimated:YES];
+        UINavigationController *nav =
+            [vc isKindOfClass:[UINavigationController class]]
+                ? (UINavigationController *)vc
+                : vc.navigationController;
+        if (nav && nav.viewControllers.count > 1) {
+            [self diagLog:@"FG safari reselect-top pop-to-root sel=%ld depth=%ld",
+                (long)index, (long)nav.viewControllers.count];
+            [nav popToRootViewControllerAnimated:YES];
+        } else {
+            UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+            if (!scroll) {
+                [self diagLog:@"FG safari reselect-top no-scroll sel=%ld",
+                    (long)index];
+            } else {
+                CGFloat topOffset = -scroll.adjustedContentInset.top;
+                [self diagLog:@"FG safari reselect-top sel=%ld fromOffY=%.0f topOffY=%.0f insetTop=%.0f",
+                    (long)index, scroll.contentOffset.y, topOffset,
+                    scroll.adjustedContentInset.top];
+                [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,
+                                                      topOffset)
+                                animated:YES];
+            }
         }
     } else {
         tabs.selectedIndex = index;
