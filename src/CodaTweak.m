@@ -2865,7 +2865,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.36";
+    self.title = @"CodaTweak v1.35";
     return self;
 }
 
@@ -7627,7 +7627,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     if (tabs.selectedIndex == index) {
-        // v1.36 test (user 2026-12-16): Safari side buttons
+        // v1.35 (user 2026-12-16): Safari side buttons
         // (推荐/音乐库) re-tapped on their own page must return
         // to the top, like native re-tap. Previously this only
         // popped a pushed stack and did nothing at the root, so
