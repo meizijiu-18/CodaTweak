@@ -953,6 +953,8 @@ static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabl
 // Old bool key migrated: ON -> 1 (首次进入).
 static NSString * const kAutoPlayModeDefaultsKey = @"CodaTweakAutoPlayMode";
 static NSString * const kAutoPlayOnLaunchDefaultsKey = @"CodaTweakAutoPlayOnLaunchEnabled";
+// v1.35 test: 探索页已在顶部时点底部探索弹出搜索输入, default OFF.
+static NSString * const kExploreTopSearchDefaultsKey = @"CodaTweakExploreTopSearchEnabled";
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -2214,6 +2216,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) NSInteger autoPlayMode;
 @property (nonatomic, assign) NSInteger autoPlayEntryID;
 @property (nonatomic, assign) NSInteger autoPlayAttempts;
+// v1.35 test: default OFF.
+@property (nonatomic, assign) BOOL exploreTopSearchEnabled;
 @property (nonatomic, copy) NSString *cachedSongTitle;
 @property (nonatomic, copy) NSString *cachedSongArtist;
 @property (nonatomic, copy) NSString *cachedSongAlbum;
@@ -2724,6 +2728,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)setDiagLogEnabled:(BOOL)enabled;
 - (void)setBarLyricsEnabled:(BOOL)enabled;
 - (void)setAutoPlayMode:(NSInteger)mode;
+- (void)setExploreTopSearchEnabled:(BOOL)enabled;
+- (BOOL)focusExploreSearchField:(NSString *)source;
 - (void)scheduleAutoPlayForEntry:(NSString *)reason;
 - (void)handlePlayPauseTapWithSource:(NSString *)source;
 - (void)noteNowPlayingInfoWrite:(NSDictionary *)info;
@@ -2961,7 +2967,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
-    if (section == 1) return 2; // 底栏歌词显示 + 自动播放 selection, own section below style caption
+    if (section == 1) return 3; // 底栏歌词显示 + 自动播放 + 顶部点探索搜索
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
@@ -3078,6 +3084,29 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return cell;
     }
     if (indexPath.section == 1) {
+        if (indexPath.row == 2) {
+            // v1.35 test: 顶部点探索搜索 (default OFF).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaExploreSearchSwitchCell"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                      reuseIdentifier:@"CodaExploreSearchSwitchCell"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"顶部点探索搜索";
+            cell.detailTextLabel.text = @"探索页已在顶部时，点击底部探索弹出搜索输入";
+            cell.detailTextLabel.numberOfLines = 0;
+            cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+                sw = [[UISwitch alloc] init];
+                cell.accessoryView = sw;
+            }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(exploreTopSearchSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+            sw.on = [[CodaTweakManager sharedManager] exploreTopSearchEnabled];
+            return cell;
+        }
         if (indexPath.row == 1) {
             // Test (autoplay mode): selection row -> push list
             // 关闭 / 首次进入自动播放 / 每次打开自动播放.
@@ -3143,6 +3172,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) return 70;
     if (indexPath.section == 1 && indexPath.row == 0) return 88; // title + subtitle
+    if (indexPath.section == 1 && indexPath.row == 2) return 88; // title + subtitle
     if (indexPath.section == 2 && indexPath.row == 0 &&
         [[CodaTweakManager sharedManager] diagLogEnabled])
         return UITableViewAutomaticDimension;
@@ -3491,6 +3521,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[CodaTweakManager sharedManager] setBarLyricsEnabled:sender.isOn];
 }
 
+/// v1.35 test: 顶部点探索搜索 switch (default OFF).
+- (void)exploreTopSearchSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setExploreTopSearchEnabled:sender.isOn];
+}
+
 #pragma mark - Style change
 
 - (void)segmentedControlChanged:(UISegmentedControl *)sender {
@@ -3554,6 +3589,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             id oldAutoPlay = [[NSUserDefaults standardUserDefaults] objectForKey:kAutoPlayOnLaunchDefaultsKey];
             manager.autoPlayMode = (oldAutoPlay && [oldAutoPlay boolValue]) ? 1 : 0;
         }
+        // v1.35 test: default OFF.
+        id exploreSearch = [[NSUserDefaults standardUserDefaults] objectForKey:kExploreTopSearchDefaultsKey];
+        manager.exploreTopSearchEnabled = exploreSearch ? [exploreSearch boolValue] : NO;
         manager.lastInfoElapsed = -1;
         manager.realPlaybackAnchorElapsed = -1;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
@@ -4093,6 +4131,63 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                forKey:kAutoPlayModeDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self diagLog:@"FG autoplay-mode %ld", (long)_autoPlayMode];
+}
+
+/// v1.35 test: persist 顶部点探索搜索 (default OFF).
+- (void)setExploreTopSearchEnabled:(BOOL)enabled {
+    _exploreTopSearchEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kExploreTopSearchDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG explore-top-search %@", enabled ? @"on" : @"off"];
+}
+
+/// v1.35 test: focus the Explore page search input. SwiftUI
+/// search fields surface as a UISearchBar or a UITextField
+/// (placeholder usually contains 搜索); search the selected
+/// tab's view tree for the first visible, enabled one and make
+/// it first responder so the keyboard/search input pops up.
+/// Logs what was found (or the counts when nothing was) so a
+/// device log can prove which surface Coda uses.
+- (BOOL)focusExploreSearchField:(NSString *)source {
+    UITabBarController *tabs = self.tabBarController;
+    UIView *root = tabs.selectedViewController.view;
+    if (!root) {
+        [self diagLog:@"FG explore-search no-root source=%@", source ?: @"-"];
+        return NO;
+    }
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    UISearchBar *searchBar = nil;
+    UITextField *searchField = nil;
+    NSInteger fields = 0, bars = 0;
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v.hidden && v.alpha > 0.01) {
+            if ([v isKindOfClass:[UISearchBar class]]) {
+                bars++;
+                if (!searchBar) searchBar = (UISearchBar *)v;
+            } else if ([v isKindOfClass:[UITextField class]]) {
+                UITextField *tf = (UITextField *)v;
+                fields++;
+                if (!searchField && tf.enabled &&
+                    ([tf.placeholder containsString:@"搜索"] ||
+                     [NSStringFromClass([tf class]) containsString:@"Search"]))
+                    searchField = tf;
+            }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    UIView *target = searchBar ?: searchField;
+    if (!target) {
+        [self diagLog:@"FG explore-search no-field source=%@ bars=%ld fields=%ld",
+            source ?: @"-", (long)bars, (long)fields];
+        return NO;
+    }
+    BOOL ok = [target becomeFirstResponder];
+    [self diagLog:@"FG explore-search focus source=%@ class=%@ ok=%d bars=%ld fields=%ld",
+        source ?: @"-", NSStringFromClass([target class]), (int)ok,
+        (long)bars, (long)fields];
+    return ok;
 }
 
 /// Test (autoplay mode): one fire per entry. Launch fires for
@@ -7473,6 +7568,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             return;
         }
         CGFloat topOffset = -scroll.adjustedContentInset.top;
+        if (self.exploreTopSearchEnabled &&
+            scroll.contentOffset.y <= topOffset + 1) {
+            // Already at the top: pop the search input instead.
+            [self diagLog:@"FG safari swipe-up-top at-top search=1 offY=%.0f",
+                scroll.contentOffset.y];
+            [self focusExploreSearchField:@"safari-swipe-up"];
+            return;
+        }
         [self diagLog:@"FG safari swipe-up-top fromOffY=%.0f topOffY=%.0f insetTop=%.0f",
             scroll.contentOffset.y, topOffset,
             scroll.adjustedContentInset.top];
@@ -13740,6 +13843,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         }
         CGFloat topOffset = -scroll.adjustedContentInset.top;
         CGFloat fromOffset = scroll.contentOffset.y;
+        if (index == 1 && self.exploreTopSearchEnabled &&
+            fromOffset <= topOffset + 1) {
+            // v1.35 test: already at Explore top — pop search.
+            [self diagLog:@"FG DRAWN reselect-top at-top search=1 offY=%.0f",
+                fromOffset];
+            [self focusExploreSearchField:@"drawn-tab"];
+            return;
+        }
         self.drawnLastSelected = index;
         self.drawnScrollView = scroll;
         self.drawnAnchorOffset = topOffset;
