@@ -10964,9 +10964,9 @@ static void collectAccessibleElementsInView(UIView *view,
     cover.translatesAutoresizingMaskIntoConstraints = NO;
     cover.contentMode = UIViewContentModeScaleAspectFill;
     cover.clipsToBounds = YES;
-    // v1.36 test (user 2026-12-16): expanded player cover is
-    // larger; collapsed pill (and Safari capsule) keep 30pt.
-    cover.layer.cornerRadius = withPrevNext ? 11 : 10;
+    // v1.36 test (user 2026-12-16): scroll-collapse cover
+    // (expanded and collapsed) is larger; Safari keeps 30pt.
+    cover.layer.cornerRadius = 11;
     cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
     [content addSubview:cover];
@@ -11068,8 +11068,8 @@ static void collectAccessibleElementsInView(UIView *view,
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
         [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
         [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-        [cover.widthAnchor constraintEqualToConstant:withPrevNext ? 36 : kCoverSize],
-        [cover.heightAnchor constraintEqualToConstant:withPrevNext ? 36 : kCoverSize],
+        [cover.widthAnchor constraintEqualToConstant:36],
+        [cover.heightAnchor constraintEqualToConstant:36],
         [texts.leadingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:8],
         [texts.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
         [play.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
