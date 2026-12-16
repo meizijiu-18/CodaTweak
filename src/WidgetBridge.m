@@ -61,4 +61,12 @@ __attribute__((constructor)) static void initBridge(void){
  if(a&&b) method_exchangeImplementations(a,b);
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
+ // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
+ [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t){
+   NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
+   NSString *key=[NSString stringWithFormat:@"%@|%@|%.0f",info[MPMediaItemPropertyTitle]?:@"",info[MPMediaItemPropertyArtist]?:@"",[info[MPMediaItemPropertyPlaybackDuration] doubleValue]];
+   BOOL playing=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]>0.01;
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+   if(![key isEqualToString:lastKey] || playing!=[d boolForKey:@"playing"]) writeInfo(info,NO);
+ }];
 }
