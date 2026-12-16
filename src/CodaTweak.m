@@ -2865,7 +2865,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.35";
+    self.title = @"CodaTweak v1.36";
     return self;
 }
 
@@ -6029,7 +6029,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     cover.translatesAutoresizingMaskIntoConstraints = NO;
     cover.contentMode = UIViewContentModeScaleAspectFill;
     cover.clipsToBounds = YES;
-    cover.layer.cornerRadius = 6;
+    cover.layer.cornerRadius = 10;
+    cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
     self.coverView = cover;
     [content addSubview:cover];
@@ -6075,7 +6076,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [content addSubview:playPause];
 
     [NSLayoutConstraint activateConstraints:@[
-        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
         [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
         [cover.widthAnchor constraintEqualToConstant:kCoverSize],
         [cover.heightAnchor constraintEqualToConstant:kCoverSize],
@@ -10963,7 +10964,8 @@ static void collectAccessibleElementsInView(UIView *view,
     cover.translatesAutoresizingMaskIntoConstraints = NO;
     cover.contentMode = UIViewContentModeScaleAspectFill;
     cover.clipsToBounds = YES;
-    cover.layer.cornerRadius = 6;
+    cover.layer.cornerRadius = 10;
+    cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
     [content addSubview:cover];
     *outCover = cover;
@@ -11062,7 +11064,7 @@ static void collectAccessibleElementsInView(UIView *view,
     if (outNext) *outNext = next;
 
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
-        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
         [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
         [cover.widthAnchor constraintEqualToConstant:kCoverSize],
         [cover.heightAnchor constraintEqualToConstant:kCoverSize],
