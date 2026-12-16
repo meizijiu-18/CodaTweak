@@ -1,12 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <MediaPlayer/MediaPlayer.h>
-#import <WidgetKit/WidgetKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 static NSString *const G=@"group.a4cb01159be1f588.1";
 static double lastCommand=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
-static void reloadW(void){ if(@available(iOS 14,*)) [WidgetCenter.sharedCenter reloadTimelinesOfKind:@"CodaPlayerWidget"]; }
+static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); id center=[c performSelector:@selector(sharedCenter)]; [center performSelector:@selector(reloadTimelinesOfKind:) withObject:@"CodaPlayerWidget"]; }
 static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(!info) return;
  NSString *title=info[MPMediaItemPropertyTitle]?:@""; NSString *artist=info[MPMediaItemPropertyArtist]?:@"";
