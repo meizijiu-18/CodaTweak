@@ -3084,7 +3084,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                   reuseIdentifier:@"CodaLyricsSwitchCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.text = @"底栏歌词显示";
-        cell.detailTextLabel.text = @"打开后只有滚动收缩和 Safari 风格才能显示歌词";
+        cell.detailTextLabel.text = @"只有滚动收缩和 Safari 风格才能显示歌词";
         cell.detailTextLabel.numberOfLines = 0;
         cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
