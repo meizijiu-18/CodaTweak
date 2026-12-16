@@ -67,7 +67,7 @@ __attribute__((constructor)) static void initBridge(void){
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
- [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t){
+ [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
    NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
    NSString *key=[NSString stringWithFormat:@"%@|%@|%.0f",info[MPMediaItemPropertyTitle]?:@"",info[MPMediaItemPropertyArtist]?:@"",[info[MPMediaItemPropertyPlaybackDuration] doubleValue]];
@@ -75,6 +75,6 @@ __attribute__((constructor)) static void initBridge(void){
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
    double el=[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
    double stored=[d doubleForKey:@"elapsed"]+(playing?MAX(0,[NSDate date].timeIntervalSince1970-[d doubleForKey:@"stamp"]):0);
-   if(![key isEqualToString:lastKey] || playing!=[d boolForKey:@"playing"] || fabs(el-stored)>4) writeInfo(info,NO);
+   if(![key isEqualToString:lastKey] || playing!=[d boolForKey:@"playing"] || fabs(el-stored)>1) writeInfo(info,NO);
  }];
 }
