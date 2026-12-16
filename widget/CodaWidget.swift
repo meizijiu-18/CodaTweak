@@ -46,7 +46,7 @@ struct WidgetView:View{
    ZStack{
     Color.black
     if let img=entry.cover{
-     if entry.playing && family==.systemMedium{
+     if entry.playing && family == .systemMedium{
       HStack(spacing:14){
        Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).rotationEffect(.degrees(entry.elapsed*30))
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
