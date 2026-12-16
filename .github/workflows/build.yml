@@ -45,7 +45,7 @@ jobs:
             SYMROOT="$PWD/build-widget" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            build
+            build 2>&1 | tee xcodebuild.log; test ${PIPESTATUS[0]} -eq 0 || { grep -E 'error:' xcodebuild.log | head -20 | while read l; do echo "::error::$l"; done; exit 1; }
           cp -R build-widget/Release-iphoneos/CodaWidget.appex CodaWidget.appex
           file CodaWidget.appex/CodaWidget
           plutil -p CodaWidget.appex/Info.plist
