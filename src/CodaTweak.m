@@ -1954,7 +1954,9 @@ static NSString *CodaShortClassName(Class cls) {
 /// v1.34 (user direction 2026-12-16): no ping-pong marquee — like the
 /// lock-screen player, long text scrolls continuously in one
 /// direction, a second copy following after a gap so the loop wraps
-/// seamlessly with no pause, no scroll-back and no jump/reset.
+/// seamlessly with no scroll-back and no jump/reset. Each cycle
+/// pauses at the start (text at rest, beginning visible) before
+/// scrolling again (user direction 2026-12-16).
 /// Never scrolls with Reduce Motion on.
 @interface CodaMarqueeLabel : UIView
 
@@ -1970,6 +1972,8 @@ static NSString *CodaShortClassName(Class cls) {
 /// Gap between the end of the text and its repeating copy, so the
 /// wrap reads as one continuous lock-screen-style scroll.
 static const CGFloat kScrollRepeatGap = 40.0;
+/// Pause at the start of each scroll cycle, text at rest.
+static const NSTimeInterval kScrollStartPause = 1.8;
 
 @implementation CodaMarqueeLabel {
     UIView *_scrollContent;
@@ -2072,14 +2076,19 @@ static const CGFloat kScrollRepeatGap = 40.0;
     _scrollDistance = [self textWidth] + kScrollRepeatGap;
     _label2.hidden = NO;
     [self setNeedsLayout];
-    // One direction, constant speed, repeating: when the first copy
-    // has scrolled exactly one text+gap width, the second copy sits
-    // where the first started, so the repeat is invisible.
-    CABasicAnimation *scroll =
-        [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
-    scroll.fromValue = @0;
-    scroll.toValue = @(-_scrollDistance);
-    scroll.duration = _scrollDistance / kMarqueeSpeed;
+    // One direction, constant speed, repeating, with a pause at the
+    // start of each cycle: hold at 0, then scroll one text+gap
+    // width, at which point the second copy sits where the first
+    // started, so the repeat lands back on the pause invisibly.
+    NSTimeInterval scrollDuration = _scrollDistance / kMarqueeSpeed;
+    NSTimeInterval cycleDuration = kScrollStartPause + scrollDuration;
+    CAKeyframeAnimation *scroll =
+        [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
+    scroll.values = @[@0, @0, @(-_scrollDistance)];
+    scroll.keyTimes = @[@0,
+                        @(kScrollStartPause / cycleDuration),
+                        @1];
+    scroll.duration = cycleDuration;
     scroll.repeatCount = HUGE_VALF;
     scroll.timingFunction =
         [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
