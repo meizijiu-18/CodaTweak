@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleDisplayName</key><string>Coda 播放器</string>
 <key>CFBundleExecutable</key><string>CodaWidget</string>
-<key>CFBundleIdentifier</key><string>wow.caicai.coda.widget</string>
+<key>CFBundleIdentifier</key><string>app.jasper5922.grapefruit6605.widget</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleName</key><string>CodaWidget</string>
 <key>CFBundlePackageType</key><string>XPC!</string>
