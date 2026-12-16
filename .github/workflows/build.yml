@@ -8,17 +8,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build bridge dylib
         run: |
+          set -x
           xcodebuild -version
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -parse-as-library \
             -emit-object -o WidgetReload.o bridge/WidgetReload.swift
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 \
             -c -o CodaWidgetBridge.o bridge/CodaWidgetBridge.m
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -dynamiclib \
-            -install_name @executable_path/Frameworks/CodaWidgetBridge.dylib \
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -emit-library \
             -o CodaWidgetBridge.dylib CodaWidgetBridge.o WidgetReload.o \
-            -framework UIKit -framework Foundation -framework MediaPlayer -framework WidgetKit \
-            -L "$SDK/usr/lib/swift" -lswiftCore -Wl,-rpath,/usr/lib/swift
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaWidgetBridge.dylib \
+            -Xlinker -framework -Xlinker UIKit -Xlinker -framework -Xlinker Foundation \
+            -Xlinker -framework -Xlinker MediaPlayer -Xlinker -framework -Xlinker WidgetKit
           file CodaWidgetBridge.dylib; otool -L CodaWidgetBridge.dylib
           strings CodaWidgetBridge.dylib | grep -F 'group.a4cb01159be1f588.1'
           strings CodaWidgetBridge.dylib | grep -F 'coda.widget.toggle'
