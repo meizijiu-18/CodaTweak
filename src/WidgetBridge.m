@@ -5,7 +5,7 @@
 #import <dlfcn.h>
 static NSString *const G=@"group.a4cb01159be1f588.1";
 static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
-static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); id center=[c performSelector:@selector(sharedCenter)]; [center performSelector:@selector(reloadTimelinesOfKind:) withObject:@"CodaPlayerWidget"]; }
+static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); id center=[c performSelector:@selector(sharedCenter)]; [center performSelector:@selector(reloadAllTimelines)]; }
 static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(!info) return;
  NSString *title=info[MPMediaItemPropertyTitle]?:@""; NSString *artist=info[MPMediaItemPropertyArtist]?:@"";
@@ -68,6 +68,8 @@ __attribute__((constructor)) static void initBridge(void){
    NSString *key=[NSString stringWithFormat:@"%@|%@|%.0f",info[MPMediaItemPropertyTitle]?:@"",info[MPMediaItemPropertyArtist]?:@"",[info[MPMediaItemPropertyPlaybackDuration] doubleValue]];
    BOOL playing=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]>0.01;
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
-   if(![key isEqualToString:lastKey] || playing!=[d boolForKey:@"playing"]) writeInfo(info,NO);
+   double el=[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
+   double stored=[d doubleForKey:@"elapsed"]+(playing?MAX(0,[NSDate date].timeIntervalSince1970-[d doubleForKey:@"stamp"]):0);
+   if(![key isEqualToString:lastKey] || playing!=[d boolForKey:@"playing"] || fabs(el-stored)>4) writeInfo(info,NO);
  }];
 }
