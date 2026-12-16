@@ -4373,7 +4373,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     if (now - lastPublish < 0.9) return;
     lastPublish = now;
-    NSString *group = @"group.wow.caicai.coda.widget";
+    NSString *group = @"group.a4cb01159be1f588.1";
     NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:group];
     if (!defaults) { [self diagLog:@"FG widget no-app-group"]; return; }
     NSString *title = self.cachedSongTitle ?: info[MPMediaItemPropertyTitle];
