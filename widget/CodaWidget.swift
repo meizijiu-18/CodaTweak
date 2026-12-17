@@ -150,7 +150,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=0;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
+struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var disc:UIImage?=nil;var tapLink:Bool=false;var bgMode:Int=0;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
 struct Provider:TimelineProvider{
  func loadCover(_ name:String?)->UIImage?{
   guard let name=name,!name.isEmpty,
@@ -161,6 +161,30 @@ struct Provider:TimelineProvider{
    return UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
   }
   return raw
+ }
+
+ // v2.0 spin-smooth test: pre-render ONE circular disc bitmap with the
+ // centre hole baked in, so the render server rotates a single flat
+ // layer. Before, rotation composited the morph cover underneath +
+ // circle-clipped cover + stroke overlay + centre-hole overlays, and
+ // the owner saw steppy frame drops. 300px still > disc display size.
+ func makeDisc(_ cover:UIImage?)->UIImage?{
+  guard let cover=cover else{ return nil }
+  let side:CGFloat=300
+  let fmt=UIGraphicsImageRendererFormat(); fmt.scale=1; fmt.opaque=false
+  return UIGraphicsImageRenderer(size:CGSize(width:side,height:side),format:fmt).image{ctx in
+   let rect=CGRect(x:0,y:0,width:side,height:side)
+   ctx.cgContext.addEllipse(in:rect); ctx.cgContext.clip()
+   let iw=cover.size.width*cover.scale, ih=cover.size.height*cover.scale
+   let sc=max(side/iw,side/ih)
+   cover.draw(in:CGRect(x:(side-iw*sc)/2,y:(side-ih*sc)/2,width:iw*sc,height:ih*sc))
+   ctx.cgContext.setFillColor(UIColor.black.withAlphaComponent(0.35).cgColor)
+   let hole=side*0.17
+   ctx.cgContext.fillEllipse(in:CGRect(x:(side-hole)/2,y:(side-hole)/2,width:hole,height:hole))
+   ctx.cgContext.setFillColor(UIColor.white.cgColor)
+   let dot=side*0.06
+   ctx.cgContext.fillEllipse(in:CGRect(x:(side-dot)/2,y:(side-dot)/2,width:dot,height:dot))
+  }
  }
  // bridge18: predicted next track written by the bridge (next* keys).
  // Only trusted when it was predicted for the song now playing
@@ -173,10 +197,11 @@ struct Provider:TimelineProvider{
   let forDur=d?.double(forKey:"nextForDuration") ?? 0
   if !forTitle.isEmpty && forTitle != current.title{ return nil }
   if forDur>0 && current.duration>0 && abs(forDur-current.duration)>2{ return nil }
+  let nc=loadCover(d?.string(forKey:"nextCoverName"))
   return Entry(date:date,title:title,artist:d?.string(forKey:"nextArtist") ?? "",
                album:d?.string(forKey:"nextAlbum") ?? "",elapsed:0,
                duration:d?.double(forKey:"nextDuration") ?? 0,playing:true,
-               cover:loadCover(d?.string(forKey:"nextCoverName")),tapLink:false,bgMode:current.bgMode)
+               cover:nc,disc:makeDisc(nc),tapLink:false,bgMode:current.bgMode)
  }
  func load(_ date:Date)->Entry{
   let d=UserDefaults(suiteName:groupID)
@@ -206,7 +231,7 @@ struct Provider:TimelineProvider{
      let first=t.split(separator:" ").first,let hb=Double(first){ hbAge=date.timeIntervalSince1970-hb }
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
   let plog="\(playing)|\(tapLink)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
-  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:d?.integer(forKey:"widgetBackgroundMode") ?? 0)
+  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,disc:makeDisc(img),tapLink:tapLink,bgMode:d?.integer(forKey:"widgetBackgroundMode") ?? 0)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
@@ -238,7 +263,7 @@ struct Provider:TimelineProvider{
    }
    let renewIn=endIn+2
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
-   let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode)
+   let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,disc:e.disc,tapLink:false,bgMode:e.bgMode)
    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
    completion(Timeline(entries:[e,endEntry],policy:.after(now.addingTimeInterval(renewIn))))
   }else if e.playing{
@@ -250,7 +275,7 @@ struct Provider:TimelineProvider{
    // form so a later tap opens Coda without needing a provider wake.
    var linkEntry=e; linkEntry.tapLink=true
    let linkDate=now.addingTimeInterval(8)
-   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true,bgMode:e.bgMode)
+   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,disc:e.disc,tapLink:true,bgMode:e.bgMode)
    wlog("provider timeline entries=2 playing=false tapMode=paused-direct-play->paused-link-open in=8 title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
    completion(Timeline(entries:[e,linkEntry],policy:.after(now.addingTimeInterval(3600))))
   }else{
@@ -341,17 +366,22 @@ struct WidgetView:View{
        .scaleEffect(playing ? (h*0.92)/(w+4) : 1.0)
        .offset(x:playing ? (14+h*0.46)-w/2 : 0,y:0)
        .animation(morph,value:playing)
+       // spin-smooth: once morph lands, drop the under-layer so only
+       // the single disc bitmap composites while rotating.
+       .opacity(playing ? 0 : 1)
+       .animation(playing ? .linear(duration:0.01).delay(0.7) : .linear(duration:0.01),value:playing)
      }else{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h)
        .clipShape(RoundedRectangle(cornerRadius:playing ? min(w,h)/2 : 0,style:.continuous))
        .scaleEffect(playing ? discScale : 1.0)
        .offset(x:playing ? discDX : 0,y:playing ? discDY : 0)
        .animation(morph,value:playing)
+       .opacity(playing ? 0 : 1)
+       .animation(playing ? .linear(duration:0.01).delay(0.7) : .linear(duration:0.01),value:playing)
      }
      if medium{
       HStack(spacing:14){
-       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:12)
-        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
+       Image(uiImage:entry.disc ?? img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clockHandSpin(period:12)
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
        VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
@@ -365,10 +395,8 @@ struct WidgetView:View{
        Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else{
-      Image(uiImage:img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
+      Image(uiImage:entry.disc ?? img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5)
        .clockHandSpin(period:12)
-       .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
-       .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:-w*0.16)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
