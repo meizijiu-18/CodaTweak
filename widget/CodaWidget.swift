@@ -1,7 +1,19 @@
 import WidgetKit
 import SwiftUI
 import AppIntents
-let groupID="group.a4cb01159be1f588.1"
+
+import Security
+// Other-certificate fix: resolve App Group from own entitlements
+// (prefer hardcoded owner group when entitled, else first group.*).
+func resolvedGroupID(_ fallback:String)->String{
+ guard let task=SecTaskCreateFromSelf(nil),
+       let val=SecTaskCopyValueForEntitlement(task,"com.apple.security.application-groups" as CFString,nil)
+ else{ return fallback }
+ let groups=val.takeRetainedValue() as? [String] ?? []
+ if groups.contains(fallback){ return fallback }
+ return groups.first(where:{$0.hasPrefix("group.")}) ?? fallback
+}
+let groupID=resolvedGroupID("group.a4cb01159be1f588.1")
 var lastProviderLog=""
 func wlog(_ msg:String){ guard UserDefaults(suiteName:groupID)?.bool(forKey:"widgetLogEnabled")==true else{return}; if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){ let line="\(Date().timeIntervalSince1970) widget \(msg)\n"; let u=dir.appendingPathComponent("bridge-log.txt"); if let h=try? FileHandle(forWritingTo:u){ h.seekToEndOfFile(); h.write(line.data(using:.utf8)!); try? h.close() } else { try? line.write(to:u,atomically:true,encoding:.utf8) } } }
 
@@ -181,7 +193,7 @@ struct Provider:TimelineProvider{
      let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8),
      let first=t.split(separator:" ").first,let hb=Double(first){ hbAge=date.timeIntervalSince1970-hb }
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
-  let plog="\(playing)|\(tapLink)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970))") }
+  let plog="\(playing)|\(tapLink)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:d?.integer(forKey:"widgetBackgroundMode") ?? 0)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
@@ -354,7 +366,16 @@ struct WidgetView:View{
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.4).delay(0.25) : .easeIn(duration:0.3),value:playing)
      }
-    }else{Image(systemName:"music.note").font(.system(size:44)).foregroundColor(.gray)}
+    }else{
+     // No cover (no artwork, or cover file unreadable): still show
+     // song text/time. Bare note hid the title entirely (iOS 26
+     // report: white widget, note only, tap opens Coda).
+     if medium{
+      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92);VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)};Spacer()}.padding(.horizontal,14).frame(width:w,height:h)
+     }else{
+      VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray);Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.horizontal,10).frame(width:w,height:h)
+     }
+    }
     if #available(iOS 17.0,*){
      // bridge26 state-separated tap, full area both states (no layout
      // or animation change): playing -> pause intent in place;
