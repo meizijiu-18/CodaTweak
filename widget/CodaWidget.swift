@@ -366,7 +366,13 @@ struct WidgetView:View{
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
-       .clockHandSpin(period:12)
+       // Speed-only test on formal v2.0: small disc diameter is
+       // 1.5w vs medium 0.92h (about 1.63x at equal widget height),
+       // so at the same 12s period its edge steps about 1.63x as
+       // far per frame and reads as frame drops. 20s/rev brings the
+       // small edge step in line with medium. Medium stays 12s.
+       // Nothing else changes: morph, layering, layout, tap, bg.
+       .clockHandSpin(period:20)
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:-w*0.16)
