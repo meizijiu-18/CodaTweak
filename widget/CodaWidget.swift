@@ -81,6 +81,32 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 }
 struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
 struct Provider:TimelineProvider{
+ func loadCover(_ name:String?)->UIImage?{
+  guard let name=name,!name.isEmpty,
+        let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),
+        let data=try? Data(contentsOf:url),let raw=UIImage(data:data) else{ return nil }
+  let maxPx:CGFloat=360; let px=max(raw.size.width,raw.size.height)*raw.scale
+  if px>maxPx{ let sc=maxPx/px; let sz=CGSize(width:raw.size.width*sc,height:raw.size.height*sc)
+   return UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
+  }
+  return raw
+ }
+ // bridge18: predicted next track written by the bridge (next* keys).
+ // Only trusted when it was predicted for the song now playing
+ // (nextForTitle/nextForDuration match), so a stale prediction from a
+ // previous song/session can never pre-schedule the wrong frame.
+ func loadNext(_ date:Date,current:Entry)->Entry?{
+  let d=UserDefaults(suiteName:groupID)
+  guard let title=d?.string(forKey:"nextTitle"),!title.isEmpty else{ return nil }
+  let forTitle=d?.string(forKey:"nextForTitle") ?? ""
+  let forDur=d?.double(forKey:"nextForDuration") ?? 0
+  if !forTitle.isEmpty && forTitle != current.title{ return nil }
+  if forDur>0 && current.duration>0 && abs(forDur-current.duration)>2{ return nil }
+  return Entry(date:date,title:title,artist:d?.string(forKey:"nextArtist") ?? "",
+               album:d?.string(forKey:"nextAlbum") ?? "",elapsed:0,
+               duration:d?.double(forKey:"nextDuration") ?? 0,playing:true,
+               cover:loadCover(d?.string(forKey:"nextCoverName")))
+ }
  func load(_ date:Date)->Entry{
   let d=UserDefaults(suiteName:groupID)
   let playing=d?.bool(forKey:"playing") ?? false
@@ -116,10 +142,24 @@ struct Provider:TimelineProvider{
   let d=UserDefaults(suiteName:groupID)
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
+   // bridge18: if the bridge predicted the next track, pre-schedule its
+   // frame at this song's end (playing, elapsed 0, its own cover/timer)
+   // so the widget switches by itself even if the provider is never
+   // woken in the background. This only takes effect if the provider
+   // was woken at least once before the song ends (home return / tap /
+   // foreground refresh). Policy renews after the next song ends (+2s),
+   // or at this song's end +2s when the next duration is unknown.
+   if endIn>0,let next=loadNext(now.addingTimeInterval(endIn),current:e){
+    let renewIn=endIn+(next.duration>0 ? next.duration+2 : 2)
+    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
+    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterNextEnd renewIn=\(renewIn) endIn=\(endIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
+    completion(Timeline(entries:[e,next],policy:.after(now.addingTimeInterval(renewIn))))
+    return
+   }
    let renewIn=endIn+2
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover)
-   wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd family=\(context.family)")
+   wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
    completion(Timeline(entries:[e,endEntry],policy:.after(now.addingTimeInterval(renewIn))))
   }else if e.playing{
    d?.set(now.timeIntervalSince1970+3600,forKey:"nextPolicyStamp"); d?.synchronize()
