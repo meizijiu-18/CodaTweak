@@ -42,7 +42,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   let t0=Date().timeIntervalSince1970
   func el()->String{String(format:"%.3f",Date().timeIntervalSince1970-t0)}
   let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)
-  var hbAge=-1.0; var hbState="none"
+  var hbAge = -1.0; var hbState="none"
   if let dir=dir,let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8){
    let parts=t.split(separator:" "); if parts.count>=2{ hbAge=t0-(Double(parts[0]) ?? t0); hbState=String(parts[1]) }
   }
