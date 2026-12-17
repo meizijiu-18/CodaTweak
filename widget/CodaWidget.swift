@@ -35,10 +35,10 @@ func applyMod<V:View,M:ViewModifier>(_ view:V,modifier:M)->some View{view.modifi
 extension View{
  func clockHandSpin(period:Double)->some View{applyClockHand(self,period:period)}
 }
-struct TogglePlayIntent:AudioPlaybackIntent,ForegroundContinuableIntent{
+struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
- func perform()async throws->some IntentResult{
+ func perform()async throws->some IntentResult & OpensIntent{
   let d=UserDefaults(suiteName:groupID)
   let cur=d?.bool(forKey:"playing") ?? false
   let desired = !cur
@@ -63,10 +63,13 @@ struct TogglePlayIntent:AudioPlaybackIntent,ForegroundContinuableIntent{
    try? await Task.sleep(nanoseconds:100_000_000)
   }
   wlog("intent ack acked=\(acked) stamp=\(stamp) openApp=\(!acked)")
-  if !acked{
-   throw needsToContinueInForegroundError("Coda 未响应，打开 Coda"){}
+  // ForegroundContinuableIntent is unavailable in app extensions
+  // (CI-proven). Open Coda via its URL scheme (added to app Info.plist
+  // in the IPA) through OpenURLIntent when bridge did not ack.
+  if #available(iOS 18.0,*){
+   return .result(opensIntent: acked ? nil : OpenURLIntent(URL(string:"coda-widget://open")!))
   }
-  return .result()
+  return .result(opensIntent: nil)
  }
 }
 struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
