@@ -122,6 +122,14 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  [btn setTitle:@"已复制小组件日志" forState:UIControlStateNormal];
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [btn setTitle:@"复制小组件日志" forState:UIControlStateNormal]; });
 }
+- (void)cwbClearBridgeLog:(UIButton *)btn{
+ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+ NSURL *u=dir?[dir URLByAppendingPathComponent:@"bridge-log.txt"]:nil;
+ if(u) [[NSFileManager defaultManager] removeItemAtURL:u error:nil];
+ blog(@"bridge log cleared");
+ [btn setTitle:@"已清空小组件日志" forState:UIControlStateNormal];
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [btn setTitle:@"清空小组件日志" forState:UIControlStateNormal]; });
+}
 @end
 static UIViewController *cwbFindSettingsVC(UIViewController *vc,int depth){
  if(!vc||depth>12) return nil;
@@ -138,6 +146,7 @@ static void cwbEnsureCopyLogButton(void){
   for(UIWindow *w in UIApplication.sharedApplication.windows){ found=cwbFindSettingsVC(w.rootViewController,0); if(found) break; }
   if(!found||!found.isViewLoaded||!found.view.window) return;
   UIButton *btn=[found.view viewWithTag:0xC0DA10];
+  UIButton *clr=[found.view viewWithTag:0xC0DA11];
   if(!btn){
    btn=[UIButton buttonWithType:UIButtonTypeSystem]; btn.tag=0xC0DA10;
    [btn setTitle:@"复制小组件日志" forState:UIControlStateNormal];
@@ -147,14 +156,27 @@ static void cwbEnsureCopyLogButton(void){
    btn.layer.cornerRadius=12; btn.translatesAutoresizingMaskIntoConstraints=NO;
    [btn addTarget:[CWBLogCopyTarget shared] action:@selector(cwbCopyBridgeLog:) forControlEvents:UIControlEventTouchUpInside];
    [found.view addSubview:btn];
+   clr=[UIButton buttonWithType:UIButtonTypeSystem]; clr.tag=0xC0DA11;
+   [clr setTitle:@"清空小组件日志" forState:UIControlStateNormal];
+   [clr setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+   clr.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+   clr.backgroundColor=[UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
+   clr.layer.cornerRadius=12; clr.translatesAutoresizingMaskIntoConstraints=NO;
+   [clr addTarget:[CWBLogCopyTarget shared] action:@selector(cwbClearBridgeLog:) forControlEvents:UIControlEventTouchUpInside];
+   [found.view addSubview:clr];
    [NSLayoutConstraint activateConstraints:@[
      [btn.leadingAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.leadingAnchor constant:20],
-     [btn.trailingAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.trailingAnchor constant:-20],
+     [btn.trailingAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.centerXAnchor constant:-6],
+     [clr.leadingAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.centerXAnchor constant:6],
+     [clr.trailingAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.trailingAnchor constant:-20],
      [btn.bottomAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.bottomAnchor constant:-12],
-     [btn.heightAnchor constraintEqualToConstant:44]]];
-   blog(@"copy-log button added to plugin settings");
+     [clr.bottomAnchor constraintEqualToAnchor:btn.bottomAnchor],
+     [btn.heightAnchor constraintEqualToConstant:44],
+     [clr.heightAnchor constraintEqualToConstant:44]]];
+   blog(@"copy/clear-log buttons added to plugin settings");
   }
   [found.view bringSubviewToFront:btn];
+  if(clr) [found.view bringSubviewToFront:clr];
  } @catch(id e){}
 }
 
