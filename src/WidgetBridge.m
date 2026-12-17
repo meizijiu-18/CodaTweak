@@ -25,7 +25,8 @@ static NSString *lastReloadSongKey=nil;
 static NSString *trueTitle=nil; static double prevElapsed=-1; static double prevDur=0;
 static NSString *fnvHash(NSData *data){ unsigned long long h=1469598103934665603ULL; const unsigned char *b=data.bytes; for(NSUInteger i=0;i<data.length;i++){h^=b[i]; h*=1099511628211ULL;} return [NSString stringWithFormat:@"%llx",h]; }
 extern void CWBReloadWidgetTimelines(void);
-static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
+static int reloadGen=0; static NSString *pendingReloadReason=nil;
+static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  // Public WidgetCenter first (bridge already links WidgetKit); private
  // WGWidgetCenter fallback. Verify selectors before calling: bridge5
  // crashed at launch calling reloadTimelinesOfKind: on WGWidgetCenter.
@@ -40,6 +41,19 @@ static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
   CWBReloadWidgetTimelines();
   blog([NSString stringWithFormat:@"reload sent reason=%@ via=swift-shim",reason]);
  } @catch(id e){ blog([NSString stringWithFormat:@"reload EXCEPTION reason=%@ %@",reason,e]); }
+}
+static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
+ // Coalesce: track change emits rate 1->0->1 and lyric->true title within
+ // ~1.3s; bridge10 sent 6 reloads in that window and system never loaded
+ // provider afterwards (throttled/ignored). Wait for stability, send ONE.
+ int gen=++reloadGen; pendingReloadReason=[reason copy];
+ blog([NSString stringWithFormat:@"reload coalesced scheduled gen=%d reason=%@ prevPlaying=%d newPlaying=%d app=%@ fireIn=1.2s %@",gen,reason,prevPlaying,newPlaying,appStateStr(),sharedStateStr()]);
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+   if(gen!=reloadGen){ blog([NSString stringWithFormat:@"reload coalesced superseded gen=%d latest=%d",gen,reloadGen]); return; }
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+   blog([NSString stringWithFormat:@"reload coalesced FIRE gen=%d reason=%@ app=%@ %@",gen,pendingReloadReason,appStateStr(),sharedStateStr()]);
+   reloadWNow(pendingReloadReason,prevPlaying,[d boolForKey:@"playing"]);
+ });
 }
 static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(!info) return;
