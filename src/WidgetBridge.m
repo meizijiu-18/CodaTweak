@@ -22,9 +22,12 @@ static NSString *appStateStr(void){ UIApplicationState st=[UIApplication sharedA
 static NSString *sharedStateStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G]; return [NSString stringWithFormat:@"sharedPlaying=%d sharedDesired=%d sharedStamp=%.3f sharedElapsed=%.2f",[d boolForKey:@"playing"],[d boolForKey:@"desiredPlaying"],[d doubleForKey:@"stamp"],[d doubleForKey:@"elapsed"]]; }
 static double lastLoggedRate=-999; static NSString *lastLoggedKey=nil;
 static NSString *lastReloadSongKey=nil;
-static NSString *trueTitle=nil; static NSString *lastLyricLogged=nil; static double prevElapsed=-1; static double prevDur=0;
+static NSString *trueTitle=nil; static NSString *trueArtist=nil; static NSString *trueAlbum=nil; static double trueDur=0;
+static NSString *lastRawTitle=nil; static NSString *lastRawArtist=nil;
+static NSString *lastLyricLogged=nil; static double prevElapsed=-1; static double prevDur=0;
 static NSString *fnvHash(NSData *data){ unsigned long long h=1469598103934665603ULL; const unsigned char *b=data.bytes; for(NSUInteger i=0;i<data.length;i++){h^=b[i]; h*=1099511628211ULL;} return [NSString stringWithFormat:@"%llx",h]; }
 extern void CWBReloadWidgetTimelines(void);
+extern void CWBLogWidgetConfigs(void);
 static int reloadGen=0; static NSString *pendingReloadReason=nil;
 static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  // Public WidgetCenter first (bridge already links WidgetKit); private
@@ -63,28 +66,55 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  double el=[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
  double rate=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
  BOOL playing=forceDesired?desiredPlaying:(rate>0.01);
- // True-song identity must NOT use title: lock-screen lyrics rewrite title
- // every line. Old coverName derived from title hash, so songKey changed on
- // every lyric line -> reload requested every few seconds -> WidgetKit
- // budget exhausted -> real background next-track reload ignored.
- MPMediaItemArtwork *art0=info[MPMediaItemPropertyArtwork];
- UIImage *img0=art0?[art0 imageWithSize:CGSizeMake(600,600)]:nil;
- NSData *jpeg0=img0?UIImageJPEGRepresentation(img0,0.85):nil;
- NSString *artHash=jpeg0?fnvHash(jpeg0):@"noart";
- NSString *key=[NSString stringWithFormat:@"%@|%@|%.3f",artist,album,dur]; // art excluded: late artwork must not reset true title to a lyric line
- BOOL identityChanged=![key isEqualToString:lastKey];
- BOOL elapsedReset=(prevElapsed>5 && el<5 && prevDur>0 && prevElapsed>prevDur-8);
- BOOL trackChanged=identityChanged||elapsedReset;
- if(trackChanged){ trueTitle=rawTitle; blog([NSString stringWithFormat:@"track-detect identityChanged=%d elapsedReset=%d app=%@ rawTitle=%@ artist=%@ album=%@ dur=%.3f el=%.2f prevEl=%.2f prevDur=%.3f artHash=%@ rate=%.2f",identityChanged,elapsedReset,appStateStr(),rawTitle,artist,album,dur,el,prevElapsed,prevDur,artHash,rate]); }
- if(!trueTitle.length) trueTitle=rawTitle;
- if(!trackChanged && ![rawTitle isEqualToString:trueTitle] && ![rawTitle isEqualToString:lastLyricLogged]){ lastLyricLogged=[rawTitle copy]; blog([NSString stringWithFormat:@"lyric-suppressed trueTitle=%@ lyricLine=%@ artist=%@ album=%@ dur=%.3f el=%.2f app=%@",trueTitle,rawTitle,artist,album,dur,el,appStateStr()]); }
+ // True-song identity must NOT use title OR artist: Coda 0.1.8
+ // lock-screen lyrics rewrite title=lyric line and
+ // artist="song \u00b7 artist" on every line, while duration, album and
+ // artwork stay the song's (proven in v1.36 lyrics cache logic).
+ // bridge11 keyed identity on artist|album|dur, so the first lyric
+ // write changed artist, looked like a new track, and cached the
+ // lyric line as the true title -- widget kept showing lyrics.
+ // Use the v1.36 cache rules instead: new song on first write,
+ // duration change >1.5s (tolerance: 229.328->230.110 refinement is
+ // the same song), album change, or track-start write (elapsed ~0,
+ // no artwork yet, title/artist moved). Same duration+album with
+ // moved title/artist = lyric line, suppressed.
+ BOOL hasArtwork = art0 != nil;
+ BOOL titleMoved = ![rawTitle isEqualToString:lastRawTitle?:@""];
+ BOOL artistMoved = ![artist isEqualToString:lastRawArtist?:@""];
+ NSString *reason=nil;
+ if(!trueTitle.length) reason=@"first";
+ else if(dur>0 && trueDur>0 && fabs(dur-trueDur)>1.5) reason=@"duration";
+ else if(album.length && trueAlbum.length && ![album isEqualToString:trueAlbum]) reason=@"album";
+ else if(el>=0 && el<=1.0 && !hasArtwork && (titleMoved||artistMoved)) reason=@"track-start";
+ else if(prevElapsed>5 && prevDur>0 && prevElapsed>prevDur-8 && el<5 &&
+         ![rawTitle isEqualToString:trueTitle] &&
+         [artist isEqualToString:trueArtist?:@""]) reason=@"elapsed-reset";
+ BOOL trackChanged = reason != nil;
+ BOOL identityChanged = trackChanged;
+ BOOL elapsedReset = [reason isEqualToString:@"elapsed-reset"] || [reason isEqualToString:@"track-start"];
+ NSString *key=[NSString stringWithFormat:@"%@|%@|%@|%.0f",trueTitle?:rawTitle,trueArtist?:artist,trueAlbum?:album,trueDur>0?trueDur:dur];
+ if(trackChanged){
+   blog([NSString stringWithFormat:@"track-detect reason=%@ identityChanged=%d elapsedReset=%d app=%@ rawTitle=%@ artist=%@ album=%@ dur=%.3f el=%.2f prevEl=%.2f prevDur=%.3f artHash=%@ rate=%.2f",reason,identityChanged,elapsedReset,appStateStr(),rawTitle,artist,album,dur,el,prevElapsed,prevDur,artHash,rate]);
+   trueTitle=[rawTitle copy]; trueArtist=[artist copy]; trueAlbum=[album copy];
+   if(dur>0) trueDur=dur;
+   key=[NSString stringWithFormat:@"%@|%@|%@|%.0f",trueTitle,trueArtist,trueAlbum,trueDur];
+ } else {
+   if(dur>0 && trueDur<=0) trueDur=dur;
+   if((titleMoved||artistMoved) &&
+      (![rawTitle isEqualToString:trueTitle] || ![artist isEqualToString:trueArtist?:@""]) &&
+      ![rawTitle isEqualToString:lastLyricLogged]){
+     lastLyricLogged=[rawTitle copy];
+     blog([NSString stringWithFormat:@"lyric-suppressed trueTitle=%@ lyricLine=%@ rawArtist=%@ trueArtist=%@ trueAlbum=%@ dur=%.3f el=%.2f app=%@",trueTitle,rawTitle,artist,trueArtist,trueAlbum,dur,el,appStateStr()]);
+   }
+ }
+ lastRawTitle=[rawTitle copy]; lastRawArtist=[artist copy];
  NSString *title=trueTitle;
  prevElapsed=el; prevDur=dur;
  if(!forceDesired && !trackChanged && CFAbsoluteTimeGetCurrent()-lastCommand<1.5){ blog([NSString stringWithFormat:@"writeInfo SUPPRESSED stale force=%d rate=%.2f playing=%d desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ elapsed=%.2f %@",forceDesired,rate,playing,desiredPlaying,handledStamp,CFAbsoluteTimeGetCurrent()-lastCommand,appStateStr(),title,el,sharedStateStr()]); return; } // stale pre-toggle write
  lastKey=[key copy];
  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
  BOOL prevPlaying=[d boolForKey:@"playing"];
- [d setObject:title forKey:@"title"]; [d setObject:artist forKey:@"artist"];
+ [d setObject:title?:@"" forKey:@"title"]; [d setObject:trueArtist?:@"" forKey:@"artist"]; [d setObject:trueAlbum?:@"" forKey:@"album"];
  [d setDouble:el forKey:@"elapsed"]; [d setDouble:dur forKey:@"duration"];
  [d setBool:playing forKey:@"playing"]; [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"stamp"];
  BOOL coverChanged=NO;
@@ -103,7 +133,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  // in-app pause/play never reaches the provider (log: sharedPlaying
  // flipped, no provider load followed).
  NSString *songKey=key;
- BOOL songChanged=trackChanged || coverChanged || ![songKey isEqualToString:lastReloadSongKey];
+ BOOL songChanged=trackChanged || coverChanged;
  if(playing!=prevPlaying || songChanged){
    blog([NSString stringWithFormat:@"state-change prevPlaying=%d newPlaying=%d songChanged=%d coverChanged=%d force=%d rate=%.2f app=%@ title=%@",prevPlaying,playing,songChanged,coverChanged,forceDesired,rate,appStateStr(),title]);
    lastReloadSongKey=[songKey copy];
@@ -250,11 +280,11 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- loadHandledStamp(); blog([NSString stringWithFormat:@"bridge11 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"bridge12 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ blog([NSString stringWithFormat:@"bridge12 bundle=%@ app=%@",[NSBundle mainBundle].bundleIdentifier?:@"?",appStateStr()]); CWBLogWidgetConfigs(); writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
