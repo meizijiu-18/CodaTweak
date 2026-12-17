@@ -43,6 +43,13 @@
 
 v2.0 起带播放器小组件（小号/中号）。改主包名时，小组件包名必须同步改：小组件包名 = 改后的主包名 + `.widget` 后缀。例如主包改成 `com.example.coda`，小组件就改成 `com.example.coda.widget`。只改主包、不改小组件，小组件会读不到数据或直接白屏。
 
+小组件效果图（播放时黑胶转动 / 暂停时全屏封面）：
+
+<p>
+  <img src="docs/images/widget-playing.jpg" alt="小组件播放效果图" width="320">
+  <img src="docs/images/widget-paused.jpg" alt="小组件暂停效果图" width="320">
+</p>
+
 全能签里改小组件 bundle ID 的路径：
 
 **全能签签名配置 → 修改 App 包内文件 → PlugIns → CodaWidget.appex → Info.plist → CFBundleIdentifier 改为“主包名.widget” → 保存**
