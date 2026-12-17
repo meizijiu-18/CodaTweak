@@ -52,29 +52,38 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   wlog("intent cur=\(cur) desired=\(desired) stamp=\(stamp) title=\(d?.string(forKey:"title") ?? "")")
   CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-  // bridge16: if app was killed / bridge unresponsive, no ack arrives.
-  // Wait briefly for bridge ack (ack.txt with this command stamp); on
-  // timeout continue in foreground, which opens Coda. Normal background
-  // playback acks in well under a second and app stays closed.
+  // bridge22: ack only means command received. Wait for result.txt
+  // with the bridge FINAL verdict (desired vs real rate + progress
+  // advancing). MATCH: stay closed. MISMATCH, no ack in 1.8s (app
+  // killed/unresponsive), or no result in 3.2s: open Coda instead of
+  // leaving the widget empty-animating a state the song is not in.
   let ackURL=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent("ack.txt")
-  var acked=false
-  for _ in 0..<18{
-   if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
+  let resultURL=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent("result.txt")
+  var acked=false; var verdict=""; var failReason=""
+  for i in 0..<32{
+   if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true }
+   if let u=resultURL,let t=try? String(contentsOf:u,encoding:.utf8){
+    let parts=t.split(separator:" ")
+    if parts.count>=4,abs((Double(parts[0]) ?? 0)-stamp)<0.001{ verdict=String(parts[3]); break }
+   }
+   if i==17 && !acked{ failReason="no-ack"; break }
    try? await Task.sleep(nanoseconds:100_000_000)
   }
-  wlog("intent ack acked=\(acked) stamp=\(stamp) openApp=\(!acked)")
-  // ForegroundContinuableIntent unavailable in extensions and
-  // OpensIntent cannot be conditional (both CI-proven). On ack timeout
-  // ask UIApplication (runtime lookup, extension has no compile-time
-  // access) to open Coda's URL scheme (added to app Info.plist in IPA).
-  if !acked{
+  if verdict.isEmpty && failReason.isEmpty{ failReason=acked ? "no-result" : "no-ack" }
+  let openApp = verdict != "MATCH"
+  wlog("intent ack acked=\(acked) verdict=\(verdict.isEmpty ? "none" : verdict) failReason=\(failReason) stamp=\(stamp) openApp=\(openApp)")
+  if openApp{
+   // ForegroundContinuableIntent unavailable in extensions and
+   // OpensIntent cannot be conditional (both CI-proven). Ask
+   // UIApplication (runtime lookup) to open Coda's URL scheme
+   // (added to app Info.plist in IPA); sandbox may refuse, log proves.
    let url=URL(string:"coda-widget://open")!
    var opened=false
    if let cls=NSClassFromString("UIApplication") as? NSObject.Type,
       let app=cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject{
     opened=app.perform(NSSelectorFromString("openURL:"),with:url) != nil
    }
-   wlog("intent openApp attempt opened=\(opened) url=\(url)")
+   wlog("intent openApp attempt opened=\(opened) verdict=\(verdict.isEmpty ? "none" : verdict) failReason=\(failReason) url=\(url)")
   }
   return .result()
  }
