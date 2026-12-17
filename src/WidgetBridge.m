@@ -7,7 +7,34 @@
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 #include <string.h>
+#import <Security/Security.h>
 static NSString *const G=@"group.a4cb01159be1f588.1";
+
+// iOS 26 / other-certificate fix: the App Group id above is the
+// owner's signing group. Other users' signing tools rewrite the
+// application-groups entitlement to THEIR group, so hardcoding this
+// id left bridge and appex with no shared container (widget stuck
+// on the white music.note placeholder, tap = paused Link open).
+// Resolve the group from our own entitlements at runtime: prefer
+// the hardcoded id when entitled (owner unchanged), else the first
+// entitled group.* id, else the hardcoded fallback.
+static NSString *CWBResolvedGroupID(NSString *fallback){
+ static NSString *resolved=nil; static dispatch_once_t once;
+ dispatch_once(&once,^{ resolved=fallback; @try{
+  SecTaskRef task=SecTaskCreateFromSelf(NULL);
+  if(task){
+   CFTypeRef val=SecTaskCopyValueForEntitlement(task,CFSTR("com.apple.security.application-groups"),NULL);
+   if(val){ NSArray *groups=(__bridge_transfer NSArray *)val;
+    if([groups isKindOfClass:[NSArray class]] && groups.count && ![groups containsObject:fallback]){
+     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; break; } }
+    }
+   }
+   CFRelease(task);
+  }
+ } @catch(id e){} });
+ return resolved;
+}
+static NSString *WG(void){ return CWBResolvedGroupID(G); }
 static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void blog(NSString *msg);
 static void scheduleQueueRefresh(NSString *reason);
@@ -16,12 +43,12 @@ static void clearNextFields(NSUserDefaults *d);
 // container, and an in-memory stamp resets to 0 on every launch, so an
 // already-executed pause command was replayed after relaunch (log: age
 // 25.28 / 50.57 desired=0 toggled autoplay back to paused).
-static NSURL *groupURL(NSString *name){ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G]; return dir?[dir URLByAppendingPathComponent:name]:nil; }
+static NSURL *groupURL(NSString *name){ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()]; return dir?[dir URLByAppendingPathComponent:name]:nil; }
 static void loadHandledStamp(void){ NSURL *u=groupURL(@"handled-stamp.txt"); NSString *t=u?[NSString stringWithContentsOfURL:u encoding:NSUTF8StringEncoding error:nil]:nil; double v=[t doubleValue]; if(v>handledStamp) handledStamp=v; }
 static void persistHandledStamp(void){ NSURL *u=groupURL(@"handled-stamp.txt"); if(u) [[NSString stringWithFormat:@"%.3f",handledStamp] writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
 static void deleteCommandIfUnchanged(NSString *txt){ NSURL *u=groupURL(@"command.txt"); if(!u) return; NSString *cur=[NSString stringWithContentsOfURL:u encoding:NSUTF8StringEncoding error:nil]; if([cur isEqualToString:txt]) [[NSFileManager defaultManager] removeItemAtURL:u error:nil]; }
 static NSString *appStateStr(void){ UIApplicationState st=[UIApplication sharedApplication].applicationState; return st==UIApplicationStateActive?@"active":(st==UIApplicationStateInactive?@"inactive":@"background"); }
-static NSString *sharedStateStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G]; return [NSString stringWithFormat:@"sharedPlaying=%d sharedDesired=%d sharedStamp=%.3f sharedElapsed=%.2f",[d boolForKey:@"playing"],[d boolForKey:@"desiredPlaying"],[d doubleForKey:@"stamp"],[d doubleForKey:@"elapsed"]]; }
+static NSString *sharedStateStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()]; return [NSString stringWithFormat:@"sharedPlaying=%d sharedDesired=%d sharedStamp=%.3f sharedElapsed=%.2f",[d boolForKey:@"playing"],[d boolForKey:@"desiredPlaying"],[d doubleForKey:@"stamp"],[d doubleForKey:@"elapsed"]]; }
 static double lastLoggedRate=-999; static NSString *lastLoggedKey=nil;
 static NSString *lastReloadSongKey=nil;
 static NSString *trueTitle=nil; static NSString *trueArtist=nil; static NSString *trueAlbum=nil; static double trueDur=0;
@@ -44,7 +71,7 @@ static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
   // on in-app pause/play). Call the Swift shim linked into this dylib.
   blog([NSString stringWithFormat:@"reload req reason=%@ via=swift-shim prevPlaying=%d newPlaying=%d app=%@ %@",reason,prevPlaying,newPlaying,appStateStr(),sharedStateStr()]);
   // stamp fire time so provider log can show wake delay after this reload
-  NSUserDefaults *sd=[[NSUserDefaults alloc] initWithSuiteName:G];
+  NSUserDefaults *sd=[[NSUserDefaults alloc] initWithSuiteName:WG()];
   [sd setDouble:[[NSDate date] timeIntervalSince1970] forKey:@"reloadFireStamp"];
   CWBReloadWidgetTimelines();
   blog([NSString stringWithFormat:@"reload sent reason=%@ via=swift-shim",reason]);
@@ -63,7 +90,7 @@ static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  blog([NSString stringWithFormat:@"reload coalesced scheduled gen=%d reason=%@ prevPlaying=%d newPlaying=%d app=%@ fireIn=%.1fs %@",gen,reason,prevPlaying,newPlaying,appStateStr(),delay,sharedStateStr()]);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
    if(gen!=reloadGen){ blog([NSString stringWithFormat:@"reload coalesced superseded gen=%d latest=%d",gen,reloadGen]); return; }
-   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
    blog([NSString stringWithFormat:@"reload coalesced FIRE gen=%d reason=%@ app=%@ %@",gen,pendingReloadReason,appStateStr(),sharedStateStr()]);
    reloadWNow(pendingReloadReason,prevPlaying,[d boolForKey:@"playing"]);
  });
@@ -126,7 +153,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  prevElapsed=el; prevDur=dur;
  if(!forceDesired && !trackChanged && CFAbsoluteTimeGetCurrent()-lastCommand<1.5){ blog([NSString stringWithFormat:@"writeInfo SUPPRESSED stale force=%d rate=%.2f playing=%d desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ elapsed=%.2f %@",forceDesired,rate,playing,desiredPlaying,handledStamp,CFAbsoluteTimeGetCurrent()-lastCommand,appStateStr(),title,el,sharedStateStr()]); return; } // stale pre-toggle write
  lastKey=[key copy];
- NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
  BOOL prevPlaying=[d boolForKey:@"playing"];
  [d setObject:title?:@"" forKey:@"title"]; [d setObject:trueArtist?:@"" forKey:@"artist"]; [d setObject:trueAlbum?:@"" forKey:@"album"];
  [d setDouble:el forKey:@"elapsed"]; [d setDouble:dur forKey:@"duration"];
@@ -136,7 +163,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(jpeg0){
    NSString *name=[NSString stringWithFormat:@"cover-%@.jpg",artHash];
    coverChanged=![name isEqualToString:[d stringForKey:@"coverName"]];
-   NSURL *url=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+   NSURL *url=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()];
    if(url && ![name isEqualToString:[d stringForKey:@"coverName"]]){ [jpeg0 writeToURL:[url URLByAppendingPathComponent:name] atomically:YES]; [d setObject:name forKey:@"coverName"]; }
  }
  [d synchronize];
@@ -187,7 +214,7 @@ static void forceRefresh(NSString *reason){
 - (void)cwb_setNowPlayingInfo:(NSDictionary *)info{ if(!info) blog([NSString stringWithFormat:@"nowPlayingWrite nil app=%@ desired=%d handled=%.3f %@",appStateStr(),desiredPlaying,handledStamp,sharedStateStr()]); [self cwb_setNowPlayingInfo:info]; writeInfo(info,NO); }
 @end
 
-static void blog(NSString *msg){ if(![[[NSUserDefaults alloc] initWithSuiteName:G] boolForKey:@"widgetLogEnabled"]) return; @try{ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G]; if(!dir)return; NSString *line=[NSString stringWithFormat:@"%.3f %@\n",[NSDate date].timeIntervalSince1970,msg]; NSURL *u=[dir URLByAppendingPathComponent:@"bridge-log.txt"]; if(![[NSFileManager defaultManager] fileExistsAtPath:u.path]){ [line writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; } NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:u.path]; if(!h)return; [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile]; } @catch(id e){} }
+static void blog(NSString *msg){ if(![[[NSUserDefaults alloc] initWithSuiteName:WG()] boolForKey:@"widgetLogEnabled"]) return; @try{ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()]; if(!dir)return; NSString *line=[NSString stringWithFormat:@"%.3f %@\n",[NSDate date].timeIntervalSince1970,msg]; NSURL *u=[dir URLByAppendingPathComponent:@"bridge-log.txt"]; if(![[NSFileManager defaultManager] fileExistsAtPath:u.path]){ [line writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; } NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:u.path]; if(!h)return; [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile]; } @catch(id e){} }
 static uint32_t codaImageIndex(void){ uint32_t n=_dyld_image_count(); for(uint32_t i=0;i<n;i++){const char *name=_dyld_get_image_name(i); if(!name)continue; const char *b=strrchr(name,'/'); b=b?b+1:name; if(strcmp(b,"CodaIOS")==0||strstr(name,"CodaIOS.app"))return i;} return 0; }
 static const void *fileOffPtr(const struct mach_header_64 *h,uint32_t off,uintptr_t slide){ uintptr_t cur=(uintptr_t)(h+1); for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SEGMENT_64){struct segment_command_64 *seg=(struct segment_command_64*)lc; if(off>=seg->fileoff&&off<seg->fileoff+seg->filesize)return (const void*)(seg->vmaddr+(off-seg->fileoff)+slide);} cur+=lc->cmdsize;} return NULL; }
 static uintptr_t lookupSym(const char *name){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h||h->magic!=MH_MAGIC_64)return 0; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); struct symtab_command *st=NULL; for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SYMTAB){st=(struct symtab_command*)lc;break;} cur+=lc->cmdsize;} if(!st)return 0; const struct nlist_64 *syms=fileOffPtr(h,st->symoff,slide); const char *strs=fileOffPtr(h,st->stroff,slide); if(!syms||!strs)return 0; size_t len=strlen(name); for(uint32_t i=0;i<st->nsyms;i++){const struct nlist_64 *nl=&syms[i]; if(!nl->n_un.n_strx||nl->n_un.n_strx>=st->strsize||!nl->n_value||!nl->n_sect)continue; const char *sn=strs+nl->n_un.n_strx; if(strncmp(sn,name,len)==0&&sn[len]=='\0')return (uintptr_t)nl->n_value+slide;} return 0; }
@@ -215,7 +242,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  // NSUserDefaults reads in the app can be stale (cfprefsd cache), which made
  // bridge2 see an old commandStamp and drop every tap in both directions.
  if(launchTime>0 && CFAbsoluteTimeGetCurrent()-launchTime<2.5){ static double lastDeferLog=0; if(CFAbsoluteTimeGetCurrent()-lastDeferLog>1){lastDeferLog=CFAbsoluteTimeGetCurrent(); blog([NSString stringWithFormat:@"cmd DEFERRED launchAge=%.2f app=%@ desired=%d handled=%.3f %@",CFAbsoluteTimeGetCurrent()-launchTime,appStateStr(),desiredPlaying,handledStamp,sharedStateStr()]);} return; } // let launch settle; 1s timer retries pending command
- NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()];
  NSString *txt=dir?[NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"command.txt"] encoding:NSUTF8StringEncoding error:nil]:nil;
  NSArray *parts=[txt componentsSeparatedByString:@" "];
  if(parts.count<2) return;
@@ -459,7 +486,7 @@ static NSString *qNormalizeCoverURL(NSString *pic){
 }
 static void qDownloadCover(NSString *pic,long long tid,int gen){
  NSString *norm=qNormalizeCoverURL(pic);
- NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()];
  if(!norm||!dir){ blog([NSString stringWithFormat:@"queue-cover skip id=%lld pic=%@",tid,pic?:@""]); return; }
  NSString *name=[NSString stringWithFormat:@"next-cover-%lld-%@.jpg",tid,fnvHash([norm dataUsingEncoding:NSUTF8StringEncoding])];
  NSURL *dest=[dir URLByAppendingPathComponent:name];
@@ -467,7 +494,7 @@ static void qDownloadCover(NSString *pic,long long tid,int gen){
  if([attrs[NSFileSize] unsignedLongLongValue]>100){
   dispatch_async(dispatch_get_main_queue(),^{
    if(gen!=qGen) return;
-   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
    [d setObject:name forKey:@"nextCoverName"]; [d synchronize];
    blog([NSString stringWithFormat:@"queue-cover cached id=%lld name=%@",tid,name]);
    if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
@@ -495,7 +522,7 @@ static void qDownloadCover(NSString *pic,long long tid,int gen){
    blog([NSString stringWithFormat:@"queue-cover fail id=%lld write-failed",tid]); return; }
   dispatch_async(dispatch_get_main_queue(),^{
    if(gen!=qGen){ blog([NSString stringWithFormat:@"queue-cover stale gen=%d latest=%d id=%lld",gen,qGen,tid]); return; }
-   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
    [d setObject:name forKey:@"nextCoverName"]; [d synchronize];
    blog([NSString stringWithFormat:@"queue-cover ok id=%lld name=%@ bytes=%lu app=%@",tid,name,(unsigned long)jpeg.length,appStateStr()]);
    // Background/inactive reload may be deferred by the system, but the
@@ -509,7 +536,7 @@ static void qDownloadCover(NSString *pic,long long tid,int gen){
  [task resume];
 }
 static void qWriteNext(NSDictionary *next,NSString *reason,NSString *detail){
- NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
  if(!next){
   clearNextFields(d); [d synchronize];
   blog([NSString stringWithFormat:@"queue-next none reason=%@ %@",reason,detail?:@""]);
@@ -545,7 +572,7 @@ static void qRefresh(NSString *reason){
    detail=[detail stringByAppendingFormat:@" fmCount=%lld",count];
   }else if(repeat==2){
    if(trueTitle.length){
-    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
     next=@{@"id":@(-1),@"title":trueTitle,@"artist":trueArtist?:@"",@"album":trueAlbum?:@"",
            @"duration":@(trueDur),@"pic":@"",@"src":@"repeat-one"};
     qWriteNext(next,reason,detail);
@@ -575,7 +602,7 @@ static void qRefresh(NSString *reason){
   }
  } @catch(id e){
   blog([NSString stringWithFormat:@"queue-next fail reason=%@ exception=%@",reason,e]);
-  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
   clearNextFields(d); [d synchronize];
  }
 }
@@ -596,7 +623,7 @@ static void scheduleQueueRefresh(NSString *reason){
 @implementation CWBLogCopyTarget
 + (instancetype)shared{ static CWBLogCopyTarget *o; static dispatch_once_t t; dispatch_once(&t,^{o=[CWBLogCopyTarget new];}); return o; }
 - (void)cwbCopyBridgeLog:(UIButton *)btn{
- NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()];
  NSString *log=dir?[NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] encoding:NSUTF8StringEncoding error:nil]:nil;
  [UIPasteboard generalPasteboard].string=log.length?log:@"(bridge-log.txt 为空)";
  blog([NSString stringWithFormat:@"copy-log tapped bytes=%lu",(unsigned long)[log dataUsingEncoding:NSUTF8StringEncoding].length]);
@@ -604,7 +631,7 @@ static void scheduleQueueRefresh(NSString *reason){
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [btn setTitle:@"复制小组件日志" forState:UIControlStateNormal]; });
 }
 - (void)cwbClearBridgeLog:(UIButton *)btn{
- NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()];
  NSURL *u=dir?[dir URLByAppendingPathComponent:@"bridge-log.txt"]:nil;
  if(u) [[NSFileManager defaultManager] removeItemAtURL:u error:nil];
  blog(@"bridge log cleared");
@@ -677,7 +704,7 @@ static void cwbHandleWidgetURL(NSURL *url, NSString *via){
  blog([NSString stringWithFormat:@"url-open widget play=%d via=%@",play,via]);
  if(!play) return;
  double stamp=[NSDate date].timeIntervalSince1970;
- NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
  [d setBool:YES forKey:@"desiredPlaying"]; [d setDouble:stamp forKey:@"commandStamp"]; [d setDouble:stamp forKey:@"stamp"]; [d synchronize];
  NSURL *cu=groupURL(@"command.txt");
  if(cu) [[NSString stringWithFormat:@"%.3f 1",stamp] writeToURL:cu atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -732,7 +759,7 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- loadHandledStamp(); blog([NSString stringWithFormat:@"v2.0 merged init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"v2.0 merged init app=%@ handled=%.3f group=%@ container=%@ bundle=%@ ios=%@ %@",appStateStr(),handledStamp,WG(),[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()].path?:@"nil",[NSBundle mainBundle].bundleIdentifier?:@"?",[UIDevice currentDevice].systemVersion,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); if([n.name isEqualToString:UIApplicationWillEnterForegroundNotification]||[n.name isEqualToString:UIApplicationDidBecomeActiveNotification]) forceRefresh(@"foreground-return"); else forceRefresh(@"resign-active"); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ cwbInstallURLHook(); }];
@@ -748,7 +775,7 @@ __attribute__((constructor)) static void initBridge(void){
    NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
    NSString *key=lastKey?:@""; // identity (no lyric title) judged in writeInfo
    BOOL playing=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]>0.01;
-   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
    double el=[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
    double stored=[d doubleForKey:@"elapsed"]+(playing?MAX(0,[NSDate date].timeIntervalSince1970-[d doubleForKey:@"stamp"]):0);
    BOOL mismatch=playing!=[d boolForKey:@"playing"] || (el<5 && prevElapsed>5); // elapsed snapshot is stale between writes; identity judged in writeInfo hook
