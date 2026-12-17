@@ -96,7 +96,10 @@ struct TimeView:View{var entry:Entry;var size:CGFloat
  var body:some View{HStack(spacing:0){
   if entry.playing && entry.duration>0{
    // system-driven per-second progress, no timeline entries needed
-   Text(timerInterval:entry.date.addingTimeInterval(-entry.elapsed)...entry.date.addingTimeInterval(entry.duration-entry.elapsed),countsDown:false,showsHours:false).monospacedDigit()
+   // fixedSize: timer text is greedy and otherwise stretches to full
+   // width, pushing " / total" to the far edge (bridge13 regression);
+   // keep elapsed/total side by side as in bridge12
+   Text(timerInterval:entry.date.addingTimeInterval(-entry.elapsed)...entry.date.addingTimeInterval(entry.duration-entry.elapsed),countsDown:false,showsHours:false).monospacedDigit().fixedSize(horizontal:true,vertical:false)
   }else{
    DigitText(text:fmt(entry.elapsed))
   }
