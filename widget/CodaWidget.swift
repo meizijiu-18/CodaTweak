@@ -65,7 +65,7 @@ struct Provider:TimelineProvider{
   var el=base+(playing ? max(0,date.timeIntervalSince1970-stamp):0); if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
   if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url){img=UIImage(data:data)}
-  let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur)") }
+  let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
