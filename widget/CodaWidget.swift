@@ -196,58 +196,77 @@ struct WidgetView:View{
  @Environment(\.colorScheme) var scheme
  var bg:Color{scheme == .dark ? .black : .white}
  var fg:Color{scheme == .dark ? .white : .black}
- // bridge19: pause/play morph like the reference video (~0.9s): the
- // disc expands downward into the full cover while text blurs/fades
- // out; resuming shrinks back to the disc and text fades in. Both
- // states live in one stable hierarchy (no if/else branch swap, which
- // hard-cut), and WidgetKit animates the entry change (iOS 17+,
- // max 2s). The rotating disc layer fades out as the upright full
- // cover fades in, so rotation settles instead of snapping; the
- // clock-hand effect itself is untouched while playing.
+ // bridge20: morph tuned frame-by-frame against the reference video.
+ // Reference pause is ~0.6s, strongly decelerating: the SAME cover
+ // image travels down from the disc position, scales 1.5x -> 1x and
+ // its circular clip opens into the full square; text blurs out in
+ // the first ~0.3s. Resume is the reverse, text fading in late.
+ // bridge19 crossfaded two differently-scaled layers over 0.9s
+ // easeInOut, which read as a ghostly dissolve. Here the paused
+ // layer starts exactly at the disc's geometry (same scale, centre
+ // and circular clip) and morphs as one image; the rotating disc
+ // layer only fades in the first 0.18s so the upright cover takes
+ // over without a visible double image. Separate animation specs
+ // per property: morph 0.65s custom decelerating curve, disc fade
+ // 0.18s, text out 0.3s / in 0.4s delayed 0.25s.
+ var morph:Animation{.timingCurve(0.25,0.9,0.3,1.0,duration:0.65)}
  var body:some View{
   GeometryReader{g in
    let w=g.size.width,h=g.size.height
    let playing=entry.playing
+   let medium=family == .systemMedium
+   // Paused-layer geometry in the playing state = disc geometry.
+   // Small: disc diameter 1.5w centred at y=-0.16w. Medium: disc
+   // diameter 0.92h at left, centre x=14+0.46h. The full-cover
+   // image (frame w x h, scaledToFill) is scaled/clipped/offset to
+   // coincide with the disc, then morphs to scale 1, offset 0,
+   // corner radius 0 (widget container clips the corners).
+   let discScale:CGFloat=medium ? (h*0.92)/w : 1.5
+   let discDX:CGFloat=medium ? (14+h*0.46)-w/2 : 0
+   let discDY:CGFloat=medium ? 0 : -w*0.16-h/2
    ZStack{
     bg.frame(width:w,height:h)
     if let img=entry.cover{
-     // Paused layer: full-bleed cover, no border, no button. While
-     // playing it sits zoomed/raised and transparent, so pausing
-     // reads as the disc unfolding downward to fill the widget.
-     Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h).clipped()
-      .scaleEffect(playing ? 1.22 : 1.0)
-      .offset(y:playing ? -h*0.20 : 0)
-      .opacity(playing ? 0 : 1)
-     if family == .systemMedium{
+     Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h)
+      .clipShape(RoundedRectangle(cornerRadius:playing ? min(w,h)/2 : 0,style:.continuous))
+      .scaleEffect(playing ? discScale : 1.0)
+      .offset(x:playing ? discDX : 0,y:playing ? discDY : 0)
+      // Always opaque, behind the disc layer: in the playing state
+      // it coincides with the disc, so the disc's 0.18s fade simply
+      // reveals the same image already morphing underneath.
+      .animation(morph,value:playing)
+     if medium{
       HStack(spacing:14){
        Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:12)
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
+        .opacity(playing ? 1 : 0)
+        .animation(.easeOut(duration:0.18),value:playing)
        VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
+        .blur(radius:playing ? 0 : 8)
+        .offset(x:playing ? 0 : -8)
+        .opacity(playing ? 1 : 0)
+        .animation(playing ? .easeOut(duration:0.4).delay(0.25) : .easeIn(duration:0.3),value:playing)
        Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
-       .scaleEffect(playing ? 1.0 : 1.10)
-       .offset(x:playing ? 0 : -w*0.04)
-       .blur(radius:playing ? 0 : 6)
-       .opacity(playing ? 1 : 0)
      }else{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
        .clockHandSpin(period:12)
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
-       .scaleEffect(playing ? 1.0 : 1.12)
-       .position(x:w/2,y:playing ? -w*0.16 : -w*0.02)
+       .position(x:w/2,y:-w*0.16)
        .opacity(playing ? 1 : 0)
+       .animation(.easeOut(duration:0.18),value:playing)
       VStack(spacing:3){Spacer();Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
-       .blur(radius:playing ? 0 : 6)
-       .offset(y:playing ? 0 : 10)
+       .blur(radius:playing ? 0 : 8)
+       .offset(y:playing ? 0 : 6)
        .opacity(playing ? 1 : 0)
+       .animation(playing ? .easeOut(duration:0.4).delay(0.25) : .easeIn(duration:0.3),value:playing)
      }
     }else{Image(systemName:"music.note").font(.system(size:44)).foregroundColor(.gray)}
     if #available(iOS 17.0,*){
      Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
     }
    }.frame(width:w,height:h).clipped()
-    .animation(.easeInOut(duration:0.9),value:entry.playing)
     .modifier(AdaptiveBG(bg:bg))
   }
  }
