@@ -150,13 +150,13 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=0;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
+struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=0;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
 struct Provider:TimelineProvider{
  func loadCover(_ name:String?)->UIImage?{
   guard let name=name,!name.isEmpty,
         let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),
         let data=try? Data(contentsOf:url),let raw=UIImage(data:data) else{ return nil }
-  let maxPx:CGFloat=360; let px=max(raw.size.width,raw.size.height)*raw.scale
+  let maxPx:CGFloat=240; let px=max(raw.size.width,raw.size.height)*raw.scale
   if px>maxPx{ let sc=maxPx/px; let sz=CGSize(width:raw.size.width*sc,height:raw.size.height*sc)
    return UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
   }
@@ -191,7 +191,7 @@ struct Provider:TimelineProvider{
    // full-resolution cover makes the render server resample a huge
    // bitmap every frame and it visibly stutters. 360px is >2x the small
    // widget disc, so paused full-cover stays sharp.
-   let maxPx:CGFloat=360; let px=max(raw.size.width,raw.size.height)*raw.scale
+   let maxPx:CGFloat=240; let px=max(raw.size.width,raw.size.height)*raw.scale
    if px>maxPx{ let s=maxPx/px; let sz=CGSize(width:raw.size.width*s,height:raw.size.height*s)
     img=UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
    }else{ img=raw }
@@ -208,7 +208,7 @@ struct Provider:TimelineProvider{
   let plog="\(playing)|\(tapLink)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:d?.integer(forKey:"widgetBackgroundMode") ?? 0)
  }
- func placeholder(in context:Context)->Entry{load(Date())}
+ func placeholder(in context:Context)->Entry{wlog("provider placeholder family=\(context.family)"); return Entry(date:Date(),title:"Coda",artist:"",album:"",elapsed:0,duration:0,playing:false,cover:nil,tapLink:false,bgMode:0)}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
   // bridge17: owner directed dropping the 1s renewal experiment
@@ -282,6 +282,8 @@ struct WidgetView:View{
  var entry:Entry
  @Environment(\.widgetFamily) var family
  @Environment(\.colorScheme) var scheme
+ @Environment(\.widgetRenderingMode) var renderingMode
+ @Environment(\.redactionReasons) var redaction
  // v2.0 小组件背景: 0=跟随系统 1=深色模式(恒黑底白字) 2=浅色模式(恒白底黑字)
  var darkBG:Bool{ (entry.bgMode == 1) || ((entry.bgMode != 2) && (scheme == .dark)) }
  var bg:Color{darkBG ? .black : .white}
@@ -306,6 +308,7 @@ struct WidgetView:View{
  // in 0.4s delayed 0.25s.
  var morph:Animation{.timingCurve(0.25,0.9,0.3,1.0,duration:0.65)}
  var body:some View{
+  let _=logRender(family:family,mode:renderingMode,redacted:redaction,playing:entry.playing,cover:entry.cover != nil)
   GeometryReader{g in
    let w=g.size.width,h=g.size.height
    let playing=entry.playing
@@ -335,14 +338,14 @@ struct WidgetView:View{
       // corners, width w+4 overscan, height overflow clipped by the
       // widget container, so the cover fills with no white border.
       // Clip is a true circle at every intermediate scale.
-      Image(uiImage:img).resizable().scaledToFill()
+      Image(uiImage:img).resizable().scaledToFill().modifier(AccentedFullColor())
        .frame(width:w+4,height:w+4)
        .clipShape(RoundedRectangle(cornerRadius:playing ? (w+4)/2 : 0,style:.continuous))
        .scaleEffect(playing ? (h*0.92)/(w+4) : 1.0)
        .offset(x:playing ? (14+h*0.46)-w/2 : 0,y:0)
        .animation(morph,value:playing)
      }else{
-      Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h)
+      Image(uiImage:img).resizable().scaledToFill().modifier(AccentedFullColor()).frame(width:w,height:h)
        .clipShape(RoundedRectangle(cornerRadius:playing ? min(w,h)/2 : 0,style:.continuous))
        .scaleEffect(playing ? discScale : 1.0)
        .offset(x:playing ? discDX : 0,y:playing ? discDY : 0)
@@ -350,7 +353,7 @@ struct WidgetView:View{
      }
      if medium{
       HStack(spacing:14){
-       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:18)
+       Image(uiImage:img).resizable().scaledToFill().modifier(AccentedFullColor()).frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:18)
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
@@ -365,7 +368,7 @@ struct WidgetView:View{
        Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else{
-      Image(uiImage:img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
+      Image(uiImage:img).resizable().scaledToFill().modifier(AccentedFullColor()).frame(width:w*1.5,height:w*1.5).clipShape(Circle())
        // Speed-only test on formal v2.0: small disc diameter is
        // 1.5w vs medium 0.92h (about 1.63x at equal widget height),
        // so at the same 12s period its edge steps about 1.63x as
@@ -407,9 +410,21 @@ struct WidgetView:View{
      }
     }
    }.frame(width:w,height:h).clipped()
+    .unredacted().privacySensitive(false)
     .modifier(AdaptiveBG(bg:bg))
   }
  }
+}
+// iOS 26 compat test: album artwork must stay full color in accented
+// (clear/tinted) rendering; unadapted opaque images tint solid white.
+struct AccentedFullColor:ViewModifier{
+ func body(content:Content)->some View{
+  if #available(iOS 18.0,*){content.widgetAccentedRenderingMode(.fullColor)}else{content}
+ }}
+var lastRenderLog=""
+func logRender(family:WidgetFamily,mode:WidgetRenderingMode,redacted:RedactionReasons,playing:Bool,cover:Bool){
+ let key="\(family)|\(mode)|\(redacted.rawValue)|\(playing)|\(cover)"
+ if key != lastRenderLog{ lastRenderLog=key; wlog("view render family=\(family) renderingMode=\(mode) redacted=\(redacted.rawValue) playing=\(playing) cover=\(cover)") }
 }
 struct AdaptiveBG:ViewModifier{var bg:Color
  func body(content:Content)->some View{
