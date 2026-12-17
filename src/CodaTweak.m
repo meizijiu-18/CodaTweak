@@ -2884,6 +2884,24 @@ static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults
 }
 @end
 
+// v2.0 test fix: the 小组件背景 row needs UITableViewCellStyleValue1
+// (title + right detail + chevron), like the 自动播放 row. Registering
+// plain UITableViewCell for its id made dequeue...forIndexPath: return a
+// Default-style cell with no detailTextLabel; the old code then discarded
+// that dequeued cell and returned a hand-built Value1 cell instead. The
+// table displayed the blank dequeued cell (no text/detail/chevron, and
+// willDisplayCell's rounded card background landed on the other cell, so
+// the section's top corners were square). Registering this subclass makes
+// the dequeued cell itself Value1, so the returned cell is the dequeued
+// cell, exactly as every working row behaves.
+@interface CodaWidgetValue1Cell : UITableViewCell
+@end
+@implementation CodaWidgetValue1Cell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    return [super initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:reuseIdentifier];
+}
+@end
+
 @interface CodaPluginSettingsViewController : UITableViewController
 @property (nonatomic, strong) UISegmentedControl *styleSegmentedControl;
 // v1.26 (thirteenth pass): while YES, the "复制到剪贴板" row shows
@@ -2917,7 +2935,7 @@ static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
-    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetBackgroundCell"];
+    [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetBackgroundCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogSwitchCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogClearCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogCopyCell"];
@@ -3044,12 +3062,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 2) {
         if (indexPath.row == 0) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetBackgroundCell" forIndexPath:indexPath];
-            // Value1 detail needs style; rebuild if plain
-            if (!cell.detailTextLabel) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"CodaWidgetBackgroundCell"];
-            }
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.textLabel.text = @"小组件背景";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
             NSInteger mode = CodaWidgetBackgroundMode();
             cell.detailTextLabel.text = mode == 1 ? @"深色模式" : mode == 2 ? @"浅色模式" : @"跟随系统";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
