@@ -100,42 +100,17 @@ struct TogglePlayIntent:AudioPlaybackIntent{
  }
 }
 
-// bridge25: paused-state tap. Paused app gets suspended by the system
-// (no audio session), bridge polling stops, command file无人执行 --
-// device-proven bridge23/24 (heartbeatAge 7-14s, no ack). There is no
-// sanctioned background wake for this; silent-audio keepalive was NOT
-// added (battery, needs owner consent). openAppWhenRun is the system
-// route to open the host app from a widget button: perform() writes
-// desired=play command, system foregrounds Coda, bridge executes the
-// recent desired=play command on DidBecomeActive/timer (bridge24 kept
-// pre-launch desired=play, drops desired=pause; stale limit 10s;
-// launch defer 2.5s then 1s timer retries). Form flips to playing
-// only on the bridge's real playback write, no empty animation.
-struct PlayOpenIntent:AppIntent{
- static var title:LocalizedStringResource="打开 Coda 并播放"
- static var isDiscoverable=false
- static var openAppWhenRun=true
- func perform()async throws->some IntentResult{
-  let t0=Date().timeIntervalSince1970
-  let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)
-  var hbAge = -1.0; var hbState="none"
-  if let dir=dir,let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8){
-   let parts=t.split(separator:" "); if parts.count>=2{ hbAge=t0-(Double(parts[0]) ?? t0); hbState=String(parts[1]) }
-  }
-  let d=UserDefaults(suiteName:groupID)
-  let stamp=t0
-  wlog("intent play-open begin desired=true stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
-  d?.set(true,forKey:"desiredPlaying")
-  d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
-  d?.synchronize()
-  if let dir=dir{
-   try? "\(stamp) 1".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8)
-  }
-  CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
-  wlog("intent play-open cmd-written stamp=\(stamp) elapsed=\(String(format:"%.3f",Date().timeIntervalSince1970-t0))")
-  return .result()
- }
-}
+// bridge26: paused-state tap is a system Link to coda-widget://open?play=1.
+// bridge25 device log: openAppWhenRun intent produced NO intent log at
+// all on paused tap (system never ran it), joining continueInForeground
+// (Code=2018) and extension URL open (appFound=false) as dead routes.
+// A widget Link is handled by the system itself: it foregrounds the
+// app that registered the scheme, no extension code runs. The bridge
+// hooks the host's openURL callbacks, sees play=1, writes the
+// desired=play command and toggles; manual app open has no URL, so
+// no误播. Scheme stays coda-widget (already registered in host
+// Info.plist); if original-ID and changed-ID copies coexist, the
+// system may open either registrant -- known tradeoff, logged.
 struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
 struct Provider:TimelineProvider{
  func loadCover(_ name:String?)->UIImage?{
@@ -182,7 +157,7 @@ struct Provider:TimelineProvider{
     img=UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
    }else{ img=raw }
   }
-  let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970))") }
+  let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : "paused-link-open") playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970))") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
@@ -347,13 +322,14 @@ struct WidgetView:View{
      }
     }else{Image(systemName:"music.note").font(.system(size:44)).foregroundColor(.gray)}
     if #available(iOS 17.0,*){
-     // bridge25 state-separated tap, full area both states (no layout
+     // bridge26 state-separated tap, full area both states (no layout
      // or animation change): playing -> pause intent in place;
-     // paused -> open Coda + desired=play command.
+     // paused -> system Link opens Coda via coda-widget://open?play=1,
+     // bridge auto-plays on the URL callback.
      if playing{
       Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
      }else{
-      Button(intent:PlayOpenIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
+      Link(destination:URL(string:"coda-widget://open?play=1")!){Color.clear.frame(width:w,height:h)}
      }
     }
    }.frame(width:w,height:h).clipped()
