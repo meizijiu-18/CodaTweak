@@ -155,11 +155,11 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // system may open either registrant -- known tradeoff, logged.
 struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:1)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=0;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
 struct Provider:TimelineProvider{
- func loadCover(_ name:String?)->UIImage?{
+ func loadCover(_ name:String?,maxPx:CGFloat=360)->UIImage?{
   guard let name=name,!name.isEmpty,
         let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),
         let data=try? Data(contentsOf:url),let raw=UIImage(data:data) else{ return nil }
-  let maxPx:CGFloat=360; let px=max(raw.size.width,raw.size.height)*raw.scale
+  let px=max(raw.size.width,raw.size.height)*raw.scale
   if px>maxPx{ let sc=maxPx/px; let sz=CGSize(width:raw.size.width*sc,height:raw.size.height*sc)
    return UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
   }
@@ -169,7 +169,7 @@ struct Provider:TimelineProvider{
  // Only trusted when it was predicted for the song now playing
  // (nextForTitle/nextForDuration match), so a stale prediction from a
  // previous song/session can never pre-schedule the wrong frame.
- func loadNext(_ date:Date,current:Entry)->Entry?{
+ func loadNext(_ date:Date,current:Entry,maxPx:CGFloat=360)->Entry?{
   let d=UserDefaults(suiteName:groupID)
   guard let title=d?.string(forKey:"nextTitle"),!title.isEmpty else{ return nil }
   let forTitle=d?.string(forKey:"nextForTitle") ?? ""
@@ -179,9 +179,9 @@ struct Provider:TimelineProvider{
   return Entry(date:date,title:title,artist:d?.string(forKey:"nextArtist") ?? "",
                album:d?.string(forKey:"nextAlbum") ?? "",elapsed:0,
                duration:d?.double(forKey:"nextDuration") ?? 0,playing:true,
-               cover:loadCover(d?.string(forKey:"nextCoverName")),tapLink:false,bgMode:current.bgMode)
+               cover:loadCover(d?.string(forKey:"nextCoverName"),maxPx:maxPx),tapLink:false,bgMode:current.bgMode)
  }
- func load(_ date:Date)->Entry{
+ func load(_ date:Date,family:WidgetFamily = .systemMedium)->Entry{
   let d=UserDefaults(suiteName:groupID)
   let playing=d?.bool(forKey:"playing") ?? false
   let base=d?.double(forKey:"elapsed") ?? 0; let dur=d?.double(forKey:"duration") ?? 0
@@ -194,7 +194,7 @@ struct Provider:TimelineProvider{
    // full-resolution cover makes the render server resample a huge
    // bitmap every frame and it visibly stutters. 360px is >2x the small
    // widget disc, so paused full-cover stays sharp.
-   let maxPx:CGFloat=360; let px=max(raw.size.width,raw.size.height)*raw.scale
+   let maxPx:CGFloat=(family == .systemSmall ? 240 : 360); let px=max(raw.size.width,raw.size.height)*raw.scale
    if px>maxPx{ let s=maxPx/px; let sz=CGSize(width:raw.size.width*s,height:raw.size.height*s)
     img=UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
    }else{ img=raw }
@@ -212,7 +212,7 @@ struct Provider:TimelineProvider{
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:d?.integer(forKey:"widgetBackgroundMode") ?? 0)
  }
  func placeholder(in context:Context)->Entry{ wlog("provider placeholder family=\(context.family)"); return Entry(date:Date(),title:"Coda",artist:"",album:"",elapsed:0,duration:0,playing:false,cover:nil) }
- func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
+ func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date(),family:context.family); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
   // bridge17: owner directed dropping the 1s renewal experiment
   // (bridge16 device verdict: 1s renewal had no effect). Back to long
@@ -221,7 +221,7 @@ struct Provider:TimelineProvider{
   // Also pre-schedule an end entry at song end (paused, elapsed=duration)
   // so if provider is not woken, widget stops at end instead of spinning
   // empty past the total time; timer text interval already caps there.
-  let now=Date(); let e=load(now); wlog("provider timeline begin family=\(context.family) entryDateOffset=\(e.date.timeIntervalSince(now)) playing=\(e.playing) cover=\(e.cover != nil) title=\(e.title)")
+  let now=Date(); let e=load(now,family:context.family); wlog("provider timeline begin family=\(context.family) entryDateOffset=\(e.date.timeIntervalSince(now)) playing=\(e.playing) cover=\(e.cover != nil) coverPx=\(e.cover.map{Int(max($0.size.width,$0.size.height)*$0.scale)} ?? 0) title=\(e.title)")
   let d=UserDefaults(suiteName:groupID)
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
@@ -232,7 +232,7 @@ struct Provider:TimelineProvider{
    // was woken at least once before the song ends (home return / tap /
    // foreground refresh). Policy renews after the next song ends (+2s),
    // or at this song's end +2s when the next duration is unknown.
-   if endIn>0,let next=loadNext(now.addingTimeInterval(endIn),current:e){
+   if endIn>0,let next=loadNext(now.addingTimeInterval(endIn),current:e,maxPx:(context.family == .systemSmall ? 240 : 360)){
     let renewIn=endIn+(next.duration>0 ? next.duration+2 : 2)
     d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterNextEnd renewIn=\(renewIn) endIn=\(endIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
