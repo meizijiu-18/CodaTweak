@@ -38,6 +38,14 @@ extension View{
 struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
+ // bridge24: log proved UIApplication is unavailable in the widget
+ // extension (openApp attempt appFound=false, modern=not-tried), so
+ // openURL from perform() can never work. iOS 26 dynamic foreground
+ // mode is the sanctioned conditional route: start in background,
+ // escalate with continueInForeground only when the bridge heartbeat
+ // is stale (app suspended/killed) or no ack arrives.
+ @available(iOS 26.0,*)
+ static var supportedModes:IntentModes{[.background,.foreground(.dynamic)]}
  func perform()async throws->some IntentResult{
   let t0=Date().timeIntervalSince1970
   func el()->String{String(format:"%.3f",Date().timeIntervalSince1970-t0)}
@@ -51,7 +59,16 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   let desired = !cur
   let stamp=t0
   wlog("intent begin cur=\(cur) desired=\(desired) stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
-  d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
+  let staleBeat=desired && (hbAge>3 || hbAge<0)
+  if staleBeat{
+   // App likely suspended/killed: keep paused form (no empty playing
+   // animation), command file still carries desired=play for when
+   // the app foregrounds. Picture flips only on real playback write.
+   d?.set(false,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
+   wlog("intent stale-heartbeat hbAge=\(String(format:"%.2f",hbAge)) keepPausedForm=true stamp=\(stamp)")
+  }else{
+   d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
+  }
   d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
   d?.synchronize()
   if let dir=dir{
@@ -69,6 +86,37 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   // verify runs async in the bridge; on MISMATCH it reverts the
   // form and tries opening Coda, logging every step. No ack in
   // 0.7s = app killed/unresponsive: try opening Coda here.
+  func tryForeground(_ why:String)async{
+   if #available(iOS 26.0,*){
+    let can=systemContext.currentMode.canContinueInForeground
+    wlog("intent openApp attempt method=continueInForeground why=\(why) canContinue=\(can) stamp=\(stamp) elapsed=\(el())")
+    if can{
+     do{ try await continueInForeground(alwaysConfirm:false)
+      wlog("intent openApp foreground-ok why=\(why) stamp=\(stamp) elapsed=\(el())")
+     }catch{
+      wlog("intent openApp foreground-FAIL why=\(why) error=\(error) stamp=\(stamp) elapsed=\(el())")
+     }
+    }
+   }else{
+    wlog("intent openApp attempt method=none pre-iOS26 why=\(why) stamp=\(stamp) elapsed=\(el())")
+   }
+   // Legacy URL attempt kept only as logged evidence: UIApplication
+   // is unavailable in extensions (bridge23 appFound=false).
+   let url=URL(string:"coda-widget://open")!
+   var appFound=false
+   if let cls=NSClassFromString("UIApplication") as? NSObject.Type,
+      let app=cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject{
+    appFound=true
+    _=app.perform(NSSelectorFromString("openURL:"),with:url)
+   }
+   wlog("intent openApp attempt method=urlScheme appFound=\(appFound) stamp=\(stamp) elapsed=\(el()) url=\(url)")
+  }
+  if staleBeat{
+   wlog("intent ack-wait skipped stale-heartbeat stamp=\(stamp) elapsed=\(el())")
+   await tryForeground("stale-heartbeat")
+   wlog("intent return-open stamp=\(stamp) elapsed=\(el())")
+   return .result()
+  }
   let ackURL=dir?.appendingPathComponent("ack.txt")
   var acked=false
   for _ in 0..<14{
@@ -80,27 +128,11 @@ struct TogglePlayIntent:AudioPlaybackIntent{
    wlog("intent return-fast stamp=\(stamp) elapsed=\(el())")
    return .result()
   }
-  // No ack: app dead/unresponsive. Try opening Coda, log each
-  // method's real result (sandbox may refuse; log proves which).
-  let url=URL(string:"coda-widget://open")!
-  var openedLegacy=false; var openedModern="not-tried"; var appFound=false
-  if let cls=NSClassFromString("UIApplication") as? NSObject.Type,
-     let app=cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject{
-   appFound=true
-   // Modern openURL:options:completionHandler: via runtime.
-   let sel=NSSelectorFromString("openURL:options:completionHandler:")
-   if app.responds(to:sel){
-    openedModern="pending"
-    typealias OpenFn=@convention(c)(AnyObject,Selector,URL,NSDictionary,@convention(block)(Bool)->Void)->Void
-    let fn=unsafeBitCast(app.method(for:sel),to:OpenFn.self)
-    fn(app,sel,url,NSDictionary()){ ok in
-     wlog("intent openApp modern-callback opened=\(ok) stamp=\(stamp) elapsed=\(el())")
-    }
-    try? await Task.sleep(nanoseconds:400_000_000)
-   } else { openedModern="no-selector" }
-   openedLegacy=app.perform(NSSelectorFromString("openURL:"),with:url) != nil
-  }
-  wlog("intent openApp attempt appFound=\(appFound) modern=\(openedModern) legacyReturned=\(openedLegacy) stamp=\(stamp) elapsed=\(el()) url=\(url)")
+  // No ack: revert optimistic form, then foreground the app.
+  d?.set(cur,forKey:"playing"); d?.synchronize()
+  WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
+  wlog("intent form-reverted playing=\(cur) stamp=\(stamp) elapsed=\(el())")
+  await tryForeground("no-ack")
   wlog("intent return-open stamp=\(stamp) elapsed=\(el())")
   return .result()
  }
