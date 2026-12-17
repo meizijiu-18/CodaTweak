@@ -259,7 +259,7 @@ struct WidgetView:View{
  @Environment(\.widgetFamily) var family
  @Environment(\.colorScheme) var scheme
  // v2.0 小组件背景: 0=跟随系统 1=深色模式(恒黑底白字) 2=浅色模式(恒白底黑字)
- var darkBG:Bool{entry.bgMode==1 || (entry.bgMode!=2 && scheme == .dark)}
+ var darkBG:Bool{ (entry.bgMode == 1) || ((entry.bgMode != 2) && (scheme == .dark)) }
  var bg:Color{darkBG ? .black : .white}
  var fg:Color{darkBG ? .white : .black}
  // bridge20: morph tuned frame-by-frame against the reference video.
