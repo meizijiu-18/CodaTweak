@@ -41,6 +41,9 @@ static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
   // center=0x0 responds=0, every reload SKIPPED, provider never loaded
   // on in-app pause/play). Call the Swift shim linked into this dylib.
   blog([NSString stringWithFormat:@"reload req reason=%@ via=swift-shim prevPlaying=%d newPlaying=%d app=%@ %@",reason,prevPlaying,newPlaying,appStateStr(),sharedStateStr()]);
+  // stamp fire time so provider log can show wake delay after this reload
+  NSUserDefaults *sd=[[NSUserDefaults alloc] initWithSuiteName:G];
+  [sd setDouble:[[NSDate date] timeIntervalSince1970] forKey:@"reloadFireStamp"];
   CWBReloadWidgetTimelines();
   blog([NSString stringWithFormat:@"reload sent reason=%@ via=swift-shim",reason]);
  } @catch(id e){ blog([NSString stringWithFormat:@"reload EXCEPTION reason=%@ %@",reason,e]); }
