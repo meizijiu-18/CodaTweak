@@ -10,6 +10,8 @@
 static NSString *const G=@"group.a4cb01159be1f588.1";
 static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void blog(NSString *msg);
+static void scheduleQueueRefresh(NSString *reason);
+static void clearNextFields(NSUserDefaults *d);
 // handledStamp must survive relaunch: command.txt stays in the App Group
 // container, and an in-memory stamp resets to 0 on every launch, so an
 // already-executed pause command was replayed after relaunch (log: age
@@ -129,6 +131,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  [d setObject:title?:@"" forKey:@"title"]; [d setObject:trueArtist?:@"" forKey:@"artist"]; [d setObject:trueAlbum?:@"" forKey:@"album"];
  [d setDouble:el forKey:@"elapsed"]; [d setDouble:dur forKey:@"duration"];
  [d setBool:playing forKey:@"playing"]; [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"stamp"];
+ if(trackChanged) clearNextFields(d); // stale prediction must not pre-schedule the wrong song
  BOOL coverChanged=NO;
  if(jpeg0){
    NSString *name=[NSString stringWithFormat:@"cover-%@.jpg",artHash];
@@ -151,6 +154,8 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
    lastReloadSongKey=[songKey copy];
    reloadW(playing!=prevPlaying?@"state-flip":@"song-change",prevPlaying,playing);
  }
+ if(trackChanged) scheduleQueueRefresh(@"track-change");
+ else if(playing!=prevPlaying) scheduleQueueRefresh(@"state-flip");
 }
 static BOOL realPlaying(void);
 static int tapToggleCount=0;
@@ -175,6 +180,7 @@ static void forceRefresh(NSString *reason){
  BOOL playing=realPlaying();
  blog([NSString stringWithFormat:@"force-refresh reason=%@ app=%@ real=%d title=%@ %@",reason,appStateStr(),playing,trueTitle?:@"",sharedStateStr()]);
  reloadWNow(reason,playing,playing);
+ scheduleQueueRefresh(reason);
 }
 @interface MPNowPlayingInfoCenter(CWB) @end
 @implementation MPNowPlayingInfoCenter(CWB)
@@ -188,6 +194,9 @@ static uintptr_t lookupSym(const char *name){ uint32_t idx=codaImageIndex(); con
 static BOOL inSeg(uintptr_t a,const char *segName){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h)return NO; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SEGMENT_64){struct segment_command_64 *seg=(struct segment_command_64*)lc; if(strncmp(seg->segname,segName,sizeof(seg->segname))==0){uintptr_t s=seg->vmaddr+slide; return a>=s&&a<s+seg->vmsize;}} cur+=lc->cmdsize;} return NO; }
 __asm__(".text\n.globl _CWBSwiftCallVoid\n.private_extern _CWBSwiftCallVoid\n_CWBSwiftCallVoid:\n stp x20,x30,[sp,#-16]!\n mov x16,x0\n mov x20,x1\n mov x0,#0\n blr x16\n ldp x20,x30,[sp],#16\n ret\n");
 extern void CWBSwiftCallVoid(uintptr_t fn,id self);
+// Same self-in-x20 convention, returns x0/x1 (Array buffer in x0,
+// Bool/enum tag in x0, String words in x0/x1 for artistNames).
+__asm__(".text\n.globl _CWBSwiftCallRet2\n.private_extern _CWBSwiftCallRet2\n_CWBSwiftCallRet2:\n stp x20,x30,[sp,#-16]!\n mov x16,x0\n mov x20,x1\n mov x0,#0\n blr x16\n ldp x20,x30,[sp],#16\n ret\n");
 static BOOL realPlaying(void){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; double rate=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]; return rate>0.01; }
 static BOOL doToggle(NSString *why){
  uintptr_t storage=lookupSym("_$s8CodaCore13PlayerServiceC6sharedACvpZ");
@@ -236,6 +245,326 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
        { NSDictionary *vi=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"verify-final stamp=%.3f desired=%d real=%d verdict=%@ toggles=%d rate=%.2f elapsed=%.2f app=%@ %@",cmdStamp,desiredPlaying,realPlaying(),realPlaying()==desiredPlaying?@"MATCH":@"MISMATCH",tapToggleCount,[vi[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],[vi[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],appStateStr(),sharedStateStr()]); } lastCommand=0; writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
      });
    });
+ });
+}
+
+
+// ---- bridge18: predict next track from PlayerService queue ----
+// Reads upcomingTracks / fmUpcoming / activeQueue / repeatMode / isFMMode
+// through Swift getters (self in x20), validates Track/AlbumRef metadata
+// (descriptor name, field-name sequence, field-offset vector, VWT size)
+// before touching any element, and writes next* fields + a pre-downloaded
+// cover into the App Group so the widget can pre-schedule the next frame
+// at the current song's end. Any validation failure clears next* and logs
+// queue-next fail/none; offsets are never guessed.
+typedef struct { uintptr_t w0; uintptr_t w1; } CWBRet2;
+extern CWBRet2 CWBSwiftCallRet2(uintptr_t fn, id self);
+static uintptr_t qSymUpcoming=0,qSymFM=0,qSymActive=0,qSymRepeat=0,qSymIsFM=0;
+static uintptr_t qSymShared=0,qSymSvcMeta=0,qSymTrackMeta=0,qSymAlbumMeta=0,qSymArtistNames=0;
+static void *qBridgeFn=NULL; static void *qBridgeReleaseFn=NULL;
+static BOOL qResolved=NO;
+static uint32_t qTrackOff[15]; static uint64_t qTrackSize=0,qTrackStride=0; static BOOL qTrackOK=NO;
+static uint32_t qAlbumOff[3]; static uint64_t qAlbumSize=0; static BOOL qAlbumOK=NO;
+static int qGen=0; static int qSchedGen=0;
+static NSString *qLastNearEndKey=nil;
+static void clearNextFields(NSUserDefaults *d){
+ [d setObject:@"" forKey:@"nextTitle"]; [d setObject:@"" forKey:@"nextArtist"];
+ [d setObject:@"" forKey:@"nextAlbum"]; [d setDouble:0 forKey:@"nextDuration"];
+ [d setObject:@0 forKey:@"nextId"]; [d setObject:@"" forKey:@"nextCoverName"];
+ [d setObject:@"" forKey:@"nextForTitle"]; [d setDouble:0 forKey:@"nextForDuration"];
+ [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"nextStamp"];
+}
+static BOOL qPtrLike(uintptr_t w){ return w>=0x100000000ULL && (w>>60)==0; }
+static void qReleaseWord(uintptr_t w){
+ // swift_bridgeObjectRelease on a heap/bridged object word. Small-string
+ // (top nibble 0xE/0xA) and immortal (0x8) words are not pointers: skip.
+ if(!w || !qBridgeReleaseFn || !qPtrLike(w)) return;
+ ((void(*)(void*))qBridgeReleaseFn)((void*)w);
+}
+static NSString *qBridgeString(uintptr_t w0,uintptr_t w1,BOOL owned){
+ // String words: w0=_countAndFlagsBits, w1=_object (bridge object).
+ // w1==0 is the nil extra inhabitant of Optional<String>.
+ if(!w1 || !qBridgeFn){ if(owned) qReleaseWord(w1); return nil; }
+ void *raw=((void*(*)(uintptr_t,uintptr_t))qBridgeFn)(w0,w1);
+ if(!raw){ if(owned) qReleaseWord(w1); return nil; }
+ // _bridgeToObjectiveC returns +1 (inferred); take ownership, copy out,
+ // then release the owned Swift string word if this was an owned value.
+ NSString *bridged=(__bridge_transfer NSString*)raw;
+ NSString *copy=[bridged copy];
+ if(owned) qReleaseWord(w1);
+ return copy;
+}
+static BOOL qResolve(void){
+ if(qResolved) return qSymUpcoming&&qSymShared&&qBridgeFn&&qBridgeReleaseFn;
+ qResolved=YES;
+ qSymUpcoming=lookupSym("_$s8CodaCore13PlayerServiceC14upcomingTracksSayAA5TrackVGvg");
+ qSymFM=lookupSym("_$s8CodaCore13PlayerServiceC10fmUpcomingSayAA5TrackVGvg");
+ qSymActive=lookupSym("_$s8CodaCore13PlayerServiceC11activeQueueSayAA5TrackVGvg");
+ qSymRepeat=lookupSym("_$s8CodaCore13PlayerServiceC10repeatModeAA06RepeatF0Ovg");
+ qSymIsFM=lookupSym("_$s8CodaCore13PlayerServiceC8isFMModeSbvg");
+ qSymShared=lookupSym("_$s8CodaCore13PlayerServiceC6sharedACvpZ");
+ qSymSvcMeta=lookupSym("_$s8CodaCore13PlayerServiceCMa");
+ qSymTrackMeta=lookupSym("_$s8CodaCore5TrackVMa");
+ qSymAlbumMeta=lookupSym("_$s8CodaCore8AlbumRefVMa");
+ qSymArtistNames=lookupSym("_$s8CodaCore5TrackV11artistNamesSSvg");
+ qBridgeFn=dlsym(RTLD_DEFAULT,"$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+ if(!qBridgeFn) qBridgeFn=dlsym(RTLD_DEFAULT,"_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+ qBridgeReleaseFn=dlsym(RTLD_DEFAULT,"swift_bridgeObjectRelease");
+ blog([NSString stringWithFormat:@"queue-resolve upcoming=%p fm=%p active=%p repeat=%p isFM=%p shared=%p svcMeta=%p trackMeta=%p albumMeta=%p artistNames=%p bridge=%p bridgeRelease=%p",
+  (void*)qSymUpcoming,(void*)qSymFM,(void*)qSymActive,(void*)qSymRepeat,(void*)qSymIsFM,(void*)qSymShared,
+  (void*)qSymSvcMeta,(void*)qSymTrackMeta,(void*)qSymAlbumMeta,(void*)qSymArtistNames,qBridgeFn,qBridgeReleaseFn]);
+ BOOL ok=qSymUpcoming&&qSymFM&&qSymActive&&qSymRepeat&&qSymIsFM&&qSymShared&&qSymSvcMeta&&qSymTrackMeta&&qSymAlbumMeta&&qSymArtistNames&&qBridgeFn&&qBridgeReleaseFn;
+ if(ok){
+  ok=inSeg(qSymUpcoming,"__TEXT")&&inSeg(qSymFM,"__TEXT")&&inSeg(qSymActive,"__TEXT")&&inSeg(qSymRepeat,"__TEXT")&&inSeg(qSymIsFM,"__TEXT")
+     &&inSeg(qSymSvcMeta,"__TEXT")&&inSeg(qSymTrackMeta,"__TEXT")&&inSeg(qSymAlbumMeta,"__TEXT")&&inSeg(qSymArtistNames,"__TEXT")
+     &&(inSeg(qSymShared,"__DATA")||inSeg(qSymShared,"__DATA_CONST"));
+  if(!ok) blog(@"queue-resolve segment-check FAIL");
+ }
+ return ok;
+}
+static void *qPlayerService(void){
+ if(!qSymShared||!qSymSvcMeta) return NULL;
+ void *raw=*(void**)qSymShared; if(!raw) return NULL;
+ void *expected=((void*(*)(long))qSymSvcMeta)(0);
+ uintptr_t p=(uintptr_t)raw;
+ if((p&0xF)||p<0x100000000ULL||!expected||(*(void**)p!=expected&&*(void**)(p+8)!=expected)) return NULL;
+ return raw;
+}
+static BOOL qValidateMeta(uintptr_t accessor,const char *expectName,const char *const *expectFields,uint32_t expectCount,
+                          uint32_t *offsetsOut,uint64_t *sizeOut,uint64_t *strideOut){
+ // Struct metadata: [kind=0x200][descriptor][field offsets uint32...].
+ // Descriptor: flags,parent,name,access,fields (relptrs), numFields,
+ // fieldOffsetVectorOffset (in words). Field descriptor records carry
+ // the field names; all must match before any offset is trusted.
+ void *meta=((void*(*)(long))accessor)(0);
+ if(!meta||((uintptr_t)meta&7)){ blog([NSString stringWithFormat:@"queue-meta %s fail meta=%p",expectName,meta]); return NO; }
+ uintptr_t kind=*(uintptr_t*)meta;
+ const unsigned char *desc=*(const unsigned char**)((const unsigned char*)meta+8);
+ if(kind!=0x200||!desc||((uintptr_t)desc&3)||(uintptr_t)desc<0x100000000ULL){
+  blog([NSString stringWithFormat:@"queue-meta %s fail kind=0x%lx desc=%p",expectName,(unsigned long)kind,desc]); return NO; }
+ int32_t nameRel=*(const int32_t*)(desc+8);
+ const char *name=(const char*)(desc+8+nameRel);
+ uint32_t numFields=*(const uint32_t*)(desc+20);
+ uint32_t fovOff=*(const uint32_t*)(desc+24);
+ if(strcmp(name,expectName)!=0||numFields!=expectCount||fovOff<1||fovOff>16){
+  blog([NSString stringWithFormat:@"queue-meta %s fail name=%s numFields=%u fovOff=%u",expectName,name,numFields,fovOff]); return NO; }
+ int32_t fieldsRel=*(const int32_t*)(desc+16);
+ const unsigned char *fd=desc+16+fieldsRel;
+ uint16_t fdKind=*(const uint16_t*)(fd+8);
+ uint16_t recSize=*(const uint16_t*)(fd+10);
+ uint32_t fdNum=*(const uint32_t*)(fd+12);
+ if(fdKind!=0||recSize<12||recSize>64||fdNum!=expectCount){
+  blog([NSString stringWithFormat:@"queue-meta %s fail fdKind=%u recSize=%u fdNum=%u",expectName,fdKind,recSize,fdNum]); return NO; }
+ for(uint32_t i=0;i<expectCount;i++){
+  const unsigned char *rec=fd+16+i*recSize;
+  int32_t fnRel=*(const int32_t*)(rec+8);
+  const char *fn=(const char*)(rec+8+fnRel);
+  if(strcmp(fn,expectFields[i])!=0){
+   blog([NSString stringWithFormat:@"queue-meta %s fail field[%u]=%s expect=%s",expectName,i,fn,expectFields[i]]); return NO; }
+ }
+ const void *vwt=*(const void**)((const unsigned char*)meta-8);
+ if(!vwt||((uintptr_t)vwt&7)){ blog([NSString stringWithFormat:@"queue-meta %s fail vwt=%p",expectName,vwt]); return NO; }
+ uint64_t size=*(const uint64_t*)((const unsigned char*)vwt+64);
+ uint64_t stride=*(const uint64_t*)((const unsigned char*)vwt+72);
+ if(size==0||size>4096||stride<size||stride>8192){
+  blog([NSString stringWithFormat:@"queue-meta %s fail size=%llu stride=%llu",expectName,size,stride]); return NO; }
+ const uint32_t *offs=(const uint32_t*)((const unsigned char*)meta+fovOff*8);
+ for(uint32_t i=0;i<expectCount;i++){
+  if(offs[i]>=size||(i>0&&offs[i]<offs[i-1])){
+   blog([NSString stringWithFormat:@"queue-meta %s fail offset[%u]=%u size=%llu",expectName,i,offs[i],size]); return NO; }
+  offsetsOut[i]=offs[i];
+ }
+ *sizeOut=size; if(strideOut) *strideOut=stride;
+ NSMutableString *os=[NSMutableString string];
+ for(uint32_t i=0;i<expectCount;i++) [os appendFormat:@"%s%u",i?",":"",offs[i]];
+ blog([NSString stringWithFormat:@"queue-meta %s ok size=%llu stride=%llu offsets=%@",expectName,size,stride,os]);
+ return YES;
+}
+static BOOL qValidateAll(void){
+ if(qTrackOK&&qAlbumOK) return YES;
+ static const char *trackFields[15]={"id","name","platformSong","artists","album","durationMS","alias","transNames","fee","mvID","trackNo","disc","noCopyright","isCloud","embeddedPrivilege"};
+ static const char *albumFields[3]={"id","name","picUrl"};
+ if(!qTrackOK) qTrackOK=qValidateMeta(qSymTrackMeta,"Track",trackFields,15,qTrackOff,&qTrackSize,&qTrackStride);
+ if(!qAlbumOK){ uint64_t st=0; qAlbumOK=qValidateMeta(qSymAlbumMeta,"AlbumRef",albumFields,3,qAlbumOff,&qAlbumSize,&st); }
+ return qTrackOK&&qAlbumOK;
+}
+// Read first element of an Array<Track> getter result. Returns dict or nil
+// (empty). Buffer is +1: released exactly once after copying strings out.
+static NSDictionary *qFirstTrack(uintptr_t getter,void *svc,NSString *src,long long *countOut){
+ CWBRet2 r=CWBSwiftCallRet2(getter,(__bridge id)svc);
+ uintptr_t buf=r.w0;
+ if(countOut) *countOut=-1;
+ if(!buf){ blog([NSString stringWithFormat:@"queue-read src=%@ buffer=nil",src]); return nil; }
+ if(!qPtrLike(buf)){ blog([NSString stringWithFormat:@"queue-read src=%@ buffer=0x%lx not-pointerlike",src,(unsigned long)buf]); return nil; }
+ int64_t count=*(const int64_t*)(buf+16);
+ if(countOut) *countOut=count;
+ if(count<0||count>200000){
+  blog([NSString stringWithFormat:@"queue-read src=%@ count=%lld unreasonable",src,count]);
+  qReleaseWord(buf); return nil; }
+ if(count==0){ qReleaseWord(buf); return nil; }
+ const unsigned char *elem=(const unsigned char*)(buf+32);
+ int64_t tid=*(const int64_t*)(elem+qTrackOff[0]);
+ uintptr_t nameW0=*(const uintptr_t*)(elem+qTrackOff[1]);
+ uintptr_t nameW1=*(const uintptr_t*)(elem+qTrackOff[1]+8);
+ const unsigned char *album=elem+qTrackOff[4];
+ uintptr_t albW0=*(const uintptr_t*)(album+qAlbumOff[1]);
+ uintptr_t albW1=*(const uintptr_t*)(album+qAlbumOff[1]+8);
+ uintptr_t picW0=*(const uintptr_t*)(album+qAlbumOff[2]);
+ uintptr_t picW1=*(const uintptr_t*)(album+qAlbumOff[2]+8);
+ int64_t durMS=*(const int64_t*)(elem+qTrackOff[5]);
+ NSString *title=qBridgeString(nameW0,nameW1,NO);
+ NSString *albumName=qBridgeString(albW0,albW1,NO);
+ NSString *pic=(picW1==0)?nil:qBridgeString(picW0,picW1,NO);
+ CWBRet2 ar=CWBSwiftCallRet2(qSymArtistNames,(__bridge id)(void*)elem);
+ NSString *artist=qBridgeString(ar.w0,ar.w1,YES);
+ qReleaseWord(buf);
+ if(!title.length){ blog([NSString stringWithFormat:@"queue-read src=%@ count=%lld title-empty id=%lld",src,count,tid]); return nil; }
+ return @{@"id":@(tid),@"title":title,@"artist":artist?:@"",@"album":albumName?:@"",
+          @"duration":@(durMS>0?durMS/1000.0:0),@"pic":pic?:@"",@"src":src};
+}
+static NSString *qNormalizeCoverURL(NSString *pic){
+ NSString *u=[pic stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+ if(!u.length) return nil;
+ if([u hasPrefix:@"http://"]) u=[@"https://" stringByAppendingString:[u substringFromIndex:7]];
+ u=[u stringByReplacingOccurrencesOfString:@"{size}" withString:@"500"];
+ NSURL *url=[NSURL URLWithString:u];
+ if(!url||![url.scheme isEqualToString:@"https"]||!url.host.length) return nil;
+ // NetEase CDN accepts a size param; signed URLs (Qishui etc.) must not
+ // have their query touched, so only add it for the NetEase host.
+ if([url.host containsString:@"music.126.net"]&&![u containsString:@"param="]){
+  u=[u stringByAppendingString:([u containsString:@"?"]?@"&param=500y500":@"?param=500y500")];
+ }
+ return u;
+}
+static void qDownloadCover(NSString *pic,long long tid,int gen){
+ NSString *norm=qNormalizeCoverURL(pic);
+ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+ if(!norm||!dir){ blog([NSString stringWithFormat:@"queue-cover skip id=%lld pic=%@",tid,pic?:@""]); return; }
+ NSString *name=[NSString stringWithFormat:@"next-cover-%lld-%@.jpg",tid,fnvHash([norm dataUsingEncoding:NSUTF8StringEncoding])];
+ NSURL *dest=[dir URLByAppendingPathComponent:name];
+ NSDictionary *attrs=[[NSFileManager defaultManager] attributesOfItemAtPath:dest.path error:nil];
+ if([attrs[NSFileSize] unsignedLongLongValue]>100){
+  dispatch_async(dispatch_get_main_queue(),^{
+   if(gen!=qGen) return;
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+   [d setObject:name forKey:@"nextCoverName"]; [d synchronize];
+   blog([NSString stringWithFormat:@"queue-cover cached id=%lld name=%@",tid,name]);
+   if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
+    reloadW(@"next-cover",realPlaying(),realPlaying());
+  });
+  return;
+ }
+ NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:norm]];
+ req.timeoutInterval=15;
+ blog([NSString stringWithFormat:@"queue-cover download id=%lld host=%@",tid,[NSURL URLWithString:norm].host?:@""]);
+ NSURLSessionDataTask *task=[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
+  long status=[resp isKindOfClass:NSHTTPURLResponse.class]?[(NSHTTPURLResponse*)resp statusCode]:-1;
+  UIImage *img=(!err&&status==200&&data.length)?[UIImage imageWithData:data]:nil;
+  if(!img){
+   blog([NSString stringWithFormat:@"queue-cover fail id=%lld status=%ld bytes=%lu err=%@",tid,status,(unsigned long)data.length,err.localizedDescription?:@""]);
+   return;
+  }
+  CGFloat px=MAX(img.size.width,img.size.height)*img.scale;
+  UIImage *out=img;
+  if(px>360){ CGFloat s=360/px; CGSize sz=CGSizeMake(img.size.width*s,img.size.height*s);
+   out=[[[UIGraphicsImageRenderer alloc] initWithSize:sz] imageWithActions:^(UIGraphicsImageRendererContext *ctx){ [img drawInRect:CGRectMake(0,0,sz.width,sz.height)]; }];
+  }
+  NSData *jpeg=UIImageJPEGRepresentation(out,0.85);
+  if(!jpeg.length||![jpeg writeToURL:dest atomically:YES]){
+   blog([NSString stringWithFormat:@"queue-cover fail id=%lld write-failed",tid]); return; }
+  dispatch_async(dispatch_get_main_queue(),^{
+   if(gen!=qGen){ blog([NSString stringWithFormat:@"queue-cover stale gen=%d latest=%d id=%lld",gen,qGen,tid]); return; }
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+   [d setObject:name forKey:@"nextCoverName"]; [d synchronize];
+   blog([NSString stringWithFormat:@"queue-cover ok id=%lld name=%@ bytes=%lu app=%@",tid,name,(unsigned long)jpeg.length,appStateStr()]);
+   // Background/inactive reload may be deferred by the system, but the
+   // pre-scheduled frame takes effect at the next provider wake (home
+   // return force-refresh is device-confirmed). While active in Coda the
+   // resign-active force-refresh covers it, so save the reload budget.
+   if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
+    reloadW(@"next-cover",realPlaying(),realPlaying());
+  });
+ }];
+ [task resume];
+}
+static void qWriteNext(NSDictionary *next,NSString *reason,NSString *detail){
+ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+ if(!next){
+  clearNextFields(d); [d synchronize];
+  blog([NSString stringWithFormat:@"queue-next none reason=%@ %@",reason,detail?:@""]);
+  return;
+ }
+ [d setObject:next[@"title"] forKey:@"nextTitle"];
+ [d setObject:next[@"artist"]?:@"" forKey:@"nextArtist"];
+ [d setObject:next[@"album"]?:@"" forKey:@"nextAlbum"];
+ [d setDouble:[next[@"duration"] doubleValue] forKey:@"nextDuration"];
+ [d setObject:next[@"id"]?:@0 forKey:@"nextId"];
+ [d setObject:@"" forKey:@"nextCoverName"];
+ [d setObject:trueTitle?:@"" forKey:@"nextForTitle"];
+ [d setDouble:trueDur forKey:@"nextForDuration"];
+ [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"nextStamp"];
+ [d synchronize];
+ blog([NSString stringWithFormat:@"queue-next title=%@ artist=%@ album=%@ id=%@ dur=%.1f src=%@ reason=%@ %@ app=%@",
+  next[@"title"],next[@"artist"]?:@"",next[@"album"]?:@"",next[@"id"],[next[@"duration"] doubleValue],
+  next[@"src"]?:@"",reason,detail?:@"",appStateStr()]);
+}
+static void qRefresh(NSString *reason){
+ int gen=++qGen;
+ @try{
+  if(!qResolve()){ qWriteNext(nil,reason,@"resolve-fail"); return; }
+  void *svc=qPlayerService();
+  if(!svc){ qWriteNext(nil,reason,@"svc-nil-or-invalid"); return; }
+  if(!qValidateAll()){ qWriteNext(nil,reason,@"meta-validation-fail"); return; }
+  BOOL isFM=(CWBSwiftCallRet2(qSymIsFM,(__bridge id)svc).w0&1)!=0;
+  long long repeat=(long long)(CWBSwiftCallRet2(qSymRepeat,(__bridge id)svc).w0&0xFF);
+  NSString *detail=[NSString stringWithFormat:@"fm=%d repeat=%lld cur=%@",isFM,repeat,trueTitle?:@""];
+  NSDictionary *next=nil; long long count=-1;
+  if(isFM){
+   next=qFirstTrack(qSymFM,svc,@"fmUpcoming",&count);
+   detail=[detail stringByAppendingFormat:@" fmCount=%lld",count];
+  }else if(repeat==2){
+   if(trueTitle.length){
+    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+    next=@{@"id":@(-1),@"title":trueTitle,@"artist":trueArtist?:@"",@"album":trueAlbum?:@"",
+           @"duration":@(trueDur),@"pic":@"",@"src":@"repeat-one"};
+    qWriteNext(next,reason,detail);
+    NSString *curCover=[d stringForKey:@"coverName"]?:@"";
+    if(curCover.length){ [d setObject:curCover forKey:@"nextCoverName"]; [d synchronize]; }
+    if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
+     reloadW(@"next-ready",realPlaying(),realPlaying());
+   }else qWriteNext(nil,reason,[detail stringByAppendingString:@" repeat-one-no-current"]);
+   return;
+  }else{
+   next=qFirstTrack(qSymUpcoming,svc,@"upcoming",&count);
+   detail=[detail stringByAppendingFormat:@" upcomingCount=%lld",count];
+   if(!next&&repeat==1){
+    long long ac=-1;
+    next=qFirstTrack(qSymActive,svc,@"activeQueue-first",&ac);
+    detail=[detail stringByAppendingFormat:@" activeCount=%lld",ac];
+   }
+  }
+  if(!next){ qWriteNext(nil,reason,detail); return; }
+  qWriteNext(next,reason,detail);
+  NSString *pic=next[@"pic"];
+  if(pic.length) qDownloadCover(pic,[next[@"id"] longLongValue],gen);
+  else{
+   blog([NSString stringWithFormat:@"queue-cover none id=%@ title=%@",next[@"id"],next[@"title"]]);
+   if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
+    reloadW(@"next-ready",realPlaying(),realPlaying());
+  }
+ } @catch(id e){
+  blog([NSString stringWithFormat:@"queue-next fail reason=%@ exception=%@",reason,e]);
+  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+  clearNextFields(d); [d synchronize];
+ }
+}
+static void scheduleQueueRefresh(NSString *reason){
+ // Debounced: track change emits several writes; queue state settles
+ // within ~1s. Never call upcomingTracks per second (copies up to 200).
+ int gen=++qSchedGen;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+  if(gen!=qSchedGen) return;
+  qRefresh(reason);
  });
 }
 
@@ -318,11 +647,11 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- loadHandledStamp(); blog([NSString stringWithFormat:@"bridge12 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"bridge18 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); if([n.name isEqualToString:UIApplicationWillEnterForegroundNotification]||[n.name isEqualToString:UIApplicationDidBecomeActiveNotification]) forceRefresh(@"foreground-return"); else forceRefresh(@"resign-active"); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ blog([NSString stringWithFormat:@"bridge12 bundle=%@ app=%@",[NSBundle mainBundle].bundleIdentifier?:@"?",appStateStr()]); CWBLogWidgetConfigs(); writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ blog([NSString stringWithFormat:@"bridge18 bundle=%@ app=%@",[NSBundle mainBundle].bundleIdentifier?:@"?",appStateStr()]); CWBLogWidgetConfigs(); writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); scheduleQueueRefresh(@"launch"); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
@@ -335,6 +664,16 @@ __attribute__((constructor)) static void initBridge(void){
    double stored=[d doubleForKey:@"elapsed"]+(playing?MAX(0,[NSDate date].timeIntervalSince1970-[d doubleForKey:@"stamp"]):0);
    BOOL mismatch=playing!=[d boolForKey:@"playing"] || (el<5 && prevElapsed>5); // elapsed snapshot is stale between writes; identity judged in writeInfo hook
    if(mismatch) blog([NSString stringWithFormat:@"poll mismatch keyChanged=%d real=%d sharedPlaying=%d el=%.2f stored=%.2f desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ %@",![key isEqualToString:lastKey],playing,[d boolForKey:@"playing"],el,stored,desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,appStateStr(),info[MPMediaItemPropertyTitle]?:@"",sharedStateStr()]);
+   // Near song end, re-read the queue once per song so a queue edited
+   // mid-song (or a prediction that failed at track start) is refreshed
+   // before the widget needs the pre-scheduled next frame.
+   double durS=[d doubleForKey:@"duration"];
+   if(playing&&durS>0&&stored>0&&durS-stored<25&&durS-stored>0){
+     NSString *nk=[NSString stringWithFormat:@"%@|%.0f",trueTitle?:@"",durS];
+     if(![nk isEqualToString:qLastNearEndKey]){ qLastNearEndKey=[nk copy];
+       blog([NSString stringWithFormat:@"queue near-end remaining=%.1f title=%@",durS-stored,trueTitle?:@""]);
+       scheduleQueueRefresh(@"near-end"); }
+   }
    if(mismatch) writeInfo(info,NO);
  }];
 }
