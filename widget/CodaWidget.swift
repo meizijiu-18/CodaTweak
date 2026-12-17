@@ -38,7 +38,7 @@ extension View{
 struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
- func perform()async throws->some IntentResult & OpensIntent{
+ func perform()async throws->some IntentResult{
   let d=UserDefaults(suiteName:groupID)
   let cur=d?.bool(forKey:"playing") ?? false
   let desired = !cur
@@ -63,13 +63,20 @@ struct TogglePlayIntent:AudioPlaybackIntent{
    try? await Task.sleep(nanoseconds:100_000_000)
   }
   wlog("intent ack acked=\(acked) stamp=\(stamp) openApp=\(!acked)")
-  // ForegroundContinuableIntent is unavailable in app extensions
-  // (CI-proven). Open Coda via its URL scheme (added to app Info.plist
-  // in the IPA) through OpenURLIntent when bridge did not ack.
-  if #available(iOS 18.0,*){
-   return .result(opensIntent: acked ? nil : OpenURLIntent(URL(string:"coda-widget://open")!))
+  // ForegroundContinuableIntent unavailable in extensions and
+  // OpensIntent cannot be conditional (both CI-proven). On ack timeout
+  // ask UIApplication (runtime lookup, extension has no compile-time
+  // access) to open Coda's URL scheme (added to app Info.plist in IPA).
+  if !acked{
+   let url=URL(string:"coda-widget://open")!
+   var opened=false
+   if let cls=NSClassFromString("UIApplication") as? NSObject.Type,
+      let app=cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject{
+    opened=app.perform(NSSelectorFromString("openURL:"),with:url) != nil
+   }
+   wlog("intent openApp attempt opened=\(opened) url=\(url)")
   }
-  return .result(opensIntent: nil)
+  return .result()
  }
 }
 struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
