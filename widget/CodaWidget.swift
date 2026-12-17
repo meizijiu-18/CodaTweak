@@ -38,14 +38,14 @@ extension View{
 struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
- // bridge24: log proved UIApplication is unavailable in the widget
- // extension (openApp attempt appFound=false, modern=not-tried), so
- // openURL from perform() can never work. iOS 26 dynamic foreground
- // mode is the sanctioned conditional route: start in background,
- // escalate with continueInForeground only when the bridge heartbeat
- // is stale (app suspended/killed) or no ack arrives.
- @available(iOS 26.0,*)
- static var supportedModes:IntentModes{[.background,.foreground(.dynamic)]}
+ // bridge25: state-separated tap. This intent is only bound while
+ // PLAYING (app alive with audio session, bridge polling), so pause
+ // is instant. bridge24 device log proved BOTH conditional-open
+ // routes dead in widget intent context: continueInForeground
+ // foreground-FAIL LNActionExecutorErrorDomain Code=2018 (canContinue
+ // =true, system refused, 6 attempts) and URL scheme appFound=false.
+ // Paused tap therefore uses PlayOpenIntent below (openAppWhenRun,
+ // the system-sanctioned host-app open) instead of retrying those.
  func perform()async throws->some IntentResult{
   let t0=Date().timeIntervalSince1970
   func el()->String{String(format:"%.3f",Date().timeIntervalSince1970-t0)}
@@ -59,16 +59,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   let desired = !cur
   let stamp=t0
   wlog("intent begin cur=\(cur) desired=\(desired) stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
-  let staleBeat=desired && (hbAge>3 || hbAge<0)
-  if staleBeat{
-   // App likely suspended/killed: keep paused form (no empty playing
-   // animation), command file still carries desired=play for when
-   // the app foregrounds. Picture flips only on real playback write.
-   d?.set(false,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
-   wlog("intent stale-heartbeat hbAge=\(String(format:"%.2f",hbAge)) keepPausedForm=true stamp=\(stamp)")
-  }else{
-   d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
-  }
+  d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
   d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
   d?.synchronize()
   if let dir=dir{
@@ -86,37 +77,6 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   // verify runs async in the bridge; on MISMATCH it reverts the
   // form and tries opening Coda, logging every step. No ack in
   // 0.7s = app killed/unresponsive: try opening Coda here.
-  func tryForeground(_ why:String)async{
-   if #available(iOS 26.0,*){
-    let can=systemContext.currentMode.canContinueInForeground
-    wlog("intent openApp attempt method=continueInForeground why=\(why) canContinue=\(can) stamp=\(stamp) elapsed=\(el())")
-    if can{
-     do{ try await continueInForeground(alwaysConfirm:false)
-      wlog("intent openApp foreground-ok why=\(why) stamp=\(stamp) elapsed=\(el())")
-     }catch{
-      wlog("intent openApp foreground-FAIL why=\(why) error=\(error) stamp=\(stamp) elapsed=\(el())")
-     }
-    }
-   }else{
-    wlog("intent openApp attempt method=none pre-iOS26 why=\(why) stamp=\(stamp) elapsed=\(el())")
-   }
-   // Legacy URL attempt kept only as logged evidence: UIApplication
-   // is unavailable in extensions (bridge23 appFound=false).
-   let url=URL(string:"coda-widget://open")!
-   var appFound=false
-   if let cls=NSClassFromString("UIApplication") as? NSObject.Type,
-      let app=cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject{
-    appFound=true
-    _=app.perform(NSSelectorFromString("openURL:"),with:url)
-   }
-   wlog("intent openApp attempt method=urlScheme appFound=\(appFound) stamp=\(stamp) elapsed=\(el()) url=\(url)")
-  }
-  if staleBeat{
-   wlog("intent ack-wait skipped stale-heartbeat stamp=\(stamp) elapsed=\(el())")
-   await tryForeground("stale-heartbeat")
-   wlog("intent return-open stamp=\(stamp) elapsed=\(el())")
-   return .result()
-  }
   let ackURL=dir?.appendingPathComponent("ack.txt")
   var acked=false
   for _ in 0..<14{
@@ -128,12 +88,51 @@ struct TogglePlayIntent:AudioPlaybackIntent{
    wlog("intent return-fast stamp=\(stamp) elapsed=\(el())")
    return .result()
   }
-  // No ack: revert optimistic form, then foreground the app.
-  d?.set(cur,forKey:"playing"); d?.synchronize()
+  // No ack while playing form shown: app died under a stale playing
+  // entry. Revert form to real (paused) state; next tap is then the
+  // paused-state PlayOpenIntent, which opens Coda. No conditional
+  // foreground attempt here: bridge24 log proved it refused.
+  d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying"); d?.synchronize()
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-  wlog("intent form-reverted playing=\(cur) stamp=\(stamp) elapsed=\(el())")
-  await tryForeground("no-ack")
-  wlog("intent return-open stamp=\(stamp) elapsed=\(el())")
+  wlog("intent form-reverted playing=false reason=no-ack stamp=\(stamp) elapsed=\(el())")
+  wlog("intent return-noack stamp=\(stamp) elapsed=\(el())")
+  return .result()
+ }
+}
+
+// bridge25: paused-state tap. Paused app gets suspended by the system
+// (no audio session), bridge polling stops, command file无人执行 --
+// device-proven bridge23/24 (heartbeatAge 7-14s, no ack). There is no
+// sanctioned background wake for this; silent-audio keepalive was NOT
+// added (battery, needs owner consent). openAppWhenRun is the system
+// route to open the host app from a widget button: perform() writes
+// desired=play command, system foregrounds Coda, bridge executes the
+// recent desired=play command on DidBecomeActive/timer (bridge24 kept
+// pre-launch desired=play, drops desired=pause; stale limit 10s;
+// launch defer 2.5s then 1s timer retries). Form flips to playing
+// only on the bridge's real playback write, no empty animation.
+struct PlayOpenIntent:AppIntent{
+ static var title:LocalizedStringResource="打开 Coda 并播放"
+ static var isDiscoverable=false
+ static var openAppWhenRun=true
+ func perform()async throws->some IntentResult{
+  let t0=Date().timeIntervalSince1970
+  let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)
+  var hbAge = -1.0; var hbState="none"
+  if let dir=dir,let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8){
+   let parts=t.split(separator:" "); if parts.count>=2{ hbAge=t0-(Double(parts[0]) ?? t0); hbState=String(parts[1]) }
+  }
+  let d=UserDefaults(suiteName:groupID)
+  let stamp=t0
+  wlog("intent play-open begin desired=true stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
+  d?.set(true,forKey:"desiredPlaying")
+  d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
+  d?.synchronize()
+  if let dir=dir{
+   try? "\(stamp) 1".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8)
+  }
+  CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
+  wlog("intent play-open cmd-written stamp=\(stamp) elapsed=\(String(format:"%.3f",Date().timeIntervalSince1970-t0))")
   return .result()
  }
 }
@@ -348,7 +347,14 @@ struct WidgetView:View{
      }
     }else{Image(systemName:"music.note").font(.system(size:44)).foregroundColor(.gray)}
     if #available(iOS 17.0,*){
-     Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
+     // bridge25 state-separated tap, full area both states (no layout
+     // or animation change): playing -> pause intent in place;
+     // paused -> open Coda + desired=play command.
+     if playing{
+      Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
+     }else{
+      Button(intent:PlayOpenIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
+     }
     }
    }.frame(width:w,height:h).clipped()
     .modifier(AdaptiveBG(bg:bg))
