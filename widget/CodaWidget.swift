@@ -64,7 +64,17 @@ struct Provider:TimelineProvider{
   let stamp=d?.double(forKey:"stamp") ?? date.timeIntervalSince1970
   var el=base+(playing ? max(0,date.timeIntervalSince1970-stamp):0); if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
-  if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url){img=UIImage(data:data)}
+  if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url),let raw=UIImage(data:data){
+   // Downsample before archiving: the clock-hand effect itself is smooth
+   // (constant angular velocity, no fps parameter), but rotating a
+   // full-resolution cover makes the render server resample a huge
+   // bitmap every frame and it visibly stutters. 360px is >2x the small
+   // widget disc, so paused full-cover stays sharp.
+   let maxPx:CGFloat=360; let px=max(raw.size.width,raw.size.height)*raw.scale
+   if px>maxPx{ let s=maxPx/px; let sz=CGSize(width:raw.size.width*s,height:raw.size.height*s)
+    img=UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
+   }else{ img=raw }
+  }
   let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0))") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img)
  }
