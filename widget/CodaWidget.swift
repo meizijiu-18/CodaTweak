@@ -35,7 +35,7 @@ func applyMod<V:View,M:ViewModifier>(_ view:V,modifier:M)->some View{view.modifi
 extension View{
  func clockHandSpin(period:Double)->some View{applyClockHand(self,period:period)}
 }
-struct TogglePlayIntent:AudioPlaybackIntent{
+struct TogglePlayIntent:AudioPlaybackIntent,ForegroundContinuableIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
  func perform()async throws->some IntentResult{
@@ -52,6 +52,20 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   wlog("intent cur=\(cur) desired=\(desired) stamp=\(stamp) title=\(d?.string(forKey:"title") ?? "")")
   CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
+  // bridge16: if app was killed / bridge unresponsive, no ack arrives.
+  // Wait briefly for bridge ack (ack.txt with this command stamp); on
+  // timeout continue in foreground, which opens Coda. Normal background
+  // playback acks in well under a second and app stays closed.
+  let ackURL=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent("ack.txt")
+  var acked=false
+  for _ in 0..<18{
+   if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
+   try? await Task.sleep(nanoseconds:100_000_000)
+  }
+  wlog("intent ack acked=\(acked) stamp=\(stamp) openApp=\(!acked)")
+  if !acked{
+   throw needsToContinueInForegroundError("Coda 未响应，打开 Coda"){}
+  }
   return .result()
  }
 }
