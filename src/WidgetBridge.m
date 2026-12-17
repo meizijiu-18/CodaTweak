@@ -661,6 +661,70 @@ static void cwbEnsureCopyLogButton(void){
  } @catch(id e){}
 }
 
+
+// bridge26: widget paused tap is a system Link to
+// coda-widget://open?play=1 (openAppWhenRun intent never ran on
+// device, bridge25 log: no intent line at all). System foregrounds
+// the scheme registrant; bridge must see the URL to auto-play, and
+// must NOT play on manual open (no URL). Hook host delegate/scene
+// openURL callbacks by swizzling whatever classes exist at runtime,
+// retrying until installed (delegate may not exist in constructor).
+static void cwbHandleWidgetURL(NSURL *url, NSString *via){
+ if(!url) return;
+ blog([NSString stringWithFormat:@"url-open via=%@ url=%@ app=%@ real=%d %@",via,url.absoluteString?:@"?",appStateStr(),realPlaying(),sharedStateStr()]);
+ if(![url.scheme isEqualToString:@"coda-widget"]) return;
+ BOOL play=[url.query containsString:@"play=1"];
+ blog([NSString stringWithFormat:@"url-open widget play=%d via=%@",play,via]);
+ if(!play) return;
+ double stamp=[NSDate date].timeIntervalSince1970;
+ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+ [d setBool:YES forKey:@"desiredPlaying"]; [d setDouble:stamp forKey:@"commandStamp"]; [d setDouble:stamp forKey:@"stamp"]; [d synchronize];
+ NSURL *cu=groupURL(@"command.txt");
+ if(cu) [[NSString stringWithFormat:@"%.3f 1",stamp] writeToURL:cu atomically:YES encoding:NSUTF8StringEncoding error:nil];
+ blog([NSString stringWithFormat:@"url-open pendingPlay cmd-written stamp=%.3f",stamp]);
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.3*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ onToggle(NULL,NULL,NULL,NULL,NULL); });
+}
+typedef BOOL (*CWBOpenURLIMP)(id,SEL,UIApplication*,NSURL*,NSDictionary*);
+static CWBOpenURLIMP cwbOrigOpenURL=NULL;
+static BOOL cwb_app_openURL(id self,SEL _cmd,UIApplication *app,NSURL *url,NSDictionary *opts){
+ cwbHandleWidgetURL(url,@"appDelegate-openURL");
+ return cwbOrigOpenURL?cwbOrigOpenURL(self,_cmd,app,url,opts):YES;
+}
+typedef void (*CWBSceneURLIMP)(id,SEL,UIScene*,NSSet*);
+static CWBSceneURLIMP cwbOrigSceneURL=NULL;
+static void cwb_scene_openURL(id self,SEL _cmd,UIScene *scene,NSSet *ctxs){
+ for(id ctx in ctxs){ NSURL *u=nil; @try{ u=[ctx valueForKey:@"URL"]; } @catch(id e){} cwbHandleWidgetURL(u,@"scene-openURLContexts"); }
+ if(cwbOrigSceneURL) cwbOrigSceneURL(self,_cmd,scene,ctxs);
+}
+typedef void (*CWBSceneConnectIMP)(id,SEL,UIScene*,UISceneSession*,UISceneConnectionOptions*);
+static CWBSceneConnectIMP cwbOrigSceneConnect=NULL;
+static void cwb_scene_connect(id self,SEL _cmd,UIScene *scene,UISceneSession *session,UISceneConnectionOptions *opts){
+ for(id ctx in opts.URLContexts){ NSURL *u=nil; @try{ u=[ctx valueForKey:@"URL"]; } @catch(id e){} cwbHandleWidgetURL(u,@"scene-connect-URLContexts"); }
+ if(cwbOrigSceneConnect) cwbOrigSceneConnect(self,_cmd,scene,session,opts);
+}
+static BOOL cwbURLHookInstalled=NO;
+static void cwbInstallURLHook(void){
+ if(cwbURLHookInstalled) return;
+ @try{
+  id del=[UIApplication sharedApplication].delegate;
+  NSMutableArray *classes=[NSMutableArray array];
+  if(del) [classes addObject:[del class]];
+  for(UIScene *sc in [UIApplication sharedApplication].connectedScenes){ if(sc.delegate) [classes addObject:[sc.delegate class]]; }
+  BOOL any=NO;
+  for(Class cls in classes){
+   Method m=class_getInstanceMethod(cls,@selector(application:openURL:options:));
+   if(m && !cwbOrigOpenURL){ cwbOrigOpenURL=(CWBOpenURLIMP)method_getImplementation(m); method_setImplementation(m,(IMP)cwb_app_openURL); any=YES; blog([NSString stringWithFormat:@"url-hook installed appDelegate=%@ openURL=1",NSStringFromClass(cls)]); }
+   else if(!m && del && cls==[del class]){ class_addMethod(cls,@selector(application:openURL:options:),(IMP)cwb_app_openURL,"c@:@@@"); any=YES; blog([NSString stringWithFormat:@"url-hook added appDelegate=%@ openURL=1 (host had none)",NSStringFromClass(cls)]); }
+   Method sm=class_getInstanceMethod(cls,@selector(scene:openURLContexts:));
+   if(sm && !cwbOrigSceneURL){ cwbOrigSceneURL=(CWBSceneURLIMP)method_getImplementation(sm); method_setImplementation(sm,(IMP)cwb_scene_openURL); any=YES; blog([NSString stringWithFormat:@"url-hook installed sceneDelegate=%@ openURLContexts=1",NSStringFromClass(cls)]); }
+   Method cm=class_getInstanceMethod(cls,@selector(scene:willConnectToSession:options:));
+   if(cm && !cwbOrigSceneConnect){ cwbOrigSceneConnect=(CWBSceneConnectIMP)method_getImplementation(cm); method_setImplementation(cm,(IMP)cwb_scene_connect); any=YES; blog([NSString stringWithFormat:@"url-hook installed sceneDelegate=%@ connect=1",NSStringFromClass(cls)]); }
+  }
+  if(any) cwbURLHookInstalled=YES;
+  else blog([NSString stringWithFormat:@"url-hook NOT installed yet delegate=%@ scenes=%lu",del?NSStringFromClass([del class]):@"none",(unsigned long)[UIApplication sharedApplication].connectedScenes.count]);
+ } @catch(id e){ blog([NSString stringWithFormat:@"url-hook EXCEPTION %@",e]); }
+}
+
 __attribute__((constructor)) static void initBridge(void){
  NSString *exe=[NSBundle mainBundle].executablePath.lastPathComponent;
  if(![exe isEqualToString:@"CodaIOS"]) return;
@@ -668,9 +732,12 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- loadHandledStamp(); blog([NSString stringWithFormat:@"bridge23 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"bridge26 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); if([n.name isEqualToString:UIApplicationWillEnterForegroundNotification]||[n.name isEqualToString:UIApplicationDidBecomeActiveNotification]) forceRefresh(@"foreground-return"); else forceRefresh(@"resign-active"); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
+ [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ cwbInstallURLHook(); }];
+ dispatch_async(dispatch_get_main_queue(),^{ cwbInstallURLHook(); });
+ for(double t=0.5;t<=4.01;t+=0.5) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(t*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ cwbInstallURLHook(); });
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ blog([NSString stringWithFormat:@"bridge18 bundle=%@ app=%@",[NSBundle mainBundle].bundleIdentifier?:@"?",appStateStr()]); CWBLogWidgetConfigs(); writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); scheduleQueueRefresh(@"launch"); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
