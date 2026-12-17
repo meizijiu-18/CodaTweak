@@ -15,16 +15,28 @@ import Foundation
 // configs empty => identity mismatch; configs present but no provider
 // after FIRE => system deferral/budget.
 
-import Security
-// Other-certificate fix: resolve App Group from own entitlements
-// (prefer hardcoded owner group when entitled, else first group.*).
+
+// Other-certificate fix: discover App Group from the embedded
+// provisioning profile (host app bundle; appex reads the same
+// host profile). Prefer hardcoded owner group when entitled,
+// else first entitled group.*, else fallback. (SecTask APIs are
+// macOS-only in the SDK.)
 func resolvedGroupID(_ fallback:String)->String{
- guard let task=SecTaskCreateFromSelf(nil),
-       let val=SecTaskCopyValueForEntitlement(task,"com.apple.security.application-groups" as CFString,nil)
- else{ return fallback }
- let groups=val.takeRetainedValue() as? [String] ?? []
- if groups.contains(fallback){ return fallback }
- return groups.first(where:{$0.hasPrefix("group.")}) ?? fallback
+ let bundle=Bundle.main.bundleURL
+ let candidates=[bundle.appendingPathComponent("embedded.mobileprovision"),
+                 bundle.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("embedded.mobileprovision")]
+ for url in candidates{
+  guard let raw=try? Data(contentsOf:url),
+        let start=raw.range(of:Data("<?xml".utf8)),
+        let end=raw.range(of:Data("</plist>".utf8),options:.backwards) else{ continue }
+  let plist=raw.subdata(in:start.lowerBound..<end.upperBound)
+  guard let root=try? PropertyListSerialization.propertyList(from:plist,options:[],format:nil) as? [String:Any],
+        let ent=root["Entitlements"] as? [String:Any],
+        let groups=ent["com.apple.security.application-groups"] as? [String],!groups.isEmpty else{ continue }
+  if groups.contains(fallback){ return fallback }
+  return groups.first(where:{$0.hasPrefix("group.")}) ?? fallback
+ }
+ return fallback
 }
 private let cwbGroupID = resolvedGroupID("group.a4cb01159be1f588.1")
 private let cwbKind = "CodaPlayerWidget"
