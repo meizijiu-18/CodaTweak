@@ -36,6 +36,18 @@
 
 官方 IPA 只在本地读，永远不会上传到任何地方。注入由用户自己做。
 
+## 小组件与改包名（bundle ID）
+
+v2.0 起带播放器小组件（小号/中号）。改主包名时，小组件包名必须同步改：小组件包名 = 改后的主包名 + `.widget` 后缀。例如主包改成 `com.example.coda`，小组件就改成 `com.example.coda.widget`。只改主包、不改小组件，小组件会读不到数据或直接白屏。
+
+全能签里改小组件 bundle ID 的路径：
+
+**全能签签名配置 → 修改 App 包内文件 → PlugIns → CodaWidget.appex → Info.plist → CFBundleIdentifier 改为“主包名.widget” → 保存**
+
+![全能签改小组件 bundleID 图例](docs/images/quannengqian-widget-bundleid.jpg)
+
+改 ID 后是另一个 app，数据不带过去，小组件要重新添加。签名时不要导入 entitlements 文件，保留 `PlugIns/CodaWidget.appex`，独立安装，不要用 LiveContainer。
+
 ## 更新记录
 
 ### v1.36（2026-12-16）
