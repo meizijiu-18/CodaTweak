@@ -59,6 +59,18 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   let desired = !cur
   let stamp=t0
   wlog("intent begin cur=\(cur) desired=\(desired) stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
+  // bridge26 hybrid: paused + stale heartbeat = app suspended, a
+  // command would无人执行 and intent cannot open the app (dead
+  // routes bridge24/25). Switch widget to Link form; next tap opens
+  // Coda and auto-plays via URL callback. Fresh heartbeat falls
+  // through to direct toggle play, no app open.
+  if desired && hbAge>3{
+   d?.set(true,forKey:"tapLink"); d?.synchronize()
+   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
+   wlog("intent direct-play stale-heartbeat heartbeatAge=\(String(format:"%.2f",hbAge)) switch-to-link stamp=\(stamp) elapsed=\(el())")
+   return .result()
+  }
+  if desired{ wlog("intent direct-play fresh-heartbeat heartbeatAge=\(String(format:"%.2f",hbAge)) stamp=\(stamp)") }
   d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
   d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
   d?.synchronize()
@@ -85,6 +97,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   }
   wlog("intent ack-wait acked=\(acked) stamp=\(stamp) elapsed=\(el())")
   if acked{
+   d?.set(false,forKey:"tapLink"); d?.synchronize()
    wlog("intent return-fast stamp=\(stamp) elapsed=\(el())")
    return .result()
   }
@@ -92,9 +105,11 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   // entry. Revert form to real (paused) state; next tap is then the
   // paused-state PlayOpenIntent, which opens Coda. No conditional
   // foreground attempt here: bridge24 log proved it refused.
-  d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying"); d?.synchronize()
+  d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying")
+  if desired{ d?.set(true,forKey:"tapLink") }
+  d?.synchronize()
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-  wlog("intent form-reverted playing=false reason=no-ack stamp=\(stamp) elapsed=\(el())")
+  wlog("intent form-reverted playing=false reason=no-ack desired=\(desired) switch-to-link=\(desired) stamp=\(stamp) elapsed=\(el())")
   wlog("intent return-noack stamp=\(stamp) elapsed=\(el())")
   return .result()
  }
@@ -111,7 +126,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
+struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
 struct Provider:TimelineProvider{
  func loadCover(_ name:String?)->UIImage?{
   guard let name=name,!name.isEmpty,
@@ -157,8 +172,17 @@ struct Provider:TimelineProvider{
     img=UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
    }else{ img=raw }
   }
-  let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : "paused-link-open") playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970))") }
-  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img)
+  // bridge26 hybrid: paused tap direct-plays while the app is still
+  // alive (fresh heartbeat), and only becomes a Link that opens Coda
+  // once the app is suspended (stale heartbeat) or a direct attempt
+  // got no ack (tapLink flag set by the intent).
+  var hbAge=999.0
+  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID),
+     let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8),
+     let first=t.split(separator:" ").first,let hb=Double(first){ hbAge=date.timeIntervalSince1970-hb }
+  let tapLink=!playing && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
+  let plog="\(playing)|\(tapLink)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970))") }
+  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
@@ -197,8 +221,16 @@ struct Provider:TimelineProvider{
    d?.set(now.timeIntervalSince1970+3600,forKey:"nextPolicyStamp"); d?.synchronize()
    wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after3600 renewIn=3600 family=\(context.family)")
    completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
+  }else if !e.tapLink{
+   // App may suspend seconds after pausing; pre-schedule the Link
+   // form so a later tap opens Coda without needing a provider wake.
+   var linkEntry=e; linkEntry.tapLink=true
+   let linkDate=now.addingTimeInterval(8)
+   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true)
+   wlog("provider timeline entries=2 playing=false tapMode=paused-direct-play->paused-link-open in=8 title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
+   completion(Timeline(entries:[e,linkEntry],policy:.after(now.addingTimeInterval(3600))))
   }else{
-   wlog("provider timeline entries=1 playing=false title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
+   wlog("provider timeline entries=1 playing=false tapMode=paused-link-open title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
    completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
   }
  }
@@ -326,7 +358,7 @@ struct WidgetView:View{
      // or animation change): playing -> pause intent in place;
      // paused -> system Link opens Coda via coda-widget://open?play=1,
      // bridge auto-plays on the URL callback.
-     if playing{
+     if playing || !entry.tapLink{
       Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
      }else{
       Link(destination:URL(string:"coda-widget://open?play=1")!){Color.clear.frame(width:w,height:h)}
