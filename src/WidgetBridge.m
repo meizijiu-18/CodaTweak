@@ -10,6 +10,14 @@
 static NSString *const G=@"group.a4cb01159be1f588.1";
 static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void blog(NSString *msg);
+// handledStamp must survive relaunch: command.txt stays in the App Group
+// container, and an in-memory stamp resets to 0 on every launch, so an
+// already-executed pause command was replayed after relaunch (log: age
+// 25.28 / 50.57 desired=0 toggled autoplay back to paused).
+static NSURL *groupURL(NSString *name){ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G]; return dir?[dir URLByAppendingPathComponent:name]:nil; }
+static void loadHandledStamp(void){ NSURL *u=groupURL(@"handled-stamp.txt"); NSString *t=u?[NSString stringWithContentsOfURL:u encoding:NSUTF8StringEncoding error:nil]:nil; double v=[t doubleValue]; if(v>handledStamp) handledStamp=v; }
+static void persistHandledStamp(void){ NSURL *u=groupURL(@"handled-stamp.txt"); if(u) [[NSString stringWithFormat:@"%.3f",handledStamp] writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+static void deleteCommandIfUnchanged(NSString *txt){ NSURL *u=groupURL(@"command.txt"); if(!u) return; NSString *cur=[NSString stringWithContentsOfURL:u encoding:NSUTF8StringEncoding error:nil]; if([cur isEqualToString:txt]) [[NSFileManager defaultManager] removeItemAtURL:u error:nil]; }
 static NSString *appStateStr(void){ UIApplicationState st=[UIApplication sharedApplication].applicationState; return st==UIApplicationStateActive?@"active":(st==UIApplicationStateInactive?@"inactive":@"background"); }
 static NSString *sharedStateStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G]; return [NSString stringWithFormat:@"sharedPlaying=%d sharedDesired=%d sharedStamp=%.3f sharedElapsed=%.2f",[d boolForKey:@"playing"],[d boolForKey:@"desiredPlaying"],[d doubleForKey:@"stamp"],[d doubleForKey:@"elapsed"]]; }
 static double lastLoggedRate=-999; static NSString *lastLoggedKey=nil;
@@ -73,7 +81,10 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  NSString *txt=dir?[NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"command.txt"] encoding:NSUTF8StringEncoding error:nil]:nil;
  NSArray *parts=[txt componentsSeparatedByString:@" "];
  if(parts.count<2) return;
- double stamp=[parts[0] doubleValue]; if(stamp<=0||stamp==handledStamp) return; handledStamp=stamp; if([NSDate date].timeIntervalSince1970-stamp>60){ blog([NSString stringWithFormat:@"cmd STALE-DROPPED stamp=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // stale command from before relaunch
+ double stamp=[parts[0] doubleValue]; if(stamp<=0) return; loadHandledStamp();
+ if(stamp<=handledStamp){ blog([NSString stringWithFormat:@"cmd REPLAY-DROPPED stamp=%.3f handled=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,handledStamp,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); deleteCommandIfUnchanged(txt); return; } // already executed before relaunch
+ handledStamp=stamp; persistHandledStamp(); deleteCommandIfUnchanged(txt); // consume once: never replay
+ if([NSDate date].timeIntervalSince1970-stamp>10){ blog([NSString stringWithFormat:@"cmd STALE-DROPPED stamp=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // stale command must not fight autoplay
  desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent();
  double cmdStamp=stamp;
  dispatch_async(dispatch_get_main_queue(),^{
@@ -154,7 +165,7 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- blog([NSString stringWithFormat:@"bridge6-log init app=%@ %@",appStateStr(),sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"bridge8 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
