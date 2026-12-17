@@ -75,24 +75,30 @@ struct Provider:TimelineProvider{
     img=UIGraphicsImageRenderer(size:sz).image{_ in raw.draw(in:CGRect(origin:.zero,size:sz))}
    }else{ img=raw }
   }
-  let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0))") }
+  let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970))") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
-  // bridge13: rotation is continuous via clock-hand effect and progress via
-  // system timer text, so timeline only carries song/state. One entry;
-  // policy re-asks just after song end (background next-track pickup even
-  // if bridge reload is ignored) instead of every 15s burning budget.
+  // bridge16 experiment: bridge15 proved background reload AND song-end
+  // policy renewal are both deferred by the system (natural next track
+  // only appeared on tap, reloadDelay=13.5). While playing, re-ask every
+  // 60s (or song end+2s, whichever earlier) so provider can pick up the
+  // new song from shared defaults; may burn refresh budget, log proves
+  // whether system honours it. Paused stays long-interval.
   let now=Date(); let e=load(now)
+  let d=UserDefaults(suiteName:groupID)
   if e.playing && e.duration>0{
    let endIn=max(5,e.duration-e.elapsed+2)
-   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd endIn=\(endIn) family=\(context.family)")
-   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(endIn))))
+   let renewIn=min(60,endIn)
+   d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
+   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after60orSongEnd renewIn=\(renewIn) endIn=\(endIn) family=\(context.family)")
+   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(renewIn))))
   }else if e.playing{
-   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after900 family=\(context.family)")
-   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(900))))
+   d?.set(now.timeIntervalSince1970+60,forKey:"nextPolicyStamp"); d?.synchronize()
+   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after60 renewIn=60 family=\(context.family)")
+   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(60))))
   }else{
    wlog("provider timeline entries=1 playing=false title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
    completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
