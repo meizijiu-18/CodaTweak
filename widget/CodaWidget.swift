@@ -232,14 +232,29 @@ struct WidgetView:View{
    ZStack{
     bg.frame(width:w,height:h)
     if let img=entry.cover{
-     Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h)
-      .clipShape(RoundedRectangle(cornerRadius:playing ? min(w,h)/2 : 0,style:.continuous))
-      .scaleEffect(playing ? discScale : 1.0)
-      .offset(x:playing ? discDX : 0,y:playing ? discDY : 0)
-      // Always opaque, behind the disc layer: in the playing state
-      // it coincides with the disc, so the disc's 0.18s fade simply
-      // reveals the same image already morphing underneath.
-      .animation(morph,value:playing)
+     if medium{
+      // bridge21 (owner device video, bridge20): medium morph layer
+      // was the wide w x h image scaled by (0.92h)/w, i.e. a wide
+      // pill 0.92h x 0.42h, never coinciding with the left disc --
+      // resume showed that pill plus the disc as a double ghost,
+      // and paused could sit inset with a white border. Medium now
+      // morphs one square-to-wide frame: playing = disc geometry
+      // (0.92h square, circular clip, left centre), paused = w+4
+      // by h+4 (slight overscan so no white edge), square corners,
+      // widget container clips. Small path below is untouched
+      // (owner confirmed small animation is fine).
+      Image(uiImage:img).resizable().scaledToFill()
+       .frame(width:playing ? h*0.92 : w+4,height:playing ? h*0.92 : h+4)
+       .clipShape(RoundedRectangle(cornerRadius:playing ? h*0.46 : 0,style:.continuous))
+       .position(x:playing ? 14+h*0.46 : w/2,y:h/2)
+       .animation(morph,value:playing)
+     }else{
+      Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h)
+       .clipShape(RoundedRectangle(cornerRadius:playing ? min(w,h)/2 : 0,style:.continuous))
+       .scaleEffect(playing ? discScale : 1.0)
+       .offset(x:playing ? discDX : 0,y:playing ? discDY : 0)
+       .animation(morph,value:playing)
+     }
      if medium{
       HStack(spacing:14){
        Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:12)
@@ -247,10 +262,13 @@ struct WidgetView:View{
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
        VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
-        .blur(radius:playing ? 0 : 8)
+        .blur(radius:playing ? 0 : 6)
         .offset(x:playing ? 0 : -8)
         .opacity(playing ? 1 : 0)
-        .animation(playing ? .easeOut(duration:0.4).delay(0.25) : .easeIn(duration:0.3),value:playing)
+        // bridge21: medium text must be fully gone before the cover
+        // expands over it (video showed title ghosting on the cover)
+        // and only return once the cover has shrunk back to the disc.
+        .animation(playing ? .easeOut(duration:0.35).delay(0.35) : .easeIn(duration:0.18),value:playing)
        Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else{
