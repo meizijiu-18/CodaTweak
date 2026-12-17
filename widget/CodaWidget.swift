@@ -95,8 +95,13 @@ struct DigitText:View{var text:String
 struct TimeView:View{var entry:Entry;var size:CGFloat
  var body:some View{HStack(spacing:0){
   if entry.playing && entry.duration>0{
-   // system-driven per-second progress, no timeline entries needed
-   Text(timerInterval:entry.date.addingTimeInterval(-entry.elapsed)...entry.date.addingTimeInterval(entry.duration-entry.elapsed),countsDown:false,showsHours:false).monospacedDigit()
+   // system-driven per-second progress, no timeline entries needed.
+   // Timer text is greedy: unconstrained it stretches elapsed/total to
+   // the widget edges (bridge13), and fixedSize made small blank and
+   // medium lose the time row (bridge14, device-proven). Give it a
+   // bounded frame sized to the digit count instead: finite proposal,
+   // elapsed/total stay side by side as in bridge12.
+   Text(timerInterval:entry.date.addingTimeInterval(-entry.elapsed)...entry.date.addingTimeInterval(entry.duration-entry.elapsed),countsDown:false,showsHours:false).monospacedDigit().lineLimit(1).frame(width:CGFloat(fmt(entry.duration).count)*size*0.62+2,alignment:.leading).clipped()
   }else{
    DigitText(text:fmt(entry.elapsed))
   }
