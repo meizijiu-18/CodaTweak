@@ -27,6 +27,8 @@ func resolvedGroupID(_ fallback:String)->String{
 }
 let groupID=resolvedGroupID("group.a4cb01159be1f588.1")
 var lastProviderLog=""
+var lastClockHandLog=""
+var lastViewLog=""
 func wlog(_ msg:String){ guard UserDefaults(suiteName:groupID)?.bool(forKey:"widgetLogEnabled")==true else{return}; if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){ let line="\(Date().timeIntervalSince1970) widget \(msg)\n"; let u=dir.appendingPathComponent("bridge-log.txt"); if let h=try? FileHandle(forWritingTo:u){ h.seekToEndOfFile(); h.write(line.data(using:.utf8)!); try? h.close() } else { try? line.write(to:u,atomically:true,encoding:.utf8) } } }
 
 // Continuous rotation: WidgetKit._ClockHandRotationEffect (public in
@@ -53,6 +55,7 @@ func applyClockHand<V:View>(_ view:V,period:Double)->AnyView{
        let decoded=try? JSONDecoder().decode(dt,from:json),
        let modifier=decoded as? any ViewModifier
  else{ wlog("clockhand bridge FAIL period=\(period)"); return AnyView(view) }
+ if lastClockHandLog != "\(period)"{ lastClockHandLog="\(period)"; wlog("clockhand bridge OK period=\(period)") }
  return AnyView(applyMod(view,modifier:modifier))
 }
 func applyMod<V:View,M:ViewModifier>(_ view:V,modifier:M)->some View{view.modifier(modifier)}
@@ -150,7 +153,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=0;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
+struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:1)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=0;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
 struct Provider:TimelineProvider{
  func loadCover(_ name:String?)->UIImage?{
   guard let name=name,!name.isEmpty,
@@ -208,7 +211,7 @@ struct Provider:TimelineProvider{
   let plog="\(playing)|\(tapLink)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:d?.integer(forKey:"widgetBackgroundMode") ?? 0)
  }
- func placeholder(in context:Context)->Entry{load(Date())}
+ func placeholder(in context:Context)->Entry{ wlog("provider placeholder family=\(context.family)"); return Entry(date:Date(),title:"Coda",artist:"",album:"",elapsed:0,duration:0,playing:false,cover:nil) }
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
   // bridge17: owner directed dropping the 1s renewal experiment
@@ -218,7 +221,7 @@ struct Provider:TimelineProvider{
   // Also pre-schedule an end entry at song end (paused, elapsed=duration)
   // so if provider is not woken, widget stops at end instead of spinning
   // empty past the total time; timer text interval already caps there.
-  let now=Date(); let e=load(now)
+  let now=Date(); let e=load(now); wlog("provider timeline begin family=\(context.family) entryDateOffset=\(e.date.timeIntervalSince(now)) playing=\(e.playing) cover=\(e.cover != nil) title=\(e.title)")
   let d=UserDefaults(suiteName:groupID)
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
@@ -306,6 +309,7 @@ struct WidgetView:View{
  // in 0.4s delayed 0.25s.
  var morph:Animation{.timingCurve(0.25,0.9,0.3,1.0,duration:0.65)}
  var body:some View{
+  let _={ let k="\(family)|\(entry.playing)|\(entry.title)|\(entry.cover != nil)"; if lastViewLog != k{ lastViewLog=k; wlog("view render family=\(family) playing=\(entry.playing) cover=\(entry.cover != nil) title=\(entry.title) entryAge=\(Date().timeIntervalSince(entry.date))") } }()
   GeometryReader{g in
    let w=g.size.width,h=g.size.height
    let playing=entry.playing
@@ -406,7 +410,7 @@ struct WidgetView:View{
       Link(destination:URL(string:"coda-widget://open?play=1")!){Color.clear.frame(width:w,height:h)}
      }
     }
-   }.frame(width:w,height:h).clipped()
+   }.frame(width:w,height:h).clipped().unredacted()
     .modifier(AdaptiveBG(bg:bg))
   }
  }
