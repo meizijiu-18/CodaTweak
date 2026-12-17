@@ -38,9 +38,11 @@ struct Provider:TimelineProvider{
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",elapsed:el,duration:dur,playing:playing,cover:img)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
- func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){completion(load(Date()))}
+ func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
-  let now=Date(); completion(Timeline(entries:(0..<60).map{load(now.addingTimeInterval(Double($0)))},policy:.after(now.addingTimeInterval(60))))
+  let now=Date(); let entries=(0..<30).map{load(now.addingTimeInterval(Double($0)))}
+  wlog("provider timeline entries=\(entries.count) playing=\(entries.first?.playing ?? false) title=\(entries.first?.title ?? "") elapsed=\(entries.first?.elapsed ?? 0) policy=after30 family=\(context.family)")
+  completion(Timeline(entries:entries,policy:.after(now.addingTimeInterval(30))))
  }
 }
 func fmt(_ s:Double)->String{let v=max(0,Int(s));return String(format:"%d:%02d",v/60,v%60)}
