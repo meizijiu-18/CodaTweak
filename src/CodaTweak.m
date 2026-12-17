@@ -3034,12 +3034,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
     // (launch breadcrumb lines included), on every re-entry.
-    if (section == 2) return 2; // 小组件背景 + 小组件日志开关 (清空/复制在最底部)
+    if (section == 2) return 1; // 小组件背景 only (日志开关/清空/复制在最底部)
     if (section == 3)
         return [[CodaTweakManager sharedManager] diagLogEnabled] ? 4 : 3;
-    // Bottom card (user 2026-12-17): 插件仓库 / 检查更新 /
-    // 清空小组件日志 / 复制小组件日志.
-    return 4;
+    // Bottom card (user 2026-12-17 final): 插件仓库 / 检查更新 /
+    // 小组件日志开关 / 清空小组件日志 / 复制小组件日志.
+    return 5;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -3074,19 +3074,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.detailTextLabel.text = mode == 1 ? @"深色模式" : mode == 2 ? @"浅色模式" : @"跟随系统";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.accessoryView = nil;
-            return cell;
-        }
-        if (indexPath.row == 1) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogSwitchCell" forIndexPath:indexPath];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.text = @"小组件日志";
-            cell.textLabel.textAlignment = NSTextAlignmentLeft;
-            cell.textLabel.textColor = [UIColor labelColor];
-            UISwitch *sw = (UISwitch *)cell.accessoryView;
-            if (!sw || ![sw isKindOfClass:[UISwitch class]]) { sw = [[UISwitch alloc] init]; cell.accessoryView = sw; }
-            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
-            [sw addTarget:self action:@selector(widgetLogSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-            sw.on = CodaWidgetLogEnabled();
             return cell;
         }
     }
@@ -3153,7 +3140,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (indexPath.section == 4) {
         if (indexPath.row == 2) {
-            // 清空小组件日志, below 检查更新 (user 2026-12-17).
+            // 小组件日志开关, below 检查更新 with clear/copy (user 2026-12-17 final).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogSwitchCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"小组件日志";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) { sw = [[UISwitch alloc] init]; cell.accessoryView = sw; }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(widgetLogSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            sw.on = CodaWidgetLogEnabled();
+            return cell;
+        }
+        if (indexPath.row == 3) {
+            // 清空小组件日志, below 小组件日志开关.
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogClearCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.textLabel.text = self.widgetClearFeedbackShown ? @"已清空小组件日志" : @"清空小组件日志";
@@ -3163,7 +3165,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = nil;
             return cell;
         }
-        if (indexPath.row == 3) {
+        if (indexPath.row == 4) {
             // 复制小组件日志, last row of the panel.
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogCopyCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -3313,7 +3315,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
-    if (indexPath.section == 4 && indexPath.row == 2) {
+    if (indexPath.section == 4 && indexPath.row == 3) {
         NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetGroupID];
         if (dir) [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] error:nil];
         self.widgetClearFeedbackShown = YES;
@@ -3326,7 +3328,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         });
         return;
     }
-    if (indexPath.section == 4 && indexPath.row == 3) {
+    if (indexPath.section == 4 && indexPath.row == 4) {
         NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetGroupID];
         NSString *log = dir ? [NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] encoding:NSUTF8StringEncoding error:nil] : nil;
         [UIPasteboard generalPasteboard].string = log.length ? log : @"(小组件日志为空)";
