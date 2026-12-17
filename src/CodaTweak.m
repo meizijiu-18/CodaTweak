@@ -2999,6 +2999,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
 }
 
 - (void)refreshSegmentedControl {
@@ -3033,10 +3034,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
     // (launch breadcrumb lines included), on every re-entry.
-    if (section == 2) return 4; // 小组件背景 + 小组件日志开关/清空/复制
+    if (section == 2) return 2; // 小组件背景 + 小组件日志开关 (清空/复制在最底部)
     if (section == 3)
         return [[CodaTweakManager sharedManager] diagLogEnabled] ? 4 : 3;
-    return 2;
+    // Bottom card (user 2026-12-17): 插件仓库 / 检查更新 /
+    // 清空小组件日志 / 复制小组件日志.
+    return 4;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -3086,24 +3089,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             sw.on = CodaWidgetLogEnabled();
             return cell;
         }
-        if (indexPath.row == 2) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogClearCell" forIndexPath:indexPath];
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            cell.textLabel.text = self.widgetClearFeedbackShown ? @"已清空小组件日志" : @"清空小组件日志";
-            cell.textLabel.textAlignment = NSTextAlignmentCenter;
-            cell.textLabel.textColor = [UIColor systemRedColor];
-            cell.accessoryType = UITableViewCellAccessoryNone;
-            cell.accessoryView = nil;
-            return cell;
-        }
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogCopyCell" forIndexPath:indexPath];
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.textLabel.text = self.widgetCopyFeedbackShown ? @"已复制小组件日志" : @"复制小组件日志";
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        cell.textLabel.textColor = [UIColor systemBlueColor];
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.accessoryView = nil;
-        return cell;
     }
     if (indexPath.section == 3) {
         // Row mapping: preview row only when log ON; when OFF
@@ -3167,6 +3152,28 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return cell;
     }
     if (indexPath.section == 4) {
+        if (indexPath.row == 2) {
+            // 清空小组件日志, below 检查更新 (user 2026-12-17).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogClearCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.widgetClearFeedbackShown ? @"已清空小组件日志" : @"清空小组件日志";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemRedColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 3) {
+            // 复制小组件日志, last row of the panel.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogCopyCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.widgetCopyFeedbackShown ? @"已复制小组件日志" : @"复制小组件日志";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+            return cell;
+        }
         if (indexPath.row == 1) {
             // 检查更新 row, below the repository row. Same look
             // as the repository row (centered, blue text); the
@@ -3306,30 +3313,30 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
-    if (indexPath.section == 2 && indexPath.row == 2) {
+    if (indexPath.section == 4 && indexPath.row == 2) {
         NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetGroupID];
         if (dir) [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] error:nil];
         self.widgetClearFeedbackShown = YES;
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf; if (!strongSelf) return;
             strongSelf.widgetClearFeedbackShown = NO;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
         });
         return;
     }
-    if (indexPath.section == 2 && indexPath.row == 3) {
+    if (indexPath.section == 4 && indexPath.row == 3) {
         NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetGroupID];
         NSString *log = dir ? [NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] encoding:NSUTF8StringEncoding error:nil] : nil;
         [UIPasteboard generalPasteboard].string = log.length ? log : @"(小组件日志为空)";
         self.widgetCopyFeedbackShown = YES;
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf; if (!strongSelf) return;
             strongSelf.widgetCopyFeedbackShown = NO;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
         });
         return;
     }
@@ -3418,7 +3425,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// to the plain title after ~2s (unless superseded).
 - (void)showUpdateFeedback:(NSString *)text {
     self.updateFeedbackText = text;
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:4]
                   withRowAnimation:UITableViewRowAnimationNone];
     if (!text) return;
     __weak typeof(self) weakSelf = self;
@@ -3428,7 +3435,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (!strongSelf) return;
         if (![strongSelf.updateFeedbackText isEqualToString:text]) return;
         strongSelf.updateFeedbackText = nil;
-        [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+        [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:4]
                             withRowAnimation:UITableViewRowAnimationNone];
     });
 }
