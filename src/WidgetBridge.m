@@ -96,6 +96,57 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
    });
  });
 }
+
+// Copy-log entry inside plugin settings, added by the bridge only.
+// v1.36 file is untouched; this just overlays a button when its settings
+// view controller is on screen. Tap copies App Group bridge-log.txt.
+@interface CWBLogCopyTarget : NSObject @end
+@implementation CWBLogCopyTarget
++ (instancetype)shared{ static CWBLogCopyTarget *o; static dispatch_once_t t; dispatch_once(&t,^{o=[CWBLogCopyTarget new];}); return o; }
+- (void)cwbCopyBridgeLog:(UIButton *)btn{
+ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
+ NSString *log=dir?[NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] encoding:NSUTF8StringEncoding error:nil]:nil;
+ [UIPasteboard generalPasteboard].string=log.length?log:@"(bridge-log.txt 为空)";
+ blog([NSString stringWithFormat:@"copy-log tapped bytes=%lu",(unsigned long)[log dataUsingEncoding:NSUTF8StringEncoding].length]);
+ [btn setTitle:@"已复制小组件日志" forState:UIControlStateNormal];
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [btn setTitle:@"复制小组件日志" forState:UIControlStateNormal]; });
+}
+@end
+static UIViewController *cwbFindSettingsVC(UIViewController *vc,int depth){
+ if(!vc||depth>12) return nil;
+ if([NSStringFromClass(vc.class) isEqualToString:@"CodaPluginSettingsViewController"]) return vc;
+ UIViewController *r=cwbFindSettingsVC(vc.presentedViewController,depth+1); if(r) return r;
+ for(UIViewController *c in vc.childViewControllers){ r=cwbFindSettingsVC(c,depth+1); if(r) return r; }
+ if([vc isKindOfClass:UINavigationController.class]) for(UIViewController *c in [(UINavigationController*)vc viewControllers]){ r=cwbFindSettingsVC(c,depth+1); if(r) return r; }
+ if([vc isKindOfClass:UITabBarController.class]) for(UIViewController *c in [(UITabBarController*)vc viewControllers]){ r=cwbFindSettingsVC(c,depth+1); if(r) return r; }
+ return nil;
+}
+static void cwbEnsureCopyLogButton(void){
+ @try{
+  UIViewController *found=nil;
+  for(UIWindow *w in UIApplication.sharedApplication.windows){ found=cwbFindSettingsVC(w.rootViewController,0); if(found) break; }
+  if(!found||!found.isViewLoaded||!found.view.window) return;
+  UIButton *btn=[found.view viewWithTag:0xC0DA10];
+  if(!btn){
+   btn=[UIButton buttonWithType:UIButtonTypeSystem]; btn.tag=0xC0DA10;
+   [btn setTitle:@"复制小组件日志" forState:UIControlStateNormal];
+   [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+   btn.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+   btn.backgroundColor=[UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
+   btn.layer.cornerRadius=12; btn.translatesAutoresizingMaskIntoConstraints=NO;
+   [btn addTarget:[CWBLogCopyTarget shared] action:@selector(cwbCopyBridgeLog:) forControlEvents:UIControlEventTouchUpInside];
+   [found.view addSubview:btn];
+   [NSLayoutConstraint activateConstraints:@[
+     [btn.leadingAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.leadingAnchor constant:20],
+     [btn.trailingAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.trailingAnchor constant:-20],
+     [btn.bottomAnchor constraintEqualToAnchor:found.view.safeAreaLayoutGuide.bottomAnchor constant:-12],
+     [btn.heightAnchor constraintEqualToConstant:44]]];
+   blog(@"copy-log button added to plugin settings");
+  }
+  [found.view bringSubviewToFront:btn];
+ } @catch(id e){}
+}
+
 __attribute__((constructor)) static void initBridge(void){
  NSString *exe=[NSBundle mainBundle].executablePath.lastPathComponent;
  if(![exe isEqualToString:@"CodaIOS"]) return;
@@ -111,6 +162,7 @@ __attribute__((constructor)) static void initBridge(void){
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
+   cwbEnsureCopyLogButton();
    NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
    NSString *key=[NSString stringWithFormat:@"%@|%@|%.0f",info[MPMediaItemPropertyTitle]?:@"",info[MPMediaItemPropertyArtist]?:@"",[info[MPMediaItemPropertyPlaybackDuration] doubleValue]];
    BOOL playing=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]>0.01;
