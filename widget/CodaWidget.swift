@@ -39,52 +39,69 @@ struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
  func perform()async throws->some IntentResult{
+  let t0=Date().timeIntervalSince1970
+  func el()->String{String(format:"%.3f",Date().timeIntervalSince1970-t0)}
+  let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)
+  var hbAge=-1.0; var hbState="none"
+  if let dir=dir,let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8){
+   let parts=t.split(separator:" "); if parts.count>=2{ hbAge=t0-(Double(parts[0]) ?? t0); hbState=String(parts[1]) }
+  }
   let d=UserDefaults(suiteName:groupID)
   let cur=d?.bool(forKey:"playing") ?? false
   let desired = !cur
+  let stamp=t0
+  wlog("intent begin cur=\(cur) desired=\(desired) stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
   d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
-  let stamp=Date().timeIntervalSince1970
   d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
   d?.synchronize()
-  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){
+  if let dir=dir{
    try? "\(stamp) \(desired ? 1 : 0)".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8)
   }
-  wlog("intent cur=\(cur) desired=\(desired) stamp=\(stamp) title=\(d?.string(forKey:"title") ?? "")")
+  wlog("intent cmd-written stamp=\(stamp) elapsed=\(el())")
   CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-  // bridge22: ack only means command received. Wait for result.txt
-  // with the bridge FINAL verdict (desired vs real rate + progress
-  // advancing). MATCH: stay closed. MISMATCH, no ack in 1.8s (app
-  // killed/unresponsive), or no result in 3.2s: open Coda instead of
-  // leaving the widget empty-animating a state the song is not in.
-  let ackURL=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent("ack.txt")
-  let resultURL=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent("result.txt")
-  var acked=false; var verdict=""; var failReason=""
-  for i in 0..<32{
-   if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true }
-   if let u=resultURL,let t=try? String(contentsOf:u,encoding:.utf8){
-    let parts=t.split(separator:" ")
-    if parts.count>=4,abs((Double(parts[0]) ?? 0)-stamp)<0.001{ verdict=String(parts[3]); break }
-   }
-   if i==17 && !acked{ failReason="no-ack"; break }
-   try? await Task.sleep(nanoseconds:100_000_000)
+  wlog("intent reload-sent stamp=\(stamp) elapsed=\(el())")
+  // bridge23: optimistic form change first. bridge22 waited up to
+  // 3.2s for result.txt inside perform(), and the widget form only
+  // changed after perform() returned (device: tap got slow). Now
+  // wait only a short ack window (0.7s): ack means bridge alive and
+  // toggling; return at once so animation plays immediately. Final
+  // verify runs async in the bridge; on MISMATCH it reverts the
+  // form and tries opening Coda, logging every step. No ack in
+  // 0.7s = app killed/unresponsive: try opening Coda here.
+  let ackURL=dir?.appendingPathComponent("ack.txt")
+  var acked=false
+  for _ in 0..<14{
+   if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
+   try? await Task.sleep(nanoseconds:50_000_000)
   }
-  if verdict.isEmpty && failReason.isEmpty{ failReason=acked ? "no-result" : "no-ack" }
-  let openApp = verdict != "MATCH"
-  wlog("intent ack acked=\(acked) verdict=\(verdict.isEmpty ? "none" : verdict) failReason=\(failReason) stamp=\(stamp) openApp=\(openApp)")
-  if openApp{
-   // ForegroundContinuableIntent unavailable in extensions and
-   // OpensIntent cannot be conditional (both CI-proven). Ask
-   // UIApplication (runtime lookup) to open Coda's URL scheme
-   // (added to app Info.plist in IPA); sandbox may refuse, log proves.
-   let url=URL(string:"coda-widget://open")!
-   var opened=false
-   if let cls=NSClassFromString("UIApplication") as? NSObject.Type,
-      let app=cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject{
-    opened=app.perform(NSSelectorFromString("openURL:"),with:url) != nil
-   }
-   wlog("intent openApp attempt opened=\(opened) verdict=\(verdict.isEmpty ? "none" : verdict) failReason=\(failReason) url=\(url)")
+  wlog("intent ack-wait acked=\(acked) stamp=\(stamp) elapsed=\(el())")
+  if acked{
+   wlog("intent return-fast stamp=\(stamp) elapsed=\(el())")
+   return .result()
   }
+  // No ack: app dead/unresponsive. Try opening Coda, log each
+  // method's real result (sandbox may refuse; log proves which).
+  let url=URL(string:"coda-widget://open")!
+  var openedLegacy=false; var openedModern="not-tried"; var appFound=false
+  if let cls=NSClassFromString("UIApplication") as? NSObject.Type,
+     let app=cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject{
+   appFound=true
+   // Modern openURL:options:completionHandler: via runtime.
+   let sel=NSSelectorFromString("openURL:options:completionHandler:")
+   if app.responds(to:sel){
+    openedModern="pending"
+    typealias OpenFn=@convention(c)(AnyObject,Selector,URL,NSDictionary,@convention(block)(Bool)->Void)->Void
+    let fn=unsafeBitCast(app.method(for:sel),to:OpenFn.self)
+    fn(app,sel,url,NSDictionary()){ ok in
+     wlog("intent openApp modern-callback opened=\(ok) stamp=\(stamp) elapsed=\(el())")
+    }
+    try? await Task.sleep(nanoseconds:400_000_000)
+   } else { openedModern="no-selector" }
+   openedLegacy=app.perform(NSSelectorFromString("openURL:"),with:url) != nil
+  }
+  wlog("intent openApp attempt appFound=\(appFound) modern=\(openedModern) legacyReturned=\(openedLegacy) stamp=\(stamp) elapsed=\(el()) url=\(url)")
+  wlog("intent return-open stamp=\(stamp) elapsed=\(el())")
   return .result()
  }
 }

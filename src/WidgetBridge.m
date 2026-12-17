@@ -231,7 +231,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
    // state differs; never blind-toggle (repeated/optimistic taps flipped
    // form without matching song). Verify after, retry once if needed.
    blog([NSString stringWithFormat:@"cmd stamp=%.3f age=%.2f desired=%d real=%d app=%@ %@",cmdStamp,[NSDate date].timeIntervalSince1970-cmdStamp,desiredPlaying,realPlaying(),appStateStr(),sharedStateStr()]);
-   { NSURL *au=groupURL(@"ack.txt"); if(au) [[NSString stringWithFormat:@"%.3f",cmdStamp] writeToURL:au atomically:YES encoding:NSUTF8StringEncoding error:nil]; blog([NSString stringWithFormat:@"cmd ack stamp=%.3f",cmdStamp]); }
+   { NSURL *au=groupURL(@"ack.txt"); if(au) [[NSString stringWithFormat:@"%.3f",cmdStamp] writeToURL:au atomically:YES encoding:NSUTF8StringEncoding error:nil]; blog([NSString stringWithFormat:@"cmd ack stamp=%.3f ackAge=%.3f",cmdStamp,[NSDate date].timeIntervalSince1970-cmdStamp]); }
    if(realPlaying()!=desiredPlaying) doToggle(@"cmd");
    else blog(@"cmd already-desired no-toggle");
    writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
@@ -240,20 +240,20 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
    // play, elapsed actually advancing (rate=1 with frozen elapsed is
    // the empty-animation failure: form changed, song not playing).
    double cmdElapsed0=[[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
-   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.45*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
      if(cmdStamp!=handledStamp) return;
      blog([NSString stringWithFormat:@"verify stamp=%.3f desired=%d real=%d app=%@ %@",cmdStamp,desiredPlaying,realPlaying(),appStateStr(),sharedStateStr()]);
      if(realPlaying()!=desiredPlaying){ doToggle(@"verify-retry"); }
-     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.45*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
        if(cmdStamp!=handledStamp) return;
        NSDictionary *vi=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
        double vrate=[vi[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
        double vel=[vi[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
-       BOOL progressOK=!desiredPlaying || vel-cmdElapsed0>0.25 || vel<cmdElapsed0-1.0;
+       BOOL progressOK=!desiredPlaying || vel-cmdElapsed0>0.15 || vel<cmdElapsed0-1.0;
        BOOL match=(realPlaying()==desiredPlaying) && progressOK;
        NSString *reason=match?@"ok":(realPlaying()!=desiredPlaying?@"state-mismatch":@"no-progress");
        blog([NSString stringWithFormat:@"verify-final stamp=%.3f desired=%d real=%d verdict=%@ reason=%@ toggles=%d rate=%.2f elapsed=%.2f elapsed0=%.2f app=%@ %@",cmdStamp,desiredPlaying,realPlaying(),match?@"MATCH":@"MISMATCH",reason,tapToggleCount,vrate,vel,cmdElapsed0,appStateStr(),sharedStateStr()]);
-       { NSURL *ru=groupURL(@"result.txt"); if(ru) [[NSString stringWithFormat:@"%.3f %d %d %@",cmdStamp,desiredPlaying,realPlaying(),match?@"MATCH":@"MISMATCH"] writeToURL:ru atomically:YES encoding:NSUTF8StringEncoding error:nil]; blog([NSString stringWithFormat:@"cmd result stamp=%.3f verdict=%@ reason=%@",cmdStamp,match?@"MATCH":@"MISMATCH",reason]); }
+       { NSURL *ru=groupURL(@"result.txt"); if(ru) [[NSString stringWithFormat:@"%.3f %d %d %@",cmdStamp,desiredPlaying,realPlaying(),match?@"MATCH":@"MISMATCH"] writeToURL:ru atomically:YES encoding:NSUTF8StringEncoding error:nil]; blog([NSString stringWithFormat:@"cmd result stamp=%.3f verdict=%@ reason=%@ resultAge=%.3f",cmdStamp,match?@"MATCH":@"MISMATCH",reason,[NSDate date].timeIntervalSince1970-cmdStamp]); }
        lastCommand=0; writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
        if(!match){
          // Play/pause call failed: do not leave widget empty-animating.
@@ -262,7 +262,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
          // MISMATCH; background self-open may be refused, log proves).
          writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
          NSURL *ou=[NSURL URLWithString:@"coda-widget://open"];
-         [[UIApplication sharedApplication] openURL:ou options:@{} completionHandler:^(BOOL ok){ blog([NSString stringWithFormat:@"verify-fail openApp attempt opened=%d stamp=%.3f",ok,cmdStamp]); }];
+         blog([NSString stringWithFormat:@"verify-fail openApp begin stamp=%.3f app=%@ url=%@",cmdStamp,appStateStr(),ou]); [[UIApplication sharedApplication] openURL:ou options:@{UIApplicationOpenURLOptionUniversalLinksOnly:@NO} completionHandler:^(BOOL ok){ blog([NSString stringWithFormat:@"verify-fail openApp attempt opened=%d stamp=%.3f openAge=%.3f app=%@",ok,cmdStamp,[NSDate date].timeIntervalSince1970-cmdStamp,appStateStr()]); }];
        }
      });
    });
@@ -668,13 +668,14 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- loadHandledStamp(); blog([NSString stringWithFormat:@"bridge18 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"bridge23 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); if([n.name isEqualToString:UIApplicationWillEnterForegroundNotification]||[n.name isEqualToString:UIApplicationDidBecomeActiveNotification]) forceRefresh(@"foreground-return"); else forceRefresh(@"resign-active"); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ blog([NSString stringWithFormat:@"bridge18 bundle=%@ app=%@",[NSBundle mainBundle].bundleIdentifier?:@"?",appStateStr()]); CWBLogWidgetConfigs(); writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); scheduleQueueRefresh(@"launch"); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
+   { NSURL *hu=groupURL(@"heartbeat.txt"); if(hu) [[NSString stringWithFormat:@"%.3f %@ %d",[NSDate date].timeIntervalSince1970,appStateStr(),realPlaying()] writeToURL:hu atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
    cwbEnsureCopyLogButton();
    NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
