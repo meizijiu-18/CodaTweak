@@ -6,15 +6,10 @@ struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
  func perform()async throws->some IntentResult{
-  let d=UserDefaults(suiteName:groupID)
-  let cur=d?.bool(forKey:"playing") ?? false
-  let desired = !cur
-  d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
+  // Do not write optimistic/desired state: widget reflects real playback only.
   let stamp=Date().timeIntervalSince1970
-  d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
-  d?.synchronize()
   if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){
-   try? "\(stamp) \(desired ? 1 : 0)".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8)
+   try? "\(stamp)".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8)
   }
   CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
