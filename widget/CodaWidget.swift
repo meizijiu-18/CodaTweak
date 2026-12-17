@@ -84,21 +84,21 @@ struct Provider:TimelineProvider{
   // bridge16 experiment: bridge15 proved background reload AND song-end
   // policy renewal are both deferred by the system (natural next track
   // only appeared on tap, reloadDelay=13.5). While playing, re-ask every
-  // 60s (or song end+2s, whichever earlier) so provider can pick up the
+  // 15s (or song end+2s, whichever earlier) so provider can pick up the
   // new song from shared defaults; may burn refresh budget, log proves
   // whether system honours it. Paused stays long-interval.
   let now=Date(); let e=load(now)
   let d=UserDefaults(suiteName:groupID)
   if e.playing && e.duration>0{
    let endIn=max(5,e.duration-e.elapsed+2)
-   let renewIn=min(60,endIn)
+   let renewIn=min(15,endIn)
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
-   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after60orSongEnd renewIn=\(renewIn) endIn=\(endIn) family=\(context.family)")
+   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after15orSongEnd renewIn=\(renewIn) endIn=\(endIn) family=\(context.family)")
    completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(renewIn))))
   }else if e.playing{
-   d?.set(now.timeIntervalSince1970+60,forKey:"nextPolicyStamp"); d?.synchronize()
-   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after60 renewIn=60 family=\(context.family)")
-   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(60))))
+   d?.set(now.timeIntervalSince1970+15,forKey:"nextPolicyStamp"); d?.synchronize()
+   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after15 renewIn=15 family=\(context.family)")
+   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(15))))
   }else{
    wlog("provider timeline entries=1 playing=false title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
    completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
