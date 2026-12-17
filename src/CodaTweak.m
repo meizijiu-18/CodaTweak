@@ -908,7 +908,6 @@
 //
 
 #import <UIKit/UIKit.h>
-#import <Security/Security.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -2860,26 +2859,39 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 extern void CWBReloadWidgetTimelines(void);
 static NSString *const kWidgetGroupID = @"group.a4cb01159be1f588.1";
 
+
 // iOS 26 / other-certificate fix: the App Group id above is the
 // owner's signing group. Other users' signing tools rewrite the
 // application-groups entitlement to THEIR group, so hardcoding this
 // id left bridge and appex with no shared container (widget stuck
 // on the white music.note placeholder, tap = paused Link open).
-// Resolve the group from our own entitlements at runtime: prefer
-// the hardcoded id when entitled (owner unchanged), else the first
+// SecTask entitlement APIs are macOS-only in the SDK, so discover
+// the group from the embedded provisioning profile instead (host
+// app bundle; appex reads the same host profile): prefer the
+// hardcoded id when entitled (owner unchanged), else the first
 // entitled group.* id, else the hardcoded fallback.
 static NSString *CWBResolvedGroupID(NSString *fallback){
  static NSString *resolved=nil; static dispatch_once_t once;
  dispatch_once(&once,^{ resolved=fallback; @try{
-  SecTaskRef task=SecTaskCreateFromSelf(NULL);
-  if(task){
-   CFTypeRef val=SecTaskCopyValueForEntitlement(task,CFSTR("com.apple.security.application-groups"),NULL);
-   if(val){ NSArray *groups=(__bridge_transfer NSArray *)val;
-    if([groups isKindOfClass:[NSArray class]] && groups.count && ![groups containsObject:fallback]){
+  NSString *bundlePath=[NSBundle mainBundle].bundlePath;
+  NSArray<NSString *> *candidates=@[
+   [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"],
+   [[[bundlePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"embedded.mobileprovision"]];
+  for(NSString *path in candidates){
+   NSData *raw=[NSData dataWithContentsOfFile:path]; if(!raw.length) continue;
+   NSRange start=[raw rangeOfData:[@"<?xml" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0,raw.length)];
+   NSRange end=[raw rangeOfData:[@"</plist>" dataUsingEncoding:NSUTF8StringEncoding] options:NSDataSearchBackwards range:NSMakeRange(0,raw.length)];
+   if(start.location==NSNotFound || end.location==NSNotFound) continue;
+   NSData *plist=[raw subdataWithRange:NSMakeRange(start.location,end.location+end.length-start.location)];
+   id root=[NSPropertyListSerialization propertyListWithData:plist options:0 format:nil error:nil];
+   NSArray *groups=nil;
+   if([root isKindOfClass:[NSDictionary class]]) groups=root[@"Entitlements"][@"com.apple.security.application-groups"];
+   if([groups isKindOfClass:[NSArray class]] && groups.count){
+    if(![groups containsObject:fallback]){
      for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; break; } }
     }
+    break;
    }
-   CFRelease(task);
   }
  } @catch(id e){} });
  return resolved;
