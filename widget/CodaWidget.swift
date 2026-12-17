@@ -3,7 +3,7 @@ import SwiftUI
 import AppIntents
 let groupID="group.a4cb01159be1f588.1"
 var lastProviderLog=""
-func wlog(_ msg:String){ if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){ let line="\(Date().timeIntervalSince1970) widget \(msg)\n"; let u=dir.appendingPathComponent("bridge-log.txt"); if let h=try? FileHandle(forWritingTo:u){ h.seekToEndOfFile(); h.write(line.data(using:.utf8)!); try? h.close() } else { try? line.write(to:u,atomically:true,encoding:.utf8) } } }
+func wlog(_ msg:String){ guard UserDefaults(suiteName:groupID)?.bool(forKey:"widgetLogEnabled")==true else{return}; if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){ let line="\(Date().timeIntervalSince1970) widget \(msg)\n"; let u=dir.appendingPathComponent("bridge-log.txt"); if let h=try? FileHandle(forWritingTo:u){ h.seekToEndOfFile(); h.write(line.data(using:.utf8)!); try? h.close() } else { try? line.write(to:u,atomically:true,encoding:.utf8) } } }
 
 // Continuous rotation: WidgetKit._ClockHandRotationEffect (public in
 // iOS 14-15.6 SDK, removed from interface at 16.1, symbol still exported;
@@ -126,7 +126,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
+struct Entry:TimelineEntry{let date:Date;let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=0;var subtitle:String{album.isEmpty ? artist : (artist.isEmpty ? album : "\(artist) · \(album)")}}
 struct Provider:TimelineProvider{
  func loadCover(_ name:String?)->UIImage?{
   guard let name=name,!name.isEmpty,
@@ -152,7 +152,7 @@ struct Provider:TimelineProvider{
   return Entry(date:date,title:title,artist:d?.string(forKey:"nextArtist") ?? "",
                album:d?.string(forKey:"nextAlbum") ?? "",elapsed:0,
                duration:d?.double(forKey:"nextDuration") ?? 0,playing:true,
-               cover:loadCover(d?.string(forKey:"nextCoverName")))
+               cover:loadCover(d?.string(forKey:"nextCoverName")),tapLink:false,bgMode:current.bgMode)
  }
  func load(_ date:Date)->Entry{
   let d=UserDefaults(suiteName:groupID)
@@ -182,7 +182,7 @@ struct Provider:TimelineProvider{
      let first=t.split(separator:" ").first,let hb=Double(first){ hbAge=date.timeIntervalSince1970-hb }
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
   let plog="\(playing)|\(tapLink)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970))") }
-  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink)
+  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:d?.integer(forKey:"widgetBackgroundMode") ?? 0)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
@@ -214,7 +214,7 @@ struct Provider:TimelineProvider{
    }
    let renewIn=endIn+2
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
-   let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover)
+   let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode)
    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
    completion(Timeline(entries:[e,endEntry],policy:.after(now.addingTimeInterval(renewIn))))
   }else if e.playing{
@@ -226,7 +226,7 @@ struct Provider:TimelineProvider{
    // form so a later tap opens Coda without needing a provider wake.
    var linkEntry=e; linkEntry.tapLink=true
    let linkDate=now.addingTimeInterval(8)
-   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true)
+   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true,bgMode:e.bgMode)
    wlog("provider timeline entries=2 playing=false tapMode=paused-direct-play->paused-link-open in=8 title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
    completion(Timeline(entries:[e,linkEntry],policy:.after(now.addingTimeInterval(3600))))
   }else{
@@ -258,8 +258,10 @@ struct WidgetView:View{
  var entry:Entry
  @Environment(\.widgetFamily) var family
  @Environment(\.colorScheme) var scheme
- var bg:Color{scheme == .dark ? .black : .white}
- var fg:Color{scheme == .dark ? .white : .black}
+ // v2.0 小组件背景: 0=跟随系统 1=深色模式(恒黑底白字) 2=浅色模式(恒白底黑字)
+ var darkBG:Bool{entry.bgMode==1 || (entry.bgMode!=2 && scheme == .dark)}
+ var bg:Color{darkBG ? .black : .white}
+ var fg:Color{darkBG ? .white : .black}
  // bridge20: morph tuned frame-by-frame against the reference video.
  // Reference pause is ~0.6s, strongly decelerating: the SAME cover
  // image travels down from the disc position, scales 1.5x -> 1x and

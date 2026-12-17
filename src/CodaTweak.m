@@ -2853,6 +2853,37 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 @end
 
+// v2.0 test: merged widget bridge. Shared App Group keys:
+// widgetLogEnabled (default OFF), widgetBackgroundMode
+// 0=跟随系统 1=深色模式 2=浅色模式.
+extern void CWBReloadWidgetTimelines(void);
+static NSString *const kWidgetGroupID = @"group.a4cb01159be1f588.1";
+static NSUserDefaults *CodaWidgetDefaults(void){ return [[NSUserDefaults alloc] initWithSuiteName:kWidgetGroupID]; }
+static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
+static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults() integerForKey:@"widgetBackgroundMode"]; return MIN(MAX(m,0),2); }
+
+@interface CodaWidgetBackgroundViewController : UITableViewController
+@end
+@implementation CodaWidgetBackgroundViewController
+- (instancetype)init { self=[super initWithStyle:UITableViewStyleInsetGrouped]; if(!self) return nil; self.title=@"小组件背景"; return self; }
+- (void)viewDidLoad { [super viewDidLoad]; [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetBackgroundOptionCell"]; self.tableView.rowHeight=54; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 1; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return 3; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetBackgroundOptionCell" forIndexPath:ip];
+    cell.textLabel.text=@[@"跟随系统",@"深色模式",@"浅色模式"][(NSUInteger)ip.row];
+    cell.accessoryType=(CodaWidgetBackgroundMode()==ip.row)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [t deselectRowAtIndexPath:ip animated:YES];
+    NSUserDefaults *d=CodaWidgetDefaults(); [d setInteger:ip.row forKey:@"widgetBackgroundMode"]; [d synchronize];
+    CWBReloadWidgetTimelines();
+    [t reloadData];
+    [self.navigationController popViewControllerAnimated:YES];
+}
+@end
+
 @interface CodaPluginSettingsViewController : UITableViewController
 @property (nonatomic, strong) UISegmentedControl *styleSegmentedControl;
 // v1.26 (thirteenth pass): while YES, the "复制到剪贴板" row shows
@@ -2863,6 +2894,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 // 检查失败，请稍后再试); nil shows the plain 检查更新 title.
 @property (nonatomic, assign) BOOL updateCheckInFlight;
 @property (nonatomic, copy) NSString *updateFeedbackText;
+@property (nonatomic, assign) BOOL widgetCopyFeedbackShown;
+@property (nonatomic, assign) BOOL widgetClearFeedbackShown;
 @end
 
 @implementation CodaPluginSettingsViewController
@@ -2870,7 +2903,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.37";
+    self.title = @"CodaTweak v2.0";
     return self;
 }
 
@@ -2884,6 +2917,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetBackgroundCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogSwitchCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogClearCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogCopyCell"];
     // Settings UI matched to Coda's native grouped settings:
     // light-grey page, large-radius cards, hairline separators
     // inset to the card content, generous row heights. Dynamic
@@ -2943,6 +2980,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.26 (eighth pass): the log is current when the page opens.
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
 }
 
 - (void)refreshSegmentedControl {
@@ -2964,7 +3002,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     // v1.26 (thirteenth pass): section 1 is now 4 rows — log text,
@@ -2977,14 +3015,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
     // (launch breadcrumb lines included), on every re-entry.
-    if (section == 2)
+    if (section == 2) return 4; // 小组件背景 + 小组件日志开关/清空/复制
+    if (section == 3)
         return [[CodaTweakManager sharedManager] diagLogEnabled] ? 4 : 3;
     return 2;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"底栏样式";
-    if (section == 2) return @"诊断日志";
+    if (section == 2) return @"小组件";
+    if (section == 3) return @"诊断日志";
     return nil;
 }
 
@@ -2992,7 +3032,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (section == 0) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
     }
-    if (section == 2) {
+    if (section == 3) {
         // v1.26 (thirteenth pass): footer mentions the switch and the
         // copy button, so the section explains itself.
         return @"切后台回来、点胶囊后，打开这里截图发给开发者。关掉“诊断日志”就不再记新日志；“复制到剪贴板”把全部日志复制到剪贴板。";
@@ -3002,6 +3042,53 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 2) {
+        if (indexPath.row == 0) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetBackgroundCell" forIndexPath:indexPath];
+            // Value1 detail needs style; rebuild if plain
+            if (!cell.detailTextLabel) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"CodaWidgetBackgroundCell"];
+            }
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"小组件背景";
+            NSInteger mode = CodaWidgetBackgroundMode();
+            cell.detailTextLabel.text = mode == 1 ? @"深色模式" : mode == 2 ? @"浅色模式" : @"跟随系统";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogSwitchCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"小组件日志";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) { sw = [[UISwitch alloc] init]; cell.accessoryView = sw; }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(widgetLogSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            sw.on = CodaWidgetLogEnabled();
+            return cell;
+        }
+        if (indexPath.row == 2) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogClearCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.widgetClearFeedbackShown ? @"已清空小组件日志" : @"清空小组件日志";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemRedColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogCopyCell" forIndexPath:indexPath];
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = self.widgetCopyFeedbackShown ? @"已复制小组件日志" : @"复制小组件日志";
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.accessoryView = nil;
+        return cell;
+    }
+    if (indexPath.section == 3) {
         // Row mapping: preview row only when log ON; when OFF
         // rows shift up (0=switch, 1=clear, 2=copy).
         NSInteger diagRow = [[CodaTweakManager sharedManager] diagLogEnabled]
@@ -3062,7 +3149,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
-    if (indexPath.section == 3) {
+    if (indexPath.section == 4) {
         if (indexPath.row == 1) {
             // 检查更新 row, below the repository row. Same look
             // as the repository row (centered, blue text); the
@@ -3178,14 +3265,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) return 70;
     if (indexPath.section == 1 && indexPath.row == 1) return 88; // title + subtitle
     if (indexPath.section == 1 && indexPath.row == 2) return 88; // title + subtitle
-    if (indexPath.section == 2 && indexPath.row == 0 &&
+    if (indexPath.section == 3 && indexPath.row == 0 &&
         [[CodaTweakManager sharedManager] diagLogEnabled])
         return UITableViewAutomaticDimension;
     return 56;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 2 && indexPath.row == 0 &&
+    if (indexPath.section == 3 && indexPath.row == 0 &&
         [[CodaTweakManager sharedManager] diagLogEnabled]) return 300;
     return 70;
 }
@@ -3197,26 +3284,58 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
-    if (indexPath.section == 3 && indexPath.row == 0) {
+    if (indexPath.section == 2 && indexPath.row == 0) {
+        CodaWidgetBackgroundViewController *vc = [[CodaWidgetBackgroundViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    if (indexPath.section == 2 && indexPath.row == 2) {
+        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetGroupID];
+        if (dir) [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] error:nil];
+        self.widgetClearFeedbackShown = YES;
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf; if (!strongSelf) return;
+            strongSelf.widgetClearFeedbackShown = NO;
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        });
+        return;
+    }
+    if (indexPath.section == 2 && indexPath.row == 3) {
+        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetGroupID];
+        NSString *log = dir ? [NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] encoding:NSUTF8StringEncoding error:nil] : nil;
+        [UIPasteboard generalPasteboard].string = log.length ? log : @"(小组件日志为空)";
+        self.widgetCopyFeedbackShown = YES;
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf; if (!strongSelf) return;
+            strongSelf.widgetCopyFeedbackShown = NO;
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        });
+        return;
+    }
+    if (indexPath.section == 4 && indexPath.row == 0) {
         // v1.26 (repo link): open the plugin repo in Safari. No
         // in-app webview, no confirmation dialog, no long press.
         NSURL *url = [NSURL URLWithString:@"https://github.com/meizijiu-18/CodaTweak"];
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
         return;
     }
-    if (indexPath.section == 3 && indexPath.row == 1) {
+    if (indexPath.section == 4 && indexPath.row == 1) {
         [self checkForUpdates];
         return;
     }
     NSInteger diagRow = [[CodaTweakManager sharedManager] diagLogEnabled]
         ? indexPath.row : indexPath.row + 1;
-    if (indexPath.section == 2 && diagRow == 2) {
+    if (indexPath.section == 3 && diagRow == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
         [manager diagLog:@"LOG cleared by user"];
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
     }
-    if (indexPath.section == 2 && diagRow == 3) {
+    if (indexPath.section == 3 && diagRow == 3) {
         // v1.26 (thirteenth pass): copy the WHOLE log (all lines,
         // not just the last 40 shown) to the system clipboard.
         // No file, no share sheet, no mail. The row flips to
@@ -3227,13 +3346,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [[UIPasteboard generalPasteboard] setString:text];
         [manager diagLog:@"LOG copied to clipboard (%lu lines)", (unsigned long)manager.diagLogLines.count];
         self.copyFeedbackShown = YES;
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.copyFeedbackShown = NO;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
         });
     }
 }
@@ -3517,8 +3636,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)diagLogSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setDiagLogEnabled:sender.isOn];
     // Preview row appears/disappears with the switch at once.
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
                   withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)widgetLogSwitchChanged:(UISwitch *)sender {
+    NSUserDefaults *d = CodaWidgetDefaults();
+    [d setBool:sender.isOn forKey:@"widgetLogEnabled"];
+    [d synchronize];
 }
 
 /// v1.33 test (lyrics toggle): 底栏歌词显示 switch.

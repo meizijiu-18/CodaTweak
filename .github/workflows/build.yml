@@ -22,15 +22,16 @@ jobs:
 
       - name: Build dylib (arm64, min iOS 16.0)
         run: |
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/CodaTweak.m -o CodaTweak.o
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/WidgetBridge.m -o WidgetBridge.o
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -O -emit-library \
-            -o CodaWidgetBridge.dylib src/WidgetReload.swift WidgetBridge.o \
-            -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaWidgetBridge.dylib \
+            -o CodaTweak.dylib src/WidgetReload.swift CodaTweak.o WidgetBridge.o \
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaTweak.dylib \
             -framework UIKit -framework Foundation \
             -framework CoreGraphics -framework QuartzCore \
             -framework MediaPlayer -framework AVFoundation -framework WidgetKit
-          file CodaWidgetBridge.dylib
-          otool -L CodaWidgetBridge.dylib
+          file CodaTweak.dylib
+          otool -L CodaTweak.dylib
 
       - name: Build widget appex with Xcode project
         run: |
@@ -76,6 +77,6 @@ jobs:
         with:
           name: CodaTweak-dylib
           path: |
-            CodaWidgetBridge.dylib
+            CodaTweak.dylib
             CodaWidget.appex.zip
           retention-days: 14

@@ -18,6 +18,7 @@ private let cwbGroupID = "group.a4cb01159be1f588.1"
 private let cwbKind = "CodaPlayerWidget"
 
 private func cwbLog(_ msg: String) {
+    guard UserDefaults(suiteName: cwbGroupID)?.bool(forKey: "widgetLogEnabled") == true else { return }
     guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: cwbGroupID) else { return }
     let line = "\(Date().timeIntervalSince1970) shim \(msg)\n"
     let url = dir.appendingPathComponent("bridge-log.txt")
