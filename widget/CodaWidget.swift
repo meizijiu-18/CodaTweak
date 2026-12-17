@@ -105,10 +105,10 @@ struct Provider:TimelineProvider{
  func placeholder(in context:Context)->Entry{load(Date())}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
-  // bridge16 experiment: background reload AND song-end policy renewal
-  // were both deferred (bridge15 log). Owner asked 1s renewal to find
-  // the system's real execution rate; log proves actual wake interval.
-  // Far over the 40-70/day budget if enforced -- experiment only.
+  // bridge17: owner directed dropping the 1s renewal experiment
+  // (bridge16 device verdict: 1s renewal had no effect). Back to long
+  // policy: renew at song end +2s while playing, 3600s otherwise, so
+  // no refresh budget is burned. Provider wake logging retained.
   // Also pre-schedule an end entry at song end (paused, elapsed=duration)
   // so if provider is not woken, widget stops at end instead of spinning
   // empty past the total time; timer text interval already caps there.
@@ -116,15 +116,15 @@ struct Provider:TimelineProvider{
   let d=UserDefaults(suiteName:groupID)
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
-   let renewIn=endIn<1 ? endIn+1 : 1
+   let renewIn=endIn+2
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover)
-   wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after1orSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd family=\(context.family)")
+   wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd family=\(context.family)")
    completion(Timeline(entries:[e,endEntry],policy:.after(now.addingTimeInterval(renewIn))))
   }else if e.playing{
-   d?.set(now.timeIntervalSince1970+1,forKey:"nextPolicyStamp"); d?.synchronize()
-   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after1 renewIn=1 family=\(context.family)")
-   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(1))))
+   d?.set(now.timeIntervalSince1970+3600,forKey:"nextPolicyStamp"); d?.synchronize()
+   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after3600 renewIn=3600 family=\(context.family)")
+   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
   }else{
    wlog("provider timeline entries=1 playing=false title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
    completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
