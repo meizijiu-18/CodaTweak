@@ -14,7 +14,19 @@ import Foundation
 // getCurrentConfigurations + bundle id in the log separate the two:
 // configs empty => identity mismatch; configs present but no provider
 // after FIRE => system deferral/budget.
-private let cwbGroupID = "group.a4cb01159be1f588.1"
+
+import Security
+// Other-certificate fix: resolve App Group from own entitlements
+// (prefer hardcoded owner group when entitled, else first group.*).
+func resolvedGroupID(_ fallback:String)->String{
+ guard let task=SecTaskCreateFromSelf(nil),
+       let val=SecTaskCopyValueForEntitlement(task,"com.apple.security.application-groups" as CFString,nil)
+ else{ return fallback }
+ let groups=val.takeRetainedValue() as? [String] ?? []
+ if groups.contains(fallback){ return fallback }
+ return groups.first(where:{$0.hasPrefix("group.")}) ?? fallback
+}
+private let cwbGroupID = resolvedGroupID("group.a4cb01159be1f588.1")
 private let cwbKind = "CodaPlayerWidget"
 
 private func cwbLog(_ msg: String) {
