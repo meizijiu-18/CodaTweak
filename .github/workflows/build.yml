@@ -22,11 +22,10 @@ jobs:
 
       - name: Build dylib (arm64, min iOS 16.0)
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -dynamiclib \
-            -install_name @executable_path/Frameworks/CodaWidgetBridge.dylib \
-            -fobjc-arc -O2 \
-            -o CodaWidgetBridge.dylib src/WidgetBridge.m \
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/WidgetBridge.m -o WidgetBridge.o
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -O -emit-library \
+            -o CodaWidgetBridge.dylib src/WidgetReload.swift WidgetBridge.o \
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaWidgetBridge.dylib \
             -framework UIKit -framework Foundation \
             -framework CoreGraphics -framework QuartzCore \
             -framework MediaPlayer -framework AVFoundation -framework WidgetKit
