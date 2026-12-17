@@ -21,7 +21,28 @@ static void deleteCommandIfUnchanged(NSString *txt){ NSURL *u=groupURL(@"command
 static NSString *appStateStr(void){ UIApplicationState st=[UIApplication sharedApplication].applicationState; return st==UIApplicationStateActive?@"active":(st==UIApplicationStateInactive?@"inactive":@"background"); }
 static NSString *sharedStateStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G]; return [NSString stringWithFormat:@"sharedPlaying=%d sharedDesired=%d sharedStamp=%.3f sharedElapsed=%.2f",[d boolForKey:@"playing"],[d boolForKey:@"desiredPlaying"],[d doubleForKey:@"stamp"],[d doubleForKey:@"elapsed"]]; }
 static double lastLoggedRate=-999; static NSString *lastLoggedKey=nil;
-static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); id center=[c performSelector:@selector(sharedCenter)]; [center performSelector:@selector(reloadAllTimelines)]; }
+static NSString *lastReloadSongKey=nil;
+static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
+ // Public WidgetCenter first (bridge already links WidgetKit); private
+ // WGWidgetCenter fallback. Verify selectors before calling: bridge5
+ // crashed at launch calling reloadTimelinesOfKind: on WGWidgetCenter.
+ // Log every request so the next log proves whether a reload was even
+ // requested on an in-app pause/play, and through which class/selector.
+ @try{
+  dlopen("/System/Library/Frameworks/WidgetKit.framework/WidgetKit",RTLD_NOW);
+  Class c=NSClassFromString(@"WidgetCenter");
+  NSString *clsName=@"WidgetCenter"; SEL sel=@selector(reloadTimelinesOfKind:);
+  if(!c || ![c respondsToSelector:@selector(sharedCenter)]){ c=NSClassFromString(@"WGWidgetCenter"); clsName=@"WGWidgetCenter"; sel=@selector(reloadAllTimelines); }
+  id center=(c && [c respondsToSelector:@selector(sharedCenter)])?[c performSelector:@selector(sharedCenter)]:nil;
+  BOOL responds=center && [center respondsToSelector:sel];
+  if(center && !responds && sel!=@selector(reloadAllTimelines)){ sel=@selector(reloadAllTimelines); responds=[center respondsToSelector:sel]; }
+  blog([NSString stringWithFormat:@"reload req reason=%@ class=%@ sel=%@ center=%p responds=%d prevPlaying=%d newPlaying=%d app=%@ %@",reason,clsName,NSStringFromSelector(sel),center,responds,prevPlaying,newPlaying,appStateStr(),sharedStateStr()]);
+  if(!responds){ blog([NSString stringWithFormat:@"reload SKIPPED no-selector class=%@ sel=%@",clsName,NSStringFromSelector(sel)]); return; }
+  if(sel==@selector(reloadTimelinesOfKind:)) [center performSelector:sel withObject:@"CodaPlayerWidget"];
+  else [center performSelector:sel];
+  blog([NSString stringWithFormat:@"reload sent reason=%@ class=%@ sel=%@",reason,clsName,NSStringFromSelector(sel)]);
+ } @catch(id e){ blog([NSString stringWithFormat:@"reload EXCEPTION reason=%@ %@",reason,e]); }
+}
 static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(!info) return;
  NSString *title=info[MPMediaItemPropertyTitle]?:@""; NSString *artist=info[MPMediaItemPropertyArtist]?:@"";
@@ -34,6 +55,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(!forceDesired && !trackChanged && CFAbsoluteTimeGetCurrent()-lastCommand<1.5){ blog([NSString stringWithFormat:@"writeInfo SUPPRESSED stale force=%d rate=%.2f playing=%d desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ elapsed=%.2f %@",forceDesired,rate,playing,desiredPlaying,handledStamp,CFAbsoluteTimeGetCurrent()-lastCommand,appStateStr(),title,el,sharedStateStr()]); return; } // stale pre-toggle write
  lastKey=[key copy];
  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
+ BOOL prevPlaying=[d boolForKey:@"playing"];
  [d setObject:title forKey:@"title"]; [d setObject:artist forKey:@"artist"];
  [d setDouble:el forKey:@"elapsed"]; [d setDouble:dur forKey:@"duration"];
  [d setBool:playing forKey:@"playing"]; [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"stamp"];
@@ -46,7 +68,19 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  }
  [d synchronize];
  if(forceDesired || trackChanged || fabs(rate-lastLoggedRate)>0.01 || ![key isEqualToString:lastLoggedKey]){ blog([NSString stringWithFormat:@"writeInfo force=%d trackChanged=%d rate=%.2f playing=%d desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ elapsed=%.2f dur=%.0f %@",forceDesired,trackChanged,rate,playing,desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,appStateStr(),title,el,dur,sharedStateStr()]); lastLoggedRate=rate; lastLoggedKey=[key copy]; }
- reloadW();
+ // Reload ONLY on a real playing-state flip or a real song change
+ // (artist|duration|cover; lyric title lines change every few seconds).
+ // Reloading on every writeInfo (every lyric line / poll) burns the
+ // WidgetKit reload budget, after which the system ignores reloads and
+ // in-app pause/play never reaches the provider (log: sharedPlaying
+ // flipped, no provider load followed).
+ NSString *songKey=[NSString stringWithFormat:@"%@|%.0f|%@",artist,dur,[d stringForKey:@"coverName"]?:@""];
+ BOOL songChanged=![songKey isEqualToString:lastReloadSongKey];
+ if(playing!=prevPlaying || songChanged){
+   blog([NSString stringWithFormat:@"state-change prevPlaying=%d newPlaying=%d songChanged=%d force=%d rate=%.2f app=%@ title=%@",prevPlaying,playing,songChanged,forceDesired,rate,appStateStr(),title]);
+   lastReloadSongKey=[songKey copy];
+   reloadW(playing!=prevPlaying?@"state-flip":@"song-change",prevPlaying,playing);
+ }
 }
 @interface MPNowPlayingInfoCenter(CWB) @end
 @implementation MPNowPlayingInfoCenter(CWB)
@@ -187,7 +221,7 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- loadHandledStamp(); blog([NSString stringWithFormat:@"bridge8 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"bridge9 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
