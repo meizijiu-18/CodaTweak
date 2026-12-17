@@ -22,6 +22,7 @@ static NSString *appStateStr(void){ UIApplicationState st=[UIApplication sharedA
 static NSString *sharedStateStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G]; return [NSString stringWithFormat:@"sharedPlaying=%d sharedDesired=%d sharedStamp=%.3f sharedElapsed=%.2f",[d boolForKey:@"playing"],[d boolForKey:@"desiredPlaying"],[d doubleForKey:@"stamp"],[d doubleForKey:@"elapsed"]]; }
 static double lastLoggedRate=-999; static NSString *lastLoggedKey=nil;
 static NSString *lastReloadSongKey=nil;
+extern void CWBReloadWidgetTimelines(void);
 static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  // Public WidgetCenter first (bridge already links WidgetKit); private
  // WGWidgetCenter fallback. Verify selectors before calling: bridge5
@@ -29,18 +30,13 @@ static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  // Log every request so the next log proves whether a reload was even
  // requested on an in-app pause/play, and through which class/selector.
  @try{
-  dlopen("/System/Library/Frameworks/WidgetKit.framework/WidgetKit",RTLD_NOW);
-  Class c=NSClassFromString(@"WidgetCenter");
-  NSString *clsName=@"WidgetCenter"; SEL sel=@selector(reloadTimelinesOfKind:);
-  if(!c || ![c respondsToSelector:@selector(sharedCenter)]){ c=NSClassFromString(@"WGWidgetCenter"); clsName=@"WGWidgetCenter"; sel=@selector(reloadAllTimelines); }
-  id center=(c && [c respondsToSelector:@selector(sharedCenter)])?[c performSelector:@selector(sharedCenter)]:nil;
-  BOOL responds=center && [center respondsToSelector:sel];
-  if(center && !responds && sel!=@selector(reloadAllTimelines)){ sel=@selector(reloadAllTimelines); responds=[center respondsToSelector:sel]; }
-  blog([NSString stringWithFormat:@"reload req reason=%@ class=%@ sel=%@ center=%p responds=%d prevPlaying=%d newPlaying=%d app=%@ %@",reason,clsName,NSStringFromSelector(sel),center,responds,prevPlaying,newPlaying,appStateStr(),sharedStateStr()]);
-  if(!responds){ blog([NSString stringWithFormat:@"reload SKIPPED no-selector class=%@ sel=%@",clsName,NSStringFromSelector(sel)]); return; }
-  if(sel==@selector(reloadTimelinesOfKind:)) [center performSelector:sel withObject:@"CodaPlayerWidget"];
-  else [center performSelector:sel];
-  blog([NSString stringWithFormat:@"reload sent reason=%@ class=%@ sel=%@",reason,clsName,NSStringFromSelector(sel)]);
+  // WidgetCenter is Swift-only: NSClassFromString(@"WidgetCenter") and
+  // WGWidgetCenter/sharedCenter do not exist from ObjC (bridge9 log:
+  // center=0x0 responds=0, every reload SKIPPED, provider never loaded
+  // on in-app pause/play). Call the Swift shim linked into this dylib.
+  blog([NSString stringWithFormat:@"reload req reason=%@ via=swift-shim prevPlaying=%d newPlaying=%d app=%@ %@",reason,prevPlaying,newPlaying,appStateStr(),sharedStateStr()]);
+  CWBReloadWidgetTimelines();
+  blog([NSString stringWithFormat:@"reload sent reason=%@ via=swift-shim",reason]);
  } @catch(id e){ blog([NSString stringWithFormat:@"reload EXCEPTION reason=%@ %@",reason,e]); }
 }
 static void writeInfo(NSDictionary *info, BOOL forceDesired){
@@ -118,6 +114,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  double stamp=[parts[0] doubleValue]; if(stamp<=0) return; loadHandledStamp();
  if(stamp<=handledStamp){ blog([NSString stringWithFormat:@"cmd REPLAY-DROPPED stamp=%.3f handled=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,handledStamp,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); deleteCommandIfUnchanged(txt); return; } // already executed before relaunch
  handledStamp=stamp; persistHandledStamp(); deleteCommandIfUnchanged(txt); // consume once: never replay
+ double launchEpoch=launchTime+978307200.0; if(stamp<launchEpoch-1){ blog([NSString stringWithFormat:@"cmd PRELAUNCH-DROPPED stamp=%.3f launchEpoch=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,launchEpoch,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // tap queued while app was dead must not pause autoplay on open
  if([NSDate date].timeIntervalSince1970-stamp>10){ blog([NSString stringWithFormat:@"cmd STALE-DROPPED stamp=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // stale command must not fight autoplay
  desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent();
  double cmdStamp=stamp;
@@ -221,7 +218,7 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- loadHandledStamp(); blog([NSString stringWithFormat:@"bridge9 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"bridge10 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
