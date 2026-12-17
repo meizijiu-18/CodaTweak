@@ -22,7 +22,7 @@ static NSString *appStateStr(void){ UIApplicationState st=[UIApplication sharedA
 static NSString *sharedStateStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G]; return [NSString stringWithFormat:@"sharedPlaying=%d sharedDesired=%d sharedStamp=%.3f sharedElapsed=%.2f",[d boolForKey:@"playing"],[d boolForKey:@"desiredPlaying"],[d doubleForKey:@"stamp"],[d doubleForKey:@"elapsed"]]; }
 static double lastLoggedRate=-999; static NSString *lastLoggedKey=nil;
 static NSString *lastReloadSongKey=nil;
-static NSString *trueTitle=nil; static double prevElapsed=-1; static double prevDur=0;
+static NSString *trueTitle=nil; static NSString *lastLyricLogged=nil; static double prevElapsed=-1; static double prevDur=0;
 static NSString *fnvHash(NSData *data){ unsigned long long h=1469598103934665603ULL; const unsigned char *b=data.bytes; for(NSUInteger i=0;i<data.length;i++){h^=b[i]; h*=1099511628211ULL;} return [NSString stringWithFormat:@"%llx",h]; }
 extern void CWBReloadWidgetTimelines(void);
 static int reloadGen=0; static NSString *pendingReloadReason=nil;
@@ -77,6 +77,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  BOOL trackChanged=identityChanged||elapsedReset;
  if(trackChanged){ trueTitle=rawTitle; blog([NSString stringWithFormat:@"track-detect identityChanged=%d elapsedReset=%d app=%@ rawTitle=%@ artist=%@ album=%@ dur=%.3f el=%.2f prevEl=%.2f prevDur=%.3f artHash=%@ rate=%.2f",identityChanged,elapsedReset,appStateStr(),rawTitle,artist,album,dur,el,prevElapsed,prevDur,artHash,rate]); }
  if(!trueTitle.length) trueTitle=rawTitle;
+ if(!trackChanged && ![rawTitle isEqualToString:trueTitle] && ![rawTitle isEqualToString:lastLyricLogged]){ lastLyricLogged=[rawTitle copy]; blog([NSString stringWithFormat:@"lyric-suppressed trueTitle=%@ lyricLine=%@ artist=%@ album=%@ dur=%.3f el=%.2f app=%@",trueTitle,rawTitle,artist,album,dur,el,appStateStr()]); }
  NSString *title=trueTitle;
  prevElapsed=el; prevDur=dur;
  if(!forceDesired && !trackChanged && CFAbsoluteTimeGetCurrent()-lastCommand<1.5){ blog([NSString stringWithFormat:@"writeInfo SUPPRESSED stale force=%d rate=%.2f playing=%d desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ elapsed=%.2f %@",forceDesired,rate,playing,desiredPlaying,handledStamp,CFAbsoluteTimeGetCurrent()-lastCommand,appStateStr(),title,el,sharedStateStr()]); return; } // stale pre-toggle write
