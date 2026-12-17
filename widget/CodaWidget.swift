@@ -177,7 +177,27 @@ struct Provider:TimelineProvider{
    ctx.cgContext.addEllipse(in:rect); ctx.cgContext.clip()
    let iw=cover.size.width*cover.scale, ih=cover.size.height*cover.scale
    let sc=max(side/iw,side/ih)
-   cover.draw(in:CGRect(x:(side-iw*sc)/2,y:(side-ih*sc)/2,width:iw*sc,height:ih*sc))
+   // spin2: bake ANGULAR MOTION BLUR into the disc bitmap. The system
+   // clock-hand effect is render-server driven at ~20fps with no fps
+   // parameter; at 12s/rev that is a 1.5-degree step per frame, which
+   // reads as frame drops on a large disc (owner verdict on spin1:
+   // still not smooth after bitmap/layer reduction). Drawing the
+   // cover at 13 sub-angles spanning +-2.4 degrees with triangular
+   // weights smears each step into the next, masking the stepping
+   // while keeping the same 12s/rev speed and ONE rotating layer.
+   // Disc is only visible while playing; morph cover stays sharp.
+   let steps=13, span=2.4*Double.pi/180
+   var wsum=0.0; for i in 0..<steps{ wsum += 1.0-abs(Double(i)-Double(steps-1)/2)/(Double(steps)/2) }
+   for i in 0..<steps{
+    let f=Double(i)/Double(steps-1)*2-1
+    let wgt=(1.0-abs(f)*0.92)/wsum
+    ctx.cgContext.saveGState()
+    ctx.cgContext.translateBy(x:side/2,y:side/2)
+    ctx.cgContext.rotate(by:CGFloat(f*span))
+    ctx.cgContext.translateBy(x:-side/2,y:-side/2)
+    cover.draw(in:CGRect(x:(side-iw*sc)/2,y:(side-ih*sc)/2,width:iw*sc,height:ih*sc),blendMode:.normal,alpha:CGFloat(min(1,wgt*3.2)))
+    ctx.cgContext.restoreGState()
+   }
    ctx.cgContext.setFillColor(UIColor.black.withAlphaComponent(0.35).cgColor)
    let hole=side*0.17
    ctx.cgContext.fillEllipse(in:CGRect(x:(side-hole)/2,y:(side-hole)/2,width:hole,height:hole))
