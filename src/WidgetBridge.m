@@ -235,17 +235,37 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
    if(realPlaying()!=desiredPlaying) doToggle(@"cmd");
    else blog(@"cmd already-desired no-toggle");
    writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
+   // bridge22: ack only means command received. The intent waits for
+   // result.txt with the FINAL verdict: desired vs real rate AND, for
+   // play, elapsed actually advancing (rate=1 with frozen elapsed is
+   // the empty-animation failure: form changed, song not playing).
+   double cmdElapsed0=[[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
      if(cmdStamp!=handledStamp) return;
      blog([NSString stringWithFormat:@"verify stamp=%.3f desired=%d real=%d app=%@ %@",cmdStamp,desiredPlaying,realPlaying(),appStateStr(),sharedStateStr()]);
      if(realPlaying()!=desiredPlaying){ doToggle(@"verify-retry"); }
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
        if(cmdStamp!=handledStamp) return;
-       // Final write is REAL state, not desired: form must match song.
-       { NSDictionary *vi=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"verify-final stamp=%.3f desired=%d real=%d verdict=%@ toggles=%d rate=%.2f elapsed=%.2f app=%@ %@",cmdStamp,desiredPlaying,realPlaying(),realPlaying()==desiredPlaying?@"MATCH":@"MISMATCH",tapToggleCount,[vi[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],[vi[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],appStateStr(),sharedStateStr()]); } lastCommand=0; writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
+       NSDictionary *vi=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+       double vrate=[vi[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+       double vel=[vi[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
+       BOOL progressOK=!desiredPlaying || vel-cmdElapsed0>0.25 || vel<cmdElapsed0-1.0;
+       BOOL match=(realPlaying()==desiredPlaying) && progressOK;
+       NSString *reason=match?@"ok":(realPlaying()!=desiredPlaying?@"state-mismatch":@"no-progress");
+       blog([NSString stringWithFormat:@"verify-final stamp=%.3f desired=%d real=%d verdict=%@ reason=%@ toggles=%d rate=%.2f elapsed=%.2f elapsed0=%.2f app=%@ %@",cmdStamp,desiredPlaying,realPlaying(),match?@"MATCH":@"MISMATCH",reason,tapToggleCount,vrate,vel,cmdElapsed0,appStateStr(),sharedStateStr()]);
+       { NSURL *ru=groupURL(@"result.txt"); if(ru) [[NSString stringWithFormat:@"%.3f %d %d %@",cmdStamp,desiredPlaying,realPlaying(),match?@"MATCH":@"MISMATCH"] writeToURL:ru atomically:YES encoding:NSUTF8StringEncoding error:nil]; blog([NSString stringWithFormat:@"cmd result stamp=%.3f verdict=%@ reason=%@",cmdStamp,match?@"MATCH":@"MISMATCH",reason]); }
+       lastCommand=0; writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
+       if(!match){
+         // Play/pause call failed: do not leave widget empty-animating.
+         // Force real state into shared + reload so form reverts, and
+         // try opening Coda from here too (intent also opens on
+         // MISMATCH; background self-open may be refused, log proves).
+         writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
+         NSURL *ou=[NSURL URLWithString:@"coda-widget://open"];
+         [[UIApplication sharedApplication] openURL:ou options:@{} completionHandler:^(BOOL ok){ blog([NSString stringWithFormat:@"verify-fail openApp attempt opened=%d stamp=%.3f",ok,cmdStamp]); }];
+       }
      });
    });
- });
 }
 
 
