@@ -49,9 +49,14 @@ static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  // Coalesce: track change emits rate 1->0->1 and lyric->true title within
  // ~1.3s; bridge10 sent 6 reloads in that window and system never loaded
  // provider afterwards (throttled/ignored). Wait for stability, send ONE.
+ // bridge13: manual lock-screen skip relies on this ONE background reload,
+ // so fire sooner: song-change 1.0s (cover lands ~0.9s after track detect
+ // in bridge11 log; earlier risks stale cover + a second reload),
+ // state-flip 0.6s (no cover involved).
+ double delay=[reason isEqualToString:@"song-change"]?1.0:0.6;
  int gen=++reloadGen; pendingReloadReason=[reason copy];
- blog([NSString stringWithFormat:@"reload coalesced scheduled gen=%d reason=%@ prevPlaying=%d newPlaying=%d app=%@ fireIn=1.2s %@",gen,reason,prevPlaying,newPlaying,appStateStr(),sharedStateStr()]);
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+ blog([NSString stringWithFormat:@"reload coalesced scheduled gen=%d reason=%@ prevPlaying=%d newPlaying=%d app=%@ fireIn=%.1fs %@",gen,reason,prevPlaying,newPlaying,appStateStr(),delay,sharedStateStr()]);
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
    if(gen!=reloadGen){ blog([NSString stringWithFormat:@"reload coalesced superseded gen=%d latest=%d",gen,reloadGen]); return; }
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
    blog([NSString stringWithFormat:@"reload coalesced FIRE gen=%d reason=%@ app=%@ %@",gen,pendingReloadReason,appStateStr(),sharedStateStr()]);
