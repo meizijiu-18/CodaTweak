@@ -153,6 +153,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  }
 }
 static BOOL realPlaying(void);
+static int tapToggleCount=0;
 static double lastForceRefreshFg=0; static double lastForceRefreshBg=0;
 static void forceRefresh(NSString *reason){
  // bridge16: track change in background fires reload while backgrounded
@@ -197,6 +198,7 @@ static BOOL doToggle(NSString *why){
  void *raw=*(void**)storage; if(!raw){blog(@"toggle svc-nil");return NO;}
  typedef void *(*MetaFn)(long); void *expected=((MetaFn)meta)(0); uintptr_t p=(uintptr_t)raw;
  if((p&0xF)||p<0x100000000ULL||!expected||(*(void**)p!=expected&&*(void**)(p+8)!=expected)){blog(@"toggle svc-invalid");return NO;}
+ tapToggleCount++;
  blog([NSString stringWithFormat:@"toggle BEFORE why=%@ real=%d desired=%d app=%@ %@",why,realPlaying(),desiredPlaying,appStateStr(),sharedStateStr()]); CWBSwiftCallVoid(toggle,(__bridge id)raw); blog([NSString stringWithFormat:@"toggle called why=%@ realAfter=%d desired=%d app=%@ %@",why,realPlaying(),desiredPlaying,appStateStr(),sharedStateStr()]); return YES;
 }
 static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*obj,CFDictionaryRef u){
@@ -213,7 +215,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  handledStamp=stamp; persistHandledStamp(); deleteCommandIfUnchanged(txt); // consume once: never replay
  double launchEpoch=launchTime+978307200.0; if(stamp<launchEpoch-1){ blog([NSString stringWithFormat:@"cmd PRELAUNCH-DROPPED stamp=%.3f launchEpoch=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,launchEpoch,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // tap queued while app was dead must not pause autoplay on open
  if([NSDate date].timeIntervalSince1970-stamp>10){ blog([NSString stringWithFormat:@"cmd STALE-DROPPED stamp=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // stale command must not fight autoplay
- desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent();
+ desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent(); tapToggleCount=0;
  double cmdStamp=stamp;
  dispatch_async(dispatch_get_main_queue(),^{
    // State machine: command carries DESIRED state. Only toggle if real
@@ -230,7 +232,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
        if(cmdStamp!=handledStamp) return;
        // Final write is REAL state, not desired: form must match song.
-       blog([NSString stringWithFormat:@"verify-final stamp=%.3f desired=%d real=%d app=%@ %@",cmdStamp,desiredPlaying,realPlaying(),appStateStr(),sharedStateStr()]); lastCommand=0; writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
+       { NSDictionary *vi=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"verify-final stamp=%.3f desired=%d real=%d verdict=%@ toggles=%d rate=%.2f elapsed=%.2f app=%@ %@",cmdStamp,desiredPlaying,realPlaying(),realPlaying()==desiredPlaying?@"MATCH":@"MISMATCH",tapToggleCount,[vi[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],[vi[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],appStateStr(),sharedStateStr()]); } lastCommand=0; writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
      });
    });
  });
