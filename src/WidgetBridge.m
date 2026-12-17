@@ -78,6 +78,10 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  // the same song), album change, or track-start write (elapsed ~0,
  // no artwork yet, title/artist moved). Same duration+album with
  // moved title/artist = lyric line, suppressed.
+ MPMediaItemArtwork *art0=info[MPMediaItemPropertyArtwork];
+ UIImage *img0=art0?[art0 imageWithSize:CGSizeMake(600,600)]:nil;
+ NSData *jpeg0=img0?UIImageJPEGRepresentation(img0,0.85):nil;
+ NSString *artHash=jpeg0?fnvHash(jpeg0):@"noart";
  BOOL hasArtwork = art0 != nil;
  BOOL titleMoved = ![rawTitle isEqualToString:lastRawTitle?:@""];
  BOOL artistMoved = ![artist isEqualToString:lastRawArtist?:@""];
