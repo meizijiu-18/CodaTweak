@@ -4,6 +4,37 @@ import AppIntents
 let groupID="group.a4cb01159be1f588.1"
 var lastProviderLog=""
 func wlog(_ msg:String){ if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){ let line="\(Date().timeIntervalSince1970) widget \(msg)\n"; let u=dir.appendingPathComponent("bridge-log.txt"); if let h=try? FileHandle(forWritingTo:u){ h.seekToEndOfFile(); h.write(line.data(using:.utf8)!); try? h.close() } else { try? line.write(to:u,atomically:true,encoding:.utf8) } } }
+
+// Continuous rotation: WidgetKit._ClockHandRotationEffect (public in
+// iOS 14-15.6 SDK, removed from interface at 16.1, symbol still exported;
+// render server rotates continuously, no timeline frames). Runtime bridge
+// adapted from giljihun/ClockHandKit (MIT): _typeByName + Codable payload.
+// honorIdealizedDate required by iOS 27 decoder, ignored earlier.
+struct ClockHandData:Encodable{
+ let period:Double;let timeZone:TimeZone;let anchor:UnitPoint
+ enum CodingKeys:String,CodingKey{case period,timeZone,anchor,honorIdealizedDate}
+ func encode(to encoder:Encoder)throws{
+  var c=encoder.container(keyedBy:CodingKeys.self)
+  try c.encode(period,forKey:.period)
+  try c.encode(timeZone,forKey:.timeZone)
+  try c.encode(false,forKey:.honorIdealizedDate)
+  var a=c.nestedUnkeyedContainer(forKey:.anchor)
+  try a.encode(Double(anchor.x));try a.encode(Double(anchor.y))
+ }
+}
+func applyClockHand<V:View>(_ view:V,period:Double)->AnyView{
+ guard let t=_typeByName("9WidgetKit24_ClockHandRotationEffectV"),
+       let dt=t as? any Decodable.Type,
+       let json=try? JSONEncoder().encode(ClockHandData(period:period,timeZone:.current,anchor:.center)),
+       let decoded=try? JSONDecoder().decode(dt,from:json),
+       let modifier=decoded as? any ViewModifier
+ else{ wlog("clockhand bridge FAIL period=\(period)"); return AnyView(view) }
+ return AnyView(applyMod(view,modifier:modifier))
+}
+func applyMod<V:View,M:ViewModifier>(_ view:V,modifier:M)->some View{view.modifier(modifier)}
+extension View{
+ func clockHandSpin(period:Double)->some View{applyClockHand(self,period:period)}
+}
 struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
@@ -40,23 +71,21 @@ struct Provider:TimelineProvider{
  func placeholder(in context:Context)->Entry{load(Date())}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
-  let now=Date(); let base=load(now)
-  if base.playing{
-   // bridge13: 1s frames up to 120s so rotation does not stop when the
-   // system delays the next timeline, but never bake past song end + 2s:
-   // atEnd then re-asks right after a background next-track, so the new
-   // song is picked up even if the bridge reload is ignored.
-   let remain=base.duration>0 ? base.duration-base.elapsed+2 : 120
-   let count=min(120,max(3,Int(ceil(remain))))
-   let entries=(0..<count).map{i->Entry in
-    var el=base.elapsed+Double(i); if base.duration>0{el=min(el,base.duration)}
-    return Entry(date:now.addingTimeInterval(Double(i)),title:base.title,artist:base.artist,album:base.album,elapsed:el,duration:base.duration,playing:true,cover:base.cover)
-   }
-   wlog("provider timeline entries=\(entries.count) playing=true title=\(base.title) elapsed=\(base.elapsed) policy=atEnd coverSec=\(count) family=\(context.family)")
-   completion(Timeline(entries:entries,policy:.atEnd))
+  // bridge13: rotation is continuous via clock-hand effect and progress via
+  // system timer text, so timeline only carries song/state. One entry;
+  // policy re-asks just after song end (background next-track pickup even
+  // if bridge reload is ignored) instead of every 15s burning budget.
+  let now=Date(); let e=load(now)
+  if e.playing && e.duration>0{
+   let endIn=max(5,e.duration-e.elapsed+2)
+   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd endIn=\(endIn) family=\(context.family)")
+   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(endIn))))
+  }else if e.playing{
+   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after900 family=\(context.family)")
+   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(900))))
   }else{
-   wlog("provider timeline entries=1 playing=false title=\(base.title) elapsed=\(base.elapsed) policy=after15 family=\(context.family)")
-   completion(Timeline(entries:[base],policy:.after(now.addingTimeInterval(15))))
+   wlog("provider timeline entries=1 playing=false title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
+   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
   }
  }
 }
@@ -65,7 +94,12 @@ struct DigitText:View{var text:String
  var body:some View{HStack(spacing:0){ForEach(Array(text.enumerated()),id:\.offset){i,ch in Text(String(ch)).monospacedDigit().id("\(i)-\(ch)").transaction{tx in tx.animation=nil}.contentTransition(.identity)}}}}
 struct TimeView:View{var entry:Entry;var size:CGFloat
  var body:some View{HStack(spacing:0){
-  DigitText(text:fmt(entry.elapsed))
+  if entry.playing && entry.duration>0{
+   // system-driven per-second progress, no timeline entries needed
+   Text(timerInterval:entry.date.addingTimeInterval(-entry.elapsed)...entry.date.addingTimeInterval(entry.duration-entry.elapsed),countsDown:false,showsHours:false).monospacedDigit()
+  }else{
+   DigitText(text:fmt(entry.elapsed))
+  }
   Text(" / ").monospacedDigit()
   DigitText(text:fmt(entry.duration))
  }.font(.system(size:size)).foregroundColor(.gray)}}
@@ -83,14 +117,14 @@ struct WidgetView:View{
     if let img=entry.cover{
      if entry.playing && family == .systemMedium{
       HStack(spacing:14){
-       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).rotationEffect(.degrees(entry.elapsed*30)).animation(.linear(duration:1),value:entry.elapsed)
+       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:12)
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
        VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
        Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else if entry.playing{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
-       .rotationEffect(.degrees(entry.elapsed*30)).animation(.linear(duration:1),value:entry.elapsed)
+       .clockHandSpin(period:12)
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:-w*0.16)
