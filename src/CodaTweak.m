@@ -3034,12 +3034,33 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self refreshSegmentedControl];
-    // v1.26 (eighth pass): the log is current when the page opens.
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:5] withRowAnimation:UITableViewRowAnimationNone];
+    // v2.0 test fix (user video 2026-12-17): returning from the
+    // 小组件背景 submenu ghosted rows (duplicated 小组件背景 /
+    // 诊断日志 titles stacked). Reloading five sections one by
+    // one inside viewWillAppear ran during the pop transition,
+    // so the table rebuilt cells mid-animation and snapshots
+    // overlapped. Refresh once, after the transition finishes
+    // (immediately when not animated), with a single reloadData.
+    if (!animated) {
+        [self.tableView reloadData];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    id<UIViewControllerTransitionCoordinator> coordinator = self.transitionCoordinator;
+    if (coordinator) {
+        [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || context.isCancelled) return;
+            [strongSelf refreshSegmentedControl];
+            [strongSelf.tableView reloadData];
+        }];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf.tableView reloadData];
+        });
+    }
 }
 
 - (void)refreshSegmentedControl {
@@ -3168,7 +3189,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.textLabel.text = self.copyFeedbackShown ? @"已复制" : @"复制到剪贴板";
             cell.textLabel.textAlignment = NSTextAlignmentCenter;
             cell.textLabel.textColor = [UIColor systemBlueColor];
-            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
@@ -3176,6 +3198,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         cell.textLabel.text = @"清空诊断日志";
         cell.textLabel.textAlignment = NSTextAlignmentCenter;
         cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
@@ -3229,7 +3252,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.textLabel.text = self.updateFeedbackText ?: @"检查更新";
             cell.textLabel.textAlignment = NSTextAlignmentCenter;
             cell.textLabel.textColor = [UIColor systemBlueColor];
-            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;
         }
         // v1.26 (repo link): the plugin-repo link row, below the
@@ -3241,6 +3265,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         cell.textLabel.text = @"插件仓库：github.com/meizijiu-18/CodaTweak";
         cell.textLabel.textAlignment = NSTextAlignmentCenter;
         cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
