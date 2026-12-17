@@ -40,9 +40,24 @@ struct Provider:TimelineProvider{
  func placeholder(in context:Context)->Entry{load(Date())}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
-  let now=Date(); let entries=(0..<15).map{load(now.addingTimeInterval(Double($0)))}
-  wlog("provider timeline entries=\(entries.count) playing=\(entries.first?.playing ?? false) title=\(entries.first?.title ?? "") elapsed=\(entries.first?.elapsed ?? 0) policy=after15 family=\(context.family)")
-  completion(Timeline(entries:entries,policy:.after(now.addingTimeInterval(15))))
+  let now=Date(); let base=load(now)
+  if base.playing{
+   // bridge13: 1s frames up to 120s so rotation does not stop when the
+   // system delays the next timeline, but never bake past song end + 2s:
+   // atEnd then re-asks right after a background next-track, so the new
+   // song is picked up even if the bridge reload is ignored.
+   let remain=base.duration>0 ? base.duration-base.elapsed+2 : 120
+   let count=min(120,max(3,Int(ceil(remain))))
+   let entries=(0..<count).map{i->Entry in
+    var el=base.elapsed+Double(i); if base.duration>0{el=min(el,base.duration)}
+    return Entry(date:now.addingTimeInterval(Double(i)),title:base.title,artist:base.artist,album:base.album,elapsed:el,duration:base.duration,playing:true,cover:base.cover)
+   }
+   wlog("provider timeline entries=\(entries.count) playing=true title=\(base.title) elapsed=\(base.elapsed) policy=atEnd coverSec=\(count) family=\(context.family)")
+   completion(Timeline(entries:entries,policy:.atEnd))
+  }else{
+   wlog("provider timeline entries=1 playing=false title=\(base.title) elapsed=\(base.elapsed) policy=after15 family=\(context.family)")
+   completion(Timeline(entries:[base],policy:.after(now.addingTimeInterval(15))))
+  }
  }
 }
 func fmt(_ s:Double)->String{let v=max(0,Int(s));return String(format:"%d:%02d",v/60,v%60)}
@@ -68,14 +83,14 @@ struct WidgetView:View{
     if let img=entry.cover{
      if entry.playing && family == .systemMedium{
       HStack(spacing:14){
-       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).rotationEffect(.degrees(entry.elapsed*30))
+       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).rotationEffect(.degrees(entry.elapsed*30)).animation(.linear(duration:1),value:entry.elapsed)
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
        VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
        Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else if entry.playing{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
-       .rotationEffect(.degrees(entry.elapsed*30))
+       .rotationEffect(.degrees(entry.elapsed*30)).animation(.linear(duration:1),value:entry.elapsed)
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:-w*0.16)
