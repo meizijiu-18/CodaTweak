@@ -222,6 +222,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
    // state differs; never blind-toggle (repeated/optimistic taps flipped
    // form without matching song). Verify after, retry once if needed.
    blog([NSString stringWithFormat:@"cmd stamp=%.3f age=%.2f desired=%d real=%d app=%@ %@",cmdStamp,[NSDate date].timeIntervalSince1970-cmdStamp,desiredPlaying,realPlaying(),appStateStr(),sharedStateStr()]);
+   { NSURL *au=groupURL(@"ack.txt"); if(au) [[NSString stringWithFormat:@"%.3f",cmdStamp] writeToURL:au atomically:YES encoding:NSUTF8StringEncoding error:nil]; blog([NSString stringWithFormat:@"cmd ack stamp=%.3f",cmdStamp]); }
    if(realPlaying()!=desiredPlaying) doToggle(@"cmd");
    else blog(@"cmd already-desired no-toggle");
    writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
