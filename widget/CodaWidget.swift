@@ -419,7 +419,7 @@ struct WidgetView:View{
 // (clear/tinted) rendering; unadapted opaque images tint solid white.
 extension Image{
  @ViewBuilder func accentedFullColor()->some View{
-  if #available(iOS 18.0,*){self.resizable().scaledToFill().widgetAccentedRenderingMode(.fullColor)}else{self.resizable().scaledToFill()}
+  if #available(iOS 18.0,*){self.resizable().widgetAccentedRenderingMode(.fullColor).scaledToFill()}else{self.resizable().scaledToFill()}
  }
 }
 var lastRenderLog=""
