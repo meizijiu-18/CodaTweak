@@ -908,6 +908,7 @@
 //
 
 #import <UIKit/UIKit.h>
+#import <Security/Security.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -2858,7 +2859,33 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 // 0=跟随系统 1=深色模式 2=浅色模式.
 extern void CWBReloadWidgetTimelines(void);
 static NSString *const kWidgetGroupID = @"group.a4cb01159be1f588.1";
-static NSUserDefaults *CodaWidgetDefaults(void){ return [[NSUserDefaults alloc] initWithSuiteName:kWidgetGroupID]; }
+
+// iOS 26 / other-certificate fix: the App Group id above is the
+// owner's signing group. Other users' signing tools rewrite the
+// application-groups entitlement to THEIR group, so hardcoding this
+// id left bridge and appex with no shared container (widget stuck
+// on the white music.note placeholder, tap = paused Link open).
+// Resolve the group from our own entitlements at runtime: prefer
+// the hardcoded id when entitled (owner unchanged), else the first
+// entitled group.* id, else the hardcoded fallback.
+static NSString *CWBResolvedGroupID(NSString *fallback){
+ static NSString *resolved=nil; static dispatch_once_t once;
+ dispatch_once(&once,^{ resolved=fallback; @try{
+  SecTaskRef task=SecTaskCreateFromSelf(NULL);
+  if(task){
+   CFTypeRef val=SecTaskCopyValueForEntitlement(task,CFSTR("com.apple.security.application-groups"),NULL);
+   if(val){ NSArray *groups=(__bridge_transfer NSArray *)val;
+    if([groups isKindOfClass:[NSArray class]] && groups.count && ![groups containsObject:fallback]){
+     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; break; } }
+    }
+   }
+   CFRelease(task);
+  }
+ } @catch(id e){} });
+ return resolved;
+}
+static NSString *CodaWidgetGroupID(void){ return CWBResolvedGroupID(kWidgetGroupID); }
+static NSUserDefaults *CodaWidgetDefaults(void){ return [[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; }
 static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
 static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults() integerForKey:@"widgetBackgroundMode"]; return MIN(MAX(m,0),2); }
 
@@ -3316,7 +3343,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     if (indexPath.section == 4 && indexPath.row == 3) {
-        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetGroupID];
+        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:CodaWidgetGroupID()];
         if (dir) [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] error:nil];
         self.widgetClearFeedbackShown = YES;
         [tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
@@ -3329,7 +3356,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     if (indexPath.section == 4 && indexPath.row == 4) {
-        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetGroupID];
+        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:CodaWidgetGroupID()];
         NSString *log = dir ? [NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] encoding:NSUTF8StringEncoding error:nil] : nil;
         [UIPasteboard generalPasteboard].string = log.length ? log : @"(小组件日志为空)";
         self.widgetCopyFeedbackShown = YES;
@@ -4524,7 +4551,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     if (now - lastPublish < 0.9) return;
     lastPublish = now;
-    NSString *group = @"group.a4cb01159be1f588.1";
+    NSString *group = CodaWidgetGroupID();
     NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:group];
     if (!defaults) { [self diagLog:@"FG widget no-app-group"]; return; }
     NSString *title = self.cachedSongTitle ?: info[MPMediaItemPropertyTitle];
