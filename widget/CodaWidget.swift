@@ -234,19 +234,22 @@ struct WidgetView:View{
     if let img=entry.cover{
      if medium{
       // bridge21 (owner device video, bridge20): medium morph layer
-      // was the wide w x h image scaled by (0.92h)/w, i.e. a wide
-      // pill 0.92h x 0.42h, never coinciding with the left disc --
-      // resume showed that pill plus the disc as a double ghost,
-      // and paused could sit inset with a white border. Medium now
-      // morphs one square-to-wide frame: playing = disc geometry
-      // (0.92h square, circular clip, left centre), paused = w+4
-      // by h+4 (slight overscan so no white edge), square corners,
-      // widget container clips. Small path below is untouched
-      // (owner confirmed small animation is fine).
+      // was the wide w x h image scaled by (0.92h)/w -- a wide pill
+      // that never coincided with the left disc, so resume showed
+      // pill + disc double ghost, an ellipse stretch (owner: "先变
+      // 成椭圆了"), and paused could sit inset with a white border.
+      // Medium now morphs ONE square image with uniform scale only
+      // (never non-uniform frame stretch): playing = scaled to disc
+      // diameter, circular clip, offset to disc centre, exactly
+      // coinciding with the rotating disc; paused = scale 1, square
+      // corners, width w+4 overscan, height overflow clipped by the
+      // widget container, so the cover fills with no white border.
+      // Clip is a true circle at every intermediate scale.
       Image(uiImage:img).resizable().scaledToFill()
-       .frame(width:playing ? h*0.92 : w+4,height:playing ? h*0.92 : h+4)
-       .clipShape(RoundedRectangle(cornerRadius:playing ? h*0.46 : 0,style:.continuous))
-       .position(x:playing ? 14+h*0.46 : w/2,y:h/2)
+       .frame(width:w+4,height:w+4)
+       .clipShape(RoundedRectangle(cornerRadius:playing ? (w+4)/2 : 0,style:.continuous))
+       .scaleEffect(playing ? (h*0.92)/(w+4) : 1.0)
+       .offset(x:playing ? (14+h*0.46)-w/2 : 0,y:0)
        .animation(morph,value:playing)
      }else{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h)
