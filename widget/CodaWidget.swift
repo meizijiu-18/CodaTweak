@@ -338,14 +338,14 @@ struct WidgetView:View{
       // corners, width w+4 overscan, height overflow clipped by the
       // widget container, so the cover fills with no white border.
       // Clip is a true circle at every intermediate scale.
-      Image(uiImage:img).resizable().scaledToFill().accentedFullColor()
+      Image(uiImage:img).accentedFullColor()
        .frame(width:w+4,height:w+4)
        .clipShape(RoundedRectangle(cornerRadius:playing ? (w+4)/2 : 0,style:.continuous))
        .scaleEffect(playing ? (h*0.92)/(w+4) : 1.0)
        .offset(x:playing ? (14+h*0.46)-w/2 : 0,y:0)
        .animation(morph,value:playing)
      }else{
-      Image(uiImage:img).resizable().scaledToFill().accentedFullColor().frame(width:w,height:h)
+      Image(uiImage:img).accentedFullColor().frame(width:w,height:h)
        .clipShape(RoundedRectangle(cornerRadius:playing ? min(w,h)/2 : 0,style:.continuous))
        .scaleEffect(playing ? discScale : 1.0)
        .offset(x:playing ? discDX : 0,y:playing ? discDY : 0)
@@ -353,7 +353,7 @@ struct WidgetView:View{
      }
      if medium{
       HStack(spacing:14){
-       Image(uiImage:img).resizable().scaledToFill().accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:18)
+       Image(uiImage:img).accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:18)
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
@@ -368,7 +368,7 @@ struct WidgetView:View{
        Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else{
-      Image(uiImage:img).resizable().scaledToFill().accentedFullColor().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
+      Image(uiImage:img).accentedFullColor().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
        // Speed-only test on formal v2.0: small disc diameter is
        // 1.5w vs medium 0.92h (about 1.63x at equal widget height),
        // so at the same 12s period its edge steps about 1.63x as
@@ -419,7 +419,7 @@ struct WidgetView:View{
 // (clear/tinted) rendering; unadapted opaque images tint solid white.
 extension Image{
  @ViewBuilder func accentedFullColor()->some View{
-  if #available(iOS 18.0,*){self.widgetAccentedRenderingMode(.fullColor)}else{self}
+  if #available(iOS 18.0,*){self.resizable().scaledToFill().widgetAccentedRenderingMode(.fullColor)}else{self.resizable().scaledToFill()}
  }
 }
 var lastRenderLog=""
