@@ -208,7 +208,12 @@ struct WidgetView:View{
  // layer only fades in the first 0.18s so the upright cover takes
  // over without a visible double image. Separate animation specs
  // per property: morph 0.65s custom decelerating curve, disc fade
- // 0.18s, text out 0.3s / in 0.4s delayed 0.25s.
+ // out 0.18s on pause but IN delayed 0.45s on resume (owner: the
+ // resume-to-vinyl transition was the weak one; fading the rotating
+ // disc in early showed its angle snapping against the upright
+ // cover, so it now appears only once the morph has shrunk to disc
+ // geometry and rotation picks up from there), text out 0.3s /
+ // in 0.4s delayed 0.25s.
  var morph:Animation{.timingCurve(0.25,0.9,0.3,1.0,duration:0.65)}
  var body:some View{
   GeometryReader{g in
@@ -240,7 +245,7 @@ struct WidgetView:View{
        Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:12)
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
         .opacity(playing ? 1 : 0)
-        .animation(.easeOut(duration:0.18),value:playing)
+        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
        VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
         .blur(radius:playing ? 0 : 8)
         .offset(x:playing ? 0 : -8)
@@ -255,7 +260,7 @@ struct WidgetView:View{
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:-w*0.16)
        .opacity(playing ? 1 : 0)
-       .animation(.easeOut(duration:0.18),value:playing)
+       .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
       VStack(spacing:3){Spacer();Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
        .blur(radius:playing ? 0 : 8)
        .offset(y:playing ? 0 : 6)
