@@ -266,6 +266,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
        }
      });
    });
+ });
 }
 
 
