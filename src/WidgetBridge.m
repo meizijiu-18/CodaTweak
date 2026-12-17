@@ -130,7 +130,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  BOOL prevPlaying=[d boolForKey:@"playing"];
  [d setObject:title?:@"" forKey:@"title"]; [d setObject:trueArtist?:@"" forKey:@"artist"]; [d setObject:trueAlbum?:@"" forKey:@"album"];
  [d setDouble:el forKey:@"elapsed"]; [d setDouble:dur forKey:@"duration"];
- [d setBool:playing forKey:@"playing"]; [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"stamp"];
+ [d setBool:playing forKey:@"playing"]; if(playing) [d setBool:NO forKey:@"tapLink"]; [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"stamp"];
  if(trackChanged) clearNextFields(d); // stale prediction must not pre-schedule the wrong song
  BOOL coverChanged=NO;
  if(jpeg0){
