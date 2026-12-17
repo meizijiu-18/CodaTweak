@@ -2,6 +2,8 @@ import WidgetKit
 import SwiftUI
 import AppIntents
 let groupID="group.a4cb01159be1f588.1"
+var lastProviderLog=""
+func wlog(_ msg:String){ if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){ let line="\(Date().timeIntervalSince1970) widget \(msg)\n"; let u=dir.appendingPathComponent("bridge-log.txt"); if let h=try? FileHandle(forWritingTo:u){ h.seekToEndOfFile(); h.write(line.data(using:.utf8)!); try? h.close() } else { try? line.write(to:u,atomically:true,encoding:.utf8) } } }
 struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
@@ -16,6 +18,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){
    try? "\(stamp) \(desired ? 1 : 0)".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8)
   }
+  wlog("intent cur=\(cur) desired=\(desired) stamp=\(stamp) title=\(d?.string(forKey:"title") ?? "")")
   CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
   return .result()
@@ -31,6 +34,7 @@ struct Provider:TimelineProvider{
   var el=base+(playing ? max(0,date.timeIntervalSince1970-stamp):0); if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
   if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url){img=UIImage(data:data)}
+  let plog="\(playing)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load playing=\(playing) title=\(d?.string(forKey:"title") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",elapsed:el,duration:dur,playing:playing,cover:img)
  }
  func placeholder(in context:Context)->Entry{load(Date())}
