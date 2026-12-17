@@ -350,7 +350,7 @@ struct WidgetView:View{
      }
      if medium{
       HStack(spacing:14){
-       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:12)
+       Image(uiImage:img).resizable().scaledToFill().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).clockHandSpin(period:15)
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
@@ -369,10 +369,11 @@ struct WidgetView:View{
        // Speed-only test on formal v2.0: small disc diameter is
        // 1.5w vs medium 0.92h (about 1.63x at equal widget height),
        // so at the same 12s period its edge steps about 1.63x as
-       // far per frame and reads as frame drops. 20s/rev brings the
-       // small edge step in line with medium. Medium stays 12s.
+       // far per frame and reads as frame drops. Owner asked both sizes slowed together:
+       // medium 12s -> 15s/rev, small 24s/rev (15 x 1.63 ~= 24),
+       // so both edge steps match and both are slower than formal.
        // Nothing else changes: morph, layering, layout, tap, bg.
-       .clockHandSpin(period:20)
+       .clockHandSpin(period:24)
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:-w*0.16)
