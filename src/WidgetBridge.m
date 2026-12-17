@@ -8,19 +8,18 @@
 #import <mach-o/nlist.h>
 #include <string.h>
 static NSString *const G=@"group.a4cb01159be1f588.1";
-static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
+static double launchTime=0; static double handledStamp=0; static NSString *lastKey=nil;
 static void blog(NSString *msg);
 static void reloadW(void){ Class c=NSClassFromString(@"WGWidgetCenter"); id center=[c performSelector:@selector(sharedCenter)]; [center performSelector:@selector(reloadAllTimelines)]; }
-static void writeInfo(NSDictionary *info, BOOL forceDesired){
+static void writeInfo(NSDictionary *info){
  if(!info) return;
  NSString *title=info[MPMediaItemPropertyTitle]?:@""; NSString *artist=info[MPMediaItemPropertyArtist]?:@"";
  double dur=[info[MPMediaItemPropertyPlaybackDuration] doubleValue];
  double el=[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
  double rate=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
- BOOL playing=forceDesired?desiredPlaying:(rate>0.01);
+ BOOL playing=(rate>0.01); // real state only
  NSString *key=[NSString stringWithFormat:@"%@|%@|%.0f",title,artist,dur];
  BOOL trackChanged=![key isEqualToString:lastKey];
- if(!forceDesired && !trackChanged && CFAbsoluteTimeGetCurrent()-lastCommand<1.5) return; // stale pre-toggle write
  lastKey=[key copy];
  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
  [d setObject:title forKey:@"title"]; [d setObject:artist forKey:@"artist"];
@@ -37,7 +36,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
 }
 @interface MPNowPlayingInfoCenter(CWB) @end
 @implementation MPNowPlayingInfoCenter(CWB)
-- (void)cwb_setNowPlayingInfo:(NSDictionary *)info{ [self cwb_setNowPlayingInfo:info]; writeInfo(info,NO); }
+- (void)cwb_setNowPlayingInfo:(NSDictionary *)info{ [self cwb_setNowPlayingInfo:info]; writeInfo(info); }
 @end
 
 static void blog(NSString *msg){ @try{ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G]; if(!dir)return; NSString *line=[NSString stringWithFormat:@"%.3f %@\n",[NSDate date].timeIntervalSince1970,msg]; NSURL *u=[dir URLByAppendingPathComponent:@"bridge-log.txt"]; if(![[NSFileManager defaultManager] fileExistsAtPath:u.path]){ [line writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; } NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:u.path]; if(!h)return; [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile]; } @catch(id e){} }
@@ -52,7 +51,7 @@ static BOOL doToggle(NSString *why){
  uintptr_t storage=lookupSym("_$s8CodaCore13PlayerServiceC6sharedACvpZ");
  uintptr_t toggle=lookupSym("_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF");
  uintptr_t meta=lookupSym("_$s8CodaCore13PlayerServiceCMa");
- blog([NSString stringWithFormat:@"toggle why=%@ storage=%p toggle=%p meta=%p real=%d desired=%d",why,(void*)storage,(void*)toggle,(void*)meta,realPlaying(),desiredPlaying]);
+ blog([NSString stringWithFormat:@"toggle why=%@ storage=%p toggle=%p meta=%p real=%d real=%d",why,(void*)storage,(void*)toggle,(void*)meta,realPlaying()]);
  if(!storage||!toggle||!meta||!(inSeg(storage,"__DATA")||inSeg(storage,"__DATA_CONST"))||!inSeg(toggle,"__TEXT")||!inSeg(meta,"__TEXT")){blog(@"toggle resolve-failed");return NO;}
  void *raw=*(void**)storage; if(!raw){blog(@"toggle svc-nil");return NO;}
  typedef void *(*MetaFn)(long); void *expected=((MetaFn)meta)(0); uintptr_t p=(uintptr_t)raw;
@@ -67,28 +66,16 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:G];
  NSString *txt=dir?[NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"command.txt"] encoding:NSUTF8StringEncoding error:nil]:nil;
  NSArray *parts=[txt componentsSeparatedByString:@" "];
- if(parts.count<2) return;
- double stamp=[parts[0] doubleValue]; if(stamp<=0||stamp==handledStamp) return; handledStamp=stamp; if([NSDate date].timeIntervalSince1970-stamp>60) return; // stale command from before relaunch
- desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent();
+ if(parts.count<1) return;
+ double stamp=[parts[0] doubleValue]; if(stamp<=0||stamp==handledStamp) return; handledStamp=stamp; if([NSDate date].timeIntervalSince1970-stamp>10) return; // never replay old tap after foreground/autoplay
  double cmdStamp=stamp;
  dispatch_async(dispatch_get_main_queue(),^{
-   // State machine: command carries DESIRED state. Only toggle if real
-   // state differs; never blind-toggle (repeated/optimistic taps flipped
-   // form without matching song). Verify after, retry once if needed.
-   blog([NSString stringWithFormat:@"cmd stamp=%.3f desired=%d real=%d",cmdStamp,desiredPlaying,realPlaying()]);
-   if(realPlaying()!=desiredPlaying) doToggle(@"cmd");
-   else blog(@"cmd already-desired no-toggle");
-   writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
-   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-     if(cmdStamp!=handledStamp) return;
-     blog([NSString stringWithFormat:@"verify desired=%d real=%d",desiredPlaying,realPlaying()]);
-     if(realPlaying()!=desiredPlaying){ doToggle(@"verify-retry"); }
-     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-       if(cmdStamp!=handledStamp) return;
-       // Final write is REAL state, not desired: form must match song.
-       lastCommand=0; writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO);
-     });
-   });
+   // One tap = one toggle. No desired-state enforcement, no verify/retry:
+   // stale desired state must never pause autoplay after foreground return.
+   blog([NSString stringWithFormat:@"cmd stamp=%.3f real=%d toggle-once",cmdStamp,realPlaying()]);
+   doToggle(@"cmd");
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo); });
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo); });
  });
 }
 __attribute__((constructor)) static void initBridge(void){
@@ -98,10 +85,9 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- blog(@"bridge6 init");
- [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
+ blog(@"bridge7 init");
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
@@ -111,6 +97,6 @@ __attribute__((constructor)) static void initBridge(void){
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:G];
    double el=[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
    double stored=[d doubleForKey:@"elapsed"]+(playing?MAX(0,[NSDate date].timeIntervalSince1970-[d doubleForKey:@"stamp"]):0);
-   if(![key isEqualToString:lastKey] || playing!=[d boolForKey:@"playing"] || fabs(el-stored)>1) writeInfo(info,NO);
+   if(![key isEqualToString:lastKey] || playing!=[d boolForKey:@"playing"] || fabs(el-stored)>1) writeInfo(info);
  }];
 }
