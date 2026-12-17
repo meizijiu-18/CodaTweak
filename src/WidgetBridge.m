@@ -152,6 +152,29 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
    reloadW(playing!=prevPlaying?@"state-flip":@"song-change",prevPlaying,playing);
  }
 }
+static BOOL realPlaying(void);
+static double lastForceRefreshFg=0; static double lastForceRefreshBg=0;
+static void forceRefresh(NSString *reason){
+ // bridge16: track change in background fires reload while backgrounded
+ // and system defers it; returning to foreground sent nothing, so going
+ // back to home screen still showed old song (bridge15 log 6064/6068:
+ // foreground returns, no reload/provider). Foreground reload executes
+ // immediately (log-proven), so force one on foreground return and on
+ // resign-active (still foreground-exempt then). Debounce per direction
+ // so WillEnterForeground+DidBecomeActive (and Resign+DidEnterBackground)
+ // send once, and cancel any pending coalesced reload to avoid doubles.
+ double now=CFAbsoluteTimeGetCurrent();
+ BOOL fg=[reason isEqualToString:@"foreground-return"];
+ double *last=fg?&lastForceRefreshFg:&lastForceRefreshBg;
+ if(now-*last<3){ blog([NSString stringWithFormat:@"force-refresh SKIPPED debounce reason=%@ app=%@ %@",reason,appStateStr(),sharedStateStr()]); return; }
+ *last=now;
+ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+ if(info) writeInfo(info,NO);
+ reloadGen++; // supersede pending coalesced reload
+ BOOL playing=realPlaying();
+ blog([NSString stringWithFormat:@"force-refresh reason=%@ app=%@ real=%d title=%@ %@",reason,appStateStr(),playing,trueTitle?:@"",sharedStateStr()]);
+ reloadWNow(reason,playing,playing);
+}
 @interface MPNowPlayingInfoCenter(CWB) @end
 @implementation MPNowPlayingInfoCenter(CWB)
 - (void)cwb_setNowPlayingInfo:(NSDictionary *)info{ if(!info) blog([NSString stringWithFormat:@"nowPlayingWrite nil app=%@ desired=%d handled=%.3f %@",appStateStr(),desiredPlaying,handledStamp,sharedStateStr()]); [self cwb_setNowPlayingInfo:info]; writeInfo(info,NO); }
@@ -293,7 +316,7 @@ __attribute__((constructor)) static void initBridge(void){
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
  loadHandledStamp(); blog([NSString stringWithFormat:@"bridge12 init app=%@ handled=%.3f %@",appStateStr(),handledStamp,sharedStateStr()]);
- for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); }]; }
+ for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); if([n.name isEqualToString:UIApplicationWillEnterForegroundNotification]||[n.name isEqualToString:UIApplicationDidBecomeActiveNotification]) forceRefresh(@"foreground-return"); else forceRefresh(@"resign-active"); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,onToggle,CFSTR("coda.widget.toggle"),NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ blog([NSString stringWithFormat:@"bridge12 bundle=%@ app=%@",[NSBundle mainBundle].bundleIdentifier?:@"?",appStateStr()]); CWBLogWidgetConfigs(); writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); });
