@@ -386,18 +386,12 @@ struct WidgetView:View{
        .scaleEffect(playing ? (h*0.92)/(w+4) : 1.0)
        .offset(x:playing ? (14+h*0.46)-w/2 : 0,y:0)
        .animation(morph,value:playing)
-       // spin-smooth: once morph lands, drop the under-layer so only
-       // the single disc bitmap composites while rotating.
-       .opacity(playing ? 0 : 1)
-       .animation(playing ? .linear(duration:0.01).delay(0.7) : .linear(duration:0.01),value:playing)
      }else{
       Image(uiImage:img).resizable().scaledToFill().frame(width:w,height:h)
        .clipShape(RoundedRectangle(cornerRadius:playing ? min(w,h)/2 : 0,style:.continuous))
        .scaleEffect(playing ? discScale : 1.0)
        .offset(x:playing ? discDX : 0,y:playing ? discDY : 0)
        .animation(morph,value:playing)
-       .opacity(playing ? 0 : 1)
-       .animation(playing ? .linear(duration:0.01).delay(0.7) : .linear(duration:0.01),value:playing)
      }
      if medium{
       HStack(spacing:14){
