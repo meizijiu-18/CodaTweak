@@ -37,7 +37,7 @@
 
 ## 安装
 
-推荐直接用发布页的整包 IPA（官方 Coda + 插件 + 小组件扩展已组装好），用自己的证书签名独立安装，不要用 LiveContainer。自己打包注入的：把 `CodaTweak.dylib` 注入官方包，**先删旧版 dylib 只装一份**；要小组件再把 `CodaWidget.appex` 放进 `PlugIns` 一起签名。签名时**不要导入任何 entitlements 文件**，保留 `PlugIns/CodaWidget.appex`。三个文件各自用法见 v2.0 发布说明。
+推荐直接用发布页的整包 IPA（官方 Coda + 插件 + 小组件扩展已组装好），用自己的证书签名独立安装，不要用 LiveContainer。自己打包注入的：把 `CodaTweak.dylib` 注入官方包，**先删旧版 dylib 只装一份**；要小组件再把 `CodaWidget.appex` 放进 Coda 包的 `PlugIns` 文件夹里一起签名（包里没有 `PlugIns` 文件夹时，自己新建一个 `PlugIns` 文件夹，再把 `CodaWidget.appex` 放进去）。签名时**不要导入任何 entitlements 文件**，保留 `PlugIns/CodaWidget.appex`。三个文件各自用法见 v2.0 发布说明。
 
 ## 小组件与改包名（bundle ID）
 
