@@ -2870,9 +2870,18 @@ static NSString *const kWidgetGroupID = @"group.a4cb01159be1f588.1";
 // app bundle; appex reads the same host profile): prefer the
 // hardcoded id when entitled (owner unchanged), else the first
 // entitled group.* id, else the hardcoded fallback.
+// SideStore/AltStore test: AltSign provisions the App Group declared
+// in the IPA binaries' entitlements and writes the ACTUAL group id
+// (declared id + ".TEAMID") into Info.plist ALTAppGroups (host app
+// and appex both). That is authoritative when present, so it wins
+// over the provisioning profile, which wins over the hardcoded id.
+static NSString *cwbGroupSource=@"fallback";
 static NSString *CWBResolvedGroupID(NSString *fallback){
  static NSString *resolved=nil; static dispatch_once_t once;
  dispatch_once(&once,^{ resolved=fallback; @try{
+  id alt=[NSBundle mainBundle].infoDictionary[@"ALTAppGroups"];
+  NSArray *altGroups=[alt isKindOfClass:[NSArray class]]?alt:([alt isKindOfClass:[NSString class]]?@[alt]:nil);
+  for(id g in altGroups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"alt"; return; } }
   NSString *bundlePath=[NSBundle mainBundle].bundlePath;
   NSArray<NSString *> *candidates=@[
    [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"],
@@ -2887,8 +2896,9 @@ static NSString *CWBResolvedGroupID(NSString *fallback){
    NSArray *groups=nil;
    if([root isKindOfClass:[NSDictionary class]]) groups=root[@"Entitlements"][@"com.apple.security.application-groups"];
    if([groups isKindOfClass:[NSArray class]] && groups.count){
-    if(![groups containsObject:fallback]){
-     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; break; } }
+    if([groups containsObject:fallback]){ cwbGroupSource=@"profile"; }
+    else {
+     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"profile"; break; } }
     }
     break;
    }
@@ -2897,6 +2907,7 @@ static NSString *CWBResolvedGroupID(NSString *fallback){
  return resolved;
 }
 static NSString *CodaWidgetGroupID(void){ return CWBResolvedGroupID(kWidgetGroupID); }
+__attribute__((unused)) static NSString *CodaWidgetGroupSource(void){ (void)CodaWidgetGroupID(); return cwbGroupSource; }
 static NSUserDefaults *CodaWidgetDefaults(void){ return [[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; }
 static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
 static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults() integerForKey:@"widgetBackgroundMode"]; return MIN(MAX(m,0),2); }

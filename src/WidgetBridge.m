@@ -20,9 +20,18 @@ static NSString *const G=@"group.a4cb01159be1f588.1";
 // app bundle; appex reads the same host profile): prefer the
 // hardcoded id when entitled (owner unchanged), else the first
 // entitled group.* id, else the hardcoded fallback.
+// SideStore/AltStore test: AltSign provisions the App Group declared
+// in the IPA binaries' entitlements and writes the ACTUAL group id
+// (declared id + ".TEAMID") into Info.plist ALTAppGroups (host app
+// and appex both). That is authoritative when present, so it wins
+// over the provisioning profile, which wins over the hardcoded id.
+static NSString *cwbGroupSource=@"fallback";
 static NSString *CWBResolvedGroupID(NSString *fallback){
  static NSString *resolved=nil; static dispatch_once_t once;
  dispatch_once(&once,^{ resolved=fallback; @try{
+  id alt=[NSBundle mainBundle].infoDictionary[@"ALTAppGroups"];
+  NSArray *altGroups=[alt isKindOfClass:[NSArray class]]?alt:([alt isKindOfClass:[NSString class]]?@[alt]:nil);
+  for(id g in altGroups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"alt"; return; } }
   NSString *bundlePath=[NSBundle mainBundle].bundlePath;
   NSArray<NSString *> *candidates=@[
    [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"],
@@ -37,8 +46,9 @@ static NSString *CWBResolvedGroupID(NSString *fallback){
    NSArray *groups=nil;
    if([root isKindOfClass:[NSDictionary class]]) groups=root[@"Entitlements"][@"com.apple.security.application-groups"];
    if([groups isKindOfClass:[NSArray class]] && groups.count){
-    if(![groups containsObject:fallback]){
-     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; break; } }
+    if([groups containsObject:fallback]){ cwbGroupSource=@"profile"; }
+    else {
+     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"profile"; break; } }
     }
     break;
    }
@@ -47,6 +57,7 @@ static NSString *CWBResolvedGroupID(NSString *fallback){
  return resolved;
 }
 static NSString *WG(void){ return CWBResolvedGroupID(G); }
+static NSString *WGSource(void){ (void)WG(); return cwbGroupSource; }
 static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void blog(NSString *msg);
 static void scheduleQueueRefresh(NSString *reason);
@@ -771,7 +782,7 @@ __attribute__((constructor)) static void initBridge(void){
  Method a=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(setNowPlayingInfo:));
  Method b=class_getInstanceMethod([MPNowPlayingInfoCenter class],@selector(cwb_setNowPlayingInfo:));
  if(a&&b) method_exchangeImplementations(a,b);
- loadHandledStamp(); blog([NSString stringWithFormat:@"v2.0 merged init app=%@ handled=%.3f group=%@ container=%@ bundle=%@ ios=%@ %@",appStateStr(),handledStamp,WG(),[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()].path?:@"nil",[NSBundle mainBundle].bundleIdentifier?:@"?",[UIDevice currentDevice].systemVersion,sharedStateStr()]);
+ loadHandledStamp(); blog([NSString stringWithFormat:@"v2.0 merged init app=%@ handled=%.3f group=%@ groupSrc=%@ container=%@ bundle=%@ ios=%@ %@",appStateStr(),handledStamp,WG(),WGSource(),[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()].path?:@"nil",[NSBundle mainBundle].bundleIdentifier?:@"?",[UIDevice currentDevice].systemVersion,sharedStateStr()]);
  for(NSString *nm in @[UIApplicationWillEnterForegroundNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification]){ [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; blog([NSString stringWithFormat:@"lifecycle %@ app=%@ real=%d rate=%.2f desired=%d handled=%.3f lastCmdAge=%.2f title=%@ elapsed=%.2f %@",n.name,appStateStr(),realPlaying(),[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue],desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,info[MPMediaItemPropertyTitle]?:@"",[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue],sharedStateStr()]); if([n.name isEqualToString:UIApplicationWillEnterForegroundNotification]||[n.name isEqualToString:UIApplicationDidBecomeActiveNotification]) forceRefresh(@"foreground-return"); else forceRefresh(@"resign-active"); }]; }
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ onToggle(NULL,NULL,NULL,NULL,NULL); }];
  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ cwbInstallURLHook(); }];

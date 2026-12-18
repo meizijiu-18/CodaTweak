@@ -21,7 +21,15 @@ import Foundation
 // host profile). Prefer hardcoded owner group when entitled,
 // else first entitled group.*, else fallback. (SecTask APIs are
 // macOS-only in the SDK.)
-func resolvedGroupID(_ fallback:String)->String{
+// SideStore/AltStore test: ALTAppGroups in this bundle's Info.plist
+// (SideStore writes it into host app and appex) is the actual
+// provisioned group (declared id + ".TEAMID") and wins over the
+// provisioning profile, which wins over the hardcoded fallback.
+func resolvedGroupID(_ fallback:String)->(String,String){
+ if let alt=Bundle.main.infoDictionary?["ALTAppGroups"]{
+  let altGroups:[String]=(alt as? [String]) ?? ((alt as? String).map{[$0]} ?? [])
+  if let g=altGroups.first(where:{$0.hasPrefix("group.")}){ return (g,"alt") }
+ }
  let bundle=Bundle.main.bundleURL
  let candidates=[bundle.appendingPathComponent("embedded.mobileprovision"),
                  bundle.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("embedded.mobileprovision")]
@@ -33,12 +41,15 @@ func resolvedGroupID(_ fallback:String)->String{
   guard let root=try? PropertyListSerialization.propertyList(from:plist,options:[],format:nil) as? [String:Any],
         let ent=root["Entitlements"] as? [String:Any],
         let groups=ent["com.apple.security.application-groups"] as? [String],!groups.isEmpty else{ continue }
-  if groups.contains(fallback){ return fallback }
-  return groups.first(where:{$0.hasPrefix("group.")}) ?? fallback
+  if groups.contains(fallback){ return (fallback,"profile") }
+  if let g=groups.first(where:{$0.hasPrefix("group.")}){ return (g,"profile") }
+  return (fallback,"fallback")
  }
- return fallback
+ return (fallback,"fallback")
 }
-private let cwbGroupID = resolvedGroupID("group.a4cb01159be1f588.1")
+private let cwbResolvedGroup = resolvedGroupID("group.a4cb01159be1f588.1")
+private let cwbGroupID = cwbResolvedGroup.0
+private let cwbGroupSource = cwbResolvedGroup.1
 private let cwbKind = "CodaPlayerWidget"
 
 private func cwbLog(_ msg: String) {
