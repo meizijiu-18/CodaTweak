@@ -248,18 +248,18 @@ struct Provider:TimelineProvider{
   // entry expiryIn seconds out. If the host is killed, its 1s
   // heartbeat stops and nothing reloads the timeline, so this entry
   // is what flips the widget back to paused. While the host lives,
-  // the bridge reloads the timeline every 30s during background
+  // the bridge reloads the timeline every 15s during background
   // playback (heartbeat-expiry-renew) and the policy below renews
-  // at 45s, pushing the expiry forward long before it can fire, so
+  // at 22.5s, pushing the expiry forward long before it can fire, so
   // normal background playback never reaches it. The predicted
   // next-track entry is kept in every timeline (bridge18).
-  let expiryIn=90.0
+  let expiryIn=45.0
   func pausedEntry(_ src:Entry,at date:Date,elapsed:Double)->Entry{
    Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode)
   }
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
-   let renewIn=min(endIn+2,45.0)
+   let renewIn=min(endIn+2,22.5)
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    if endIn>0,let next=loadNext(now.addingTimeInterval(endIn),current:e){
     if endIn>expiryIn{
@@ -287,7 +287,7 @@ struct Provider:TimelineProvider{
     completion(Timeline(entries:[e,endEntry],policy:.after(now.addingTimeInterval(renewIn))))
    }
   }else if e.playing{
-   let renewIn=45.0
+   let renewIn=22.5
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:e.elapsed+expiryIn)
    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) expiryIn=\(expiryIn) dur=0 family=\(context.family)")
