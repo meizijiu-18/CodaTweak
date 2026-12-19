@@ -2911,6 +2911,8 @@ __attribute__((unused)) static NSString *CodaWidgetGroupSource(void){ (void)Coda
 static NSUserDefaults *CodaWidgetDefaults(void){ return [[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; }
 static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
 static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults() integerForKey:@"widgetBackgroundMode"]; return MIN(MAX(m,0),2); }
+// v2.1 test: 播放转动 0=关闭 1=常规(默认,现转速) 2=慢速(约一倍周期).
+static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetSpinMode"]; if(!v) return 1; return MIN(MAX([v integerValue],0),2); }
 
 @interface CodaWidgetBackgroundViewController : UITableViewController
 @end
@@ -2928,6 +2930,28 @@ static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [t deselectRowAtIndexPath:ip animated:YES];
     NSUserDefaults *d=CodaWidgetDefaults(); [d setInteger:ip.row forKey:@"widgetBackgroundMode"]; [d synchronize];
+    CWBReloadWidgetTimelines();
+    [t reloadData];
+    [self.navigationController popViewControllerAnimated:YES];
+}
+@end
+
+@interface CodaWidgetSpinViewController : UITableViewController
+@end
+@implementation CodaWidgetSpinViewController
+- (instancetype)init { self=[super initWithStyle:UITableViewStyleInsetGrouped]; if(!self) return nil; self.title=@"播放转动"; return self; }
+- (void)viewDidLoad { [super viewDidLoad]; [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetSpinOptionCell"]; self.tableView.rowHeight=54; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 1; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return 3; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
+    cell.textLabel.text=@[@"关闭",@"常规",@"慢速"][(NSUInteger)ip.row];
+    cell.accessoryType=(CodaWidgetSpinMode()==ip.row)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [t deselectRowAtIndexPath:ip animated:YES];
+    NSUserDefaults *d=CodaWidgetDefaults(); [d setInteger:ip.row forKey:@"widgetSpinMode"]; [d synchronize];
     CWBReloadWidgetTimelines();
     [t reloadData];
     [self.navigationController popViewControllerAnimated:YES];
@@ -2971,7 +2995,7 @@ static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.0";
+    self.title = @"CodaTweak v2.1 测试版";
     return self;
 }
 
@@ -2986,6 +3010,7 @@ static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
     [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetBackgroundCell"];
+    [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetSpinCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogSwitchCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogClearCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogCopyCell"];
@@ -3106,7 +3131,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
     // (launch breadcrumb lines included), on every re-entry.
-    if (section == 2) return 1; // 小组件背景 only
+    if (section == 2) return 2; // 小组件背景 + 播放转动
     // User 2026-12-17: 插件仓库 / 检查更新 below 小组件, above 诊断日志.
     if (section == 3) return 2; // 插件仓库 + 检查更新
     if (section == 4)
@@ -3145,6 +3170,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
             NSInteger mode = CodaWidgetBackgroundMode();
             cell.detailTextLabel.text = mode == 1 ? @"深色模式" : mode == 2 ? @"浅色模式" : @"跟随系统";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetSpinCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"播放转动";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            NSInteger mode = CodaWidgetSpinMode();
+            cell.detailTextLabel.text = mode == 0 ? @"关闭" : mode == 2 ? @"慢速" : @"常规";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.accessoryView = nil;
             return cell;
@@ -3391,6 +3429,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (indexPath.section == 2 && indexPath.row == 0) {
         CodaWidgetBackgroundViewController *vc = [[CodaWidgetBackgroundViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    if (indexPath.section == 2 && indexPath.row == 1) {
+        CodaWidgetSpinViewController *vc = [[CodaWidgetSpinViewController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
