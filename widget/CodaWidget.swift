@@ -366,7 +366,7 @@ struct WidgetView:View{
      }
      if medium{
       HStack(spacing:14){
-       Image(uiImage:img).accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).modifier(SpinMod(period:entry.spinMode==0 ? 0 : entry.spinMode==2 ? 36 : 18))
+       Image(uiImage:img).accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).modifier(SpinMod(period:entry.spinMode==0 ? 0 : entry.spinMode==2 ? 48 : 24))
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
