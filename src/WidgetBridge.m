@@ -80,7 +80,7 @@ static NSString *lastLyricLogged=nil; static double prevElapsed=-1; static doubl
 static NSString *fnvHash(NSData *data){ unsigned long long h=1469598103934665603ULL; const unsigned char *b=data.bytes; for(NSUInteger i=0;i<data.length;i++){h^=b[i]; h*=1099511628211ULL;} return [NSString stringWithFormat:@"%llx",h]; }
 extern void CWBReloadWidgetTimelines(void);
 extern void CWBLogWidgetConfigs(void);
-static int reloadGen=0; static NSString *pendingReloadReason=nil;
+static int reloadGen=0; static NSString *pendingReloadReason=nil; static double lastReloadFire=0;
 static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  // Public WidgetCenter first (bridge already links WidgetKit); private
  // WGWidgetCenter fallback. Verify selectors before calling: bridge5
@@ -96,6 +96,7 @@ static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
   // stamp fire time so provider log can show wake delay after this reload
   NSUserDefaults *sd=[[NSUserDefaults alloc] initWithSuiteName:WG()];
   [sd setDouble:[[NSDate date] timeIntervalSince1970] forKey:@"reloadFireStamp"];
+  lastReloadFire=[NSDate date].timeIntervalSince1970;
   CWBReloadWidgetTimelines();
   blog([NSString stringWithFormat:@"reload sent reason=%@ via=swift-shim",reason]);
  } @catch(id e){ blog([NSString stringWithFormat:@"reload EXCEPTION reason=%@ %@",reason,e]); }
@@ -793,6 +794,18 @@ __attribute__((constructor)) static void initBridge(void){
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
    { NSURL *hu=groupURL(@"heartbeat.txt"); if(hu) [[NSString stringWithFormat:@"%.3f %@ %d",[NSDate date].timeIntervalSince1970,appStateStr(),realPlaying()] writeToURL:hu atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+   // v2.1 kill fix: the widget pre-schedules a paused expiry entry
+   // 90s out while playing (so a killed host flips it back to the
+   // paused full-cover). While this process lives and plays in the
+   // background, reload the timeline every 30s to push that expiry
+   // forward; two missed reloads still cannot reach it. Foreground
+   // needs none (resign-active force-refresh covers leaving), and
+   // paused needs none (no expiry entry is scheduled then).
+   if(realPlaying() && [UIApplication sharedApplication].applicationState!=UIApplicationStateActive
+      && [NSDate date].timeIntervalSince1970-lastReloadFire>=30){
+     blog([NSString stringWithFormat:@"heartbeat-expiry-renew app=%@ sinceLastReload=%.1f %@",appStateStr(),[NSDate date].timeIntervalSince1970-lastReloadFire,sharedStateStr()]);
+     reloadWNow(@"heartbeat-expiry-renew",YES,YES);
+   }
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
    // v2.0: log copy/clear moved into plugin settings rows; no overlay buttons.
    NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
