@@ -2855,7 +2855,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
 // v2.0 test: merged widget bridge. Shared App Group keys:
 // widgetLogEnabled (default OFF), widgetBackgroundMode
-// 0=跟随系统 1=深色模式 2=浅色模式.
+// 0=跟随系统(默认) 1=深色模式 2=浅色模式 3=融色模式(v2.1 test).
 extern void CWBReloadWidgetTimelines(void);
 static NSString *const kWidgetGroupID = @"group.a4cb01159be1f588.1";
 
@@ -2910,7 +2910,7 @@ static NSString *CodaWidgetGroupID(void){ return CWBResolvedGroupID(kWidgetGroup
 __attribute__((unused)) static NSString *CodaWidgetGroupSource(void){ (void)CodaWidgetGroupID(); return cwbGroupSource; }
 static NSUserDefaults *CodaWidgetDefaults(void){ return [[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; }
 static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
-static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults() integerForKey:@"widgetBackgroundMode"]; return MIN(MAX(m,0),2); }
+static NSInteger CodaWidgetBackgroundMode(void){ NSInteger m=[CodaWidgetDefaults() integerForKey:@"widgetBackgroundMode"]; return MIN(MAX(m,0),3); }
 // v2.1 test: 播放转动 0=关闭 1=常规(默认,现转速) 2=慢速(约一倍周期).
 static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetSpinMode"]; if(!v) return 1; return MIN(MAX([v integerValue],0),2); }
 
@@ -2920,10 +2920,10 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
 - (instancetype)init { self=[super initWithStyle:UITableViewStyleInsetGrouped]; if(!self) return nil; self.title=@"小组件背景"; return self; }
 - (void)viewDidLoad { [super viewDidLoad]; [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetBackgroundOptionCell"]; self.tableView.rowHeight=54; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 1; }
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return 3; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return 4; }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetBackgroundOptionCell" forIndexPath:ip];
-    cell.textLabel.text=@[@"跟随系统",@"深色模式",@"浅色模式"][(NSUInteger)ip.row];
+    cell.textLabel.text=@[@"跟随系统",@"深色模式",@"浅色模式",@"融色模式"][(NSUInteger)ip.row];
     cell.accessoryType=(CodaWidgetBackgroundMode()==ip.row)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
     return cell;
 }
@@ -3169,7 +3169,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.textLabel.textColor = [UIColor labelColor];
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
             NSInteger mode = CodaWidgetBackgroundMode();
-            cell.detailTextLabel.text = mode == 1 ? @"深色模式" : mode == 2 ? @"浅色模式" : @"跟随系统";
+            cell.detailTextLabel.text = mode == 1 ? @"深色模式" : mode == 2 ? @"浅色模式" : mode == 3 ? @"融色模式" : @"跟随系统";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.accessoryView = nil;
             return cell;
