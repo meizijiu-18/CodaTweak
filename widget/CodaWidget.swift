@@ -291,16 +291,51 @@ struct TimeView:View{var entry:Entry;var size:CGFloat
   Text(" / ").monospacedDigit()
   DigitText(text:fmt(entry.duration))
  }.font(.system(size:size)).foregroundColor(.gray)}}
+
+// v2.1 融色: saturation-weighted average of a 24x24 downsample.
+func blendDominant(_ img:UIImage?)->(Double,Double,Double){
+ guard let cg=img?.cgImage else{return (0.85,0.55,0.55)}
+ let n=24; var px=[UInt8](repeating:0,count:n*n*4)
+ guard let ctx=CGContext(data:&px,width:n,height:n,bitsPerComponent:8,bytesPerRow:n*4,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else{return (0.85,0.55,0.55)}
+ ctx.draw(cg,in:CGRect(x:0,y:0,width:n,height:n))
+ var r=0.0,g=0.0,b=0.0,ws=0.0
+ for i in 0..<(n*n){
+  let cr=Double(px[i*4])/255,cg2=Double(px[i*4+1])/255,cb=Double(px[i*4+2])/255
+  let mx=max(cr,cg2,cb),mn=min(cr,cg2,cb)
+  let wgt=0.25+(mx-mn)*2.0
+  r+=cr*wgt; g+=cg2*wgt; b+=cb*wgt; ws+=wgt
+ }
+ if ws<=0{return (0.85,0.55,0.55)}
+ return (r/ws,g/ws,b/ws)
+}
 struct WidgetView:View{
  var entry:Entry
  @Environment(\.widgetFamily) var family
  @Environment(\.colorScheme) var scheme
  @Environment(\.widgetRenderingMode) var renderingMode
  @Environment(\.redactionReasons) var redaction
- // v2.0 小组件背景: 0=跟随系统 1=深色模式(恒黑底白字) 2=浅色模式(恒白底黑字)
- var darkBG:Bool{ (entry.bgMode == 1) || ((entry.bgMode != 2) && (scheme == .dark)) }
+ // v2.0 小组件背景: 0=跟随系统 1=深色模式 2=浅色模式
+ // v2.1 test 融色模式(3): 封面主色柔和渐变(参考专辑页粉红橙),
+ // 浅/饱和封面走粉彩深字, 深封面走深色渐变白字, 保证可读.
+ // 暂停全屏封面不变(渐变只在封面下), 过渡动画不动.
+ var blend:Bool{entry.bgMode == 3}
+ var blendRGB:(Double,Double,Double){blendDominant(entry.cover)}
+ var blendLum:Double{let c=blendRGB; return 0.2126*c.0+0.7152*c.1+0.0722*c.2}
+ var blendDark:Bool{blendLum < 0.32}
+ var darkBG:Bool{ blend ? blendDark : ((entry.bgMode == 1) || ((entry.bgMode != 2) && (scheme == .dark))) }
  var bg:Color{darkBG ? .black : .white}
  var fg:Color{darkBG ? .white : .black}
+ var subFG:Color{blend ? fg.opacity(0.62) : .gray}
+ func mix(_ c:(Double,Double,Double),_ t:(Double,Double,Double),_ f:Double)->Color{
+  Color(red:c.0+(t.0-c.0)*f,green:c.1+(t.1-c.1)*f,blue:c.2+(t.2-c.2)*f)}
+ var blendGradient:LinearGradient{
+  let c=blendRGB
+  if blendDark{
+   return LinearGradient(colors:[mix(c,(0,0,0),0.25),mix(c,(0,0,0),0.55),mix(c,(0,0,0),0.78)],startPoint:.topLeading,endPoint:.bottomTrailing)
+  }
+  // pastel like album page: pale tint top, soft main colour, slightly deeper bottom
+  return LinearGradient(colors:[mix(c,(1,1,1),0.72),mix(c,(1,1,1),0.42),mix(c,(1,1,1),0.18)],startPoint:.topLeading,endPoint:.bottomTrailing)
+ }
  // bridge20: morph tuned frame-by-frame against the reference video.
  // Reference pause is ~0.6s, strongly decelerating: the SAME cover
  // image travels down from the disc position, scales 1.5x -> 1x and
@@ -336,7 +371,7 @@ struct WidgetView:View{
    let discDX:CGFloat=medium ? (14+h*0.46)-w/2 : 0
    let discDY:CGFloat=medium ? 0 : -w*0.16-h/2
    ZStack{
-    bg.frame(width:w,height:h)
+    if blend{blendGradient.frame(width:w,height:h)}else{bg.frame(width:w,height:h)}
     if let img=entry.cover{
      if medium{
       // bridge21 (owner device video, bridge20): medium morph layer
@@ -370,7 +405,7 @@ struct WidgetView:View{
         .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:h*0.2,height:h*0.2);Circle().fill(Color.white).frame(width:h*0.07,height:h*0.07)})
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-       VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)}
+       VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:13)}
         .blur(radius:playing ? 0 : 6)
         .offset(x:playing ? 0 : -8)
         .opacity(playing ? 1 : 0)
@@ -395,7 +430,7 @@ struct WidgetView:View{
        .position(x:w/2,y:-w*0.16)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-      VStack(spacing:3){Spacer();Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
+      VStack(spacing:3){Spacer();Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
        .blur(radius:playing ? 0 : 8)
        .offset(y:playing ? 0 : 6)
        .opacity(playing ? 1 : 0)
@@ -406,9 +441,9 @@ struct WidgetView:View{
      // song text/time. Bare note hid the title entirely (iOS 26
      // report: white widget, note only, tap opens Coda).
      if medium{
-      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92);VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:13)};Spacer()}.padding(.horizontal,14).frame(width:w,height:h)
+      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92);VStack(alignment:.leading,spacing:5){Text(entry.title).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:13)};Spacer()}.padding(.horizontal,14).frame(width:w,height:h)
      }else{
-      VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray);Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(.gray).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.horizontal,10).frame(width:w,height:h)
+      VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray);Text(entry.title).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.horizontal,10).frame(width:w,height:h)
      }
     }
     if #available(iOS 17.0,*){
