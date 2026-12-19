@@ -44,11 +44,14 @@
 
 v2.0 起带播放器小组件（小号/中号）。改主包名时，小组件包名必须同步改：小组件包名 = 改后的主包名 + `.widget` 后缀。例如主包改成 `com.example.coda`，小组件就改成 `com.example.coda.widget`。只改主包、不改小组件，小组件会读不到数据或直接白屏。
 
-小组件效果图（播放时黑胶转动 / 暂停时全屏封面）：
+小组件效果图（融色模式：中号播放 / 小号播放 / 小号暂停全屏封面）：
 
 <p>
-  <img src="docs/images/widget-playing.jpg" alt="小组件播放效果图" width="320">
-  <img src="docs/images/widget-paused.jpg" alt="小组件暂停效果图" width="320">
+  <img src="docs/images/widget-rongse-1.jpg" alt="小组件融色模式效果图 1" width="270">
+  <img src="docs/images/widget-rongse-2.jpg" alt="小组件融色模式效果图 2" width="270">
+  <img src="docs/images/widget-rongse-3.jpg" alt="小组件融色模式效果图 3" width="270">
+  <img src="docs/images/widget-rongse-4.jpg" alt="小组件融色模式效果图 4" width="270">
+  <img src="docs/images/widget-rongse-5.jpg" alt="小组件融色模式效果图 5" width="270">
 </p>
 
 全能签里改小组件 bundle ID 的路径：
