@@ -69,9 +69,9 @@ func applyClockHand<V:View>(_ view:V,period:Double)->AnyView{
 func applyMod<V:View,M:ViewModifier>(_ view:V,modifier:M)->some View{view.modifier(modifier)}
 extension View{
  func clockHandSpin(period:Double)->some View{applyClockHand(self,period:period)}
+}
 // v2.1 test: 播放转动 关闭(period 0)=静止唱片, 常规=现转速, 慢速=约一倍周期.
 struct SpinMod:ViewModifier{let period:Double;@ViewBuilder func body(content:Content)->some View{if period>0{content.clockHandSpin(period:period)}else{content}}}
-}
 struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
