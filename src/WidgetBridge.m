@@ -795,14 +795,14 @@ __attribute__((constructor)) static void initBridge(void){
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
    { NSURL *hu=groupURL(@"heartbeat.txt"); if(hu) [[NSString stringWithFormat:@"%.3f %@ %d",[NSDate date].timeIntervalSince1970,appStateStr(),realPlaying()] writeToURL:hu atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
    // v2.1 kill fix: the widget pre-schedules a paused expiry entry
-   // 90s out while playing (so a killed host flips it back to the
+   // 45s out while playing (so a killed host flips it back to the
    // paused full-cover). While this process lives and plays in the
-   // background, reload the timeline every 30s to push that expiry
+   // background, reload the timeline every 15s to push that expiry
    // forward; two missed reloads still cannot reach it. Foreground
    // needs none (resign-active force-refresh covers leaving), and
    // paused needs none (no expiry entry is scheduled then).
    if(realPlaying() && [UIApplication sharedApplication].applicationState!=UIApplicationStateActive
-      && [NSDate date].timeIntervalSince1970-lastReloadFire>=30){
+      && [NSDate date].timeIntervalSince1970-lastReloadFire>=15){
      blog([NSString stringWithFormat:@"heartbeat-expiry-renew app=%@ sinceLastReload=%.1f %@",appStateStr(),[NSDate date].timeIntervalSince1970-lastReloadFire,sharedStateStr()]);
      reloadWNow(@"heartbeat-expiry-renew",YES,YES);
    }
