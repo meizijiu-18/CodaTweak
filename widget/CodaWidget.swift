@@ -143,10 +143,10 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   // paused-state PlayOpenIntent, which opens Coda. No conditional
   // foreground attempt here: bridge24 log proved it refused.
   d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying")
-  if desired{ d?.set(true,forKey:"tapLink") }
+  d?.set(true,forKey:"tapLink") // v2.1: no ack = host dead, next tap opens Coda
   d?.synchronize()
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-  wlog("intent form-reverted playing=false reason=no-ack desired=\(desired) switch-to-link=\(desired) stamp=\(stamp) elapsed=\(el())")
+  wlog("intent form-reverted playing=false reason=no-ack desired=\(desired) switch-to-link=true stamp=\(stamp) elapsed=\(el())")
   wlog("intent return-noack stamp=\(stamp) elapsed=\(el())")
   return .result()
  }
@@ -193,10 +193,24 @@ struct Provider:TimelineProvider{
  }
  func load(_ date:Date)->Entry{
   let d=UserDefaults(suiteName:groupID)
-  let playing=d?.bool(forKey:"playing") ?? false
+  let sharedPlaying=d?.bool(forKey:"playing") ?? false
   let base=d?.double(forKey:"elapsed") ?? 0; let dur=d?.double(forKey:"duration") ?? 0
   let stamp=d?.double(forKey:"stamp") ?? date.timeIntervalSince1970
-  var el=base+(playing ? max(0,date.timeIntervalSince1970-stamp):0); if dur>0{el=min(el,dur)}
+  // v2.1 kill fix: bridge heartbeat is written every 1s while the host
+  // process lives (incl. background audio). Shared playing=true with a
+  // heartbeat older than 15s means the host was killed/suspended under
+  // a stale playing state: render paused (full-screen cover, Link tap
+  // opens Coda) and freeze elapsed at the last heartbeat moment.
+  var hbStamp=0.0
+  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID),
+     let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8),
+     let first=t.split(separator:" ").first,let hb=Double(first){ hbStamp=hb }
+  let hbAge0=hbStamp>0 ? date.timeIntervalSince1970-hbStamp : 999.0
+  let stalePlaying=sharedPlaying && hbAge0>15
+  let playing=sharedPlaying && !stalePlaying
+  var el=base+(playing ? max(0,date.timeIntervalSince1970-stamp):0)
+  if stalePlaying && hbStamp>0{ el=base+max(0,hbStamp-stamp) }
+  if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
   if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url),let raw=UIImage(data:data){
    // Downsample before archiving: the clock-hand effect itself is smooth
@@ -213,12 +227,9 @@ struct Provider:TimelineProvider{
   // alive (fresh heartbeat), and only becomes a Link that opens Coda
   // once the app is suspended (stale heartbeat) or a direct attempt
   // got no ack (tapLink flag set by the intent).
-  var hbAge=999.0
-  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID),
-     let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8),
-     let first=t.split(separator:" ").first,let hb=Double(first){ hbAge=date.timeIntervalSince1970-hb }
+  let hbAge=hbAge0
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
-  let plog="\(playing)|\(tapLink)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
+  let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:d?.integer(forKey:"widgetBackgroundMode") ?? 0,spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 1 : (d?.integer(forKey:"widgetSpinMode") ?? 1),0),2))
  }
  func placeholder(in context:Context)->Entry{wlog("provider placeholder family=\(context.family)"); return Entry(date:Date(),title:"Coda",artist:"",album:"",elapsed:0,duration:0,playing:false,cover:nil,tapLink:false,bgMode:0,spinMode:1)}
@@ -233,31 +244,54 @@ struct Provider:TimelineProvider{
   // empty past the total time; timer text interval already caps there.
   let now=Date(); let e=load(now)
   let d=UserDefaults(suiteName:groupID)
+  // v2.1 kill fix: while playing, pre-schedule a paused full-cover
+  // entry expiryIn seconds out. If the host is killed, its 1s
+  // heartbeat stops and nothing reloads the timeline, so this entry
+  // is what flips the widget back to paused. While the host lives,
+  // the bridge reloads the timeline every 30s during background
+  // playback (heartbeat-expiry-renew) and the policy below renews
+  // at 45s, pushing the expiry forward long before it can fire, so
+  // normal background playback never reaches it. The predicted
+  // next-track entry is kept in every timeline (bridge18).
+  let expiryIn=90.0
+  func pausedEntry(_ src:Entry,at date:Date,elapsed:Double)->Entry{
+   Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode)
+  }
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
-   // bridge18: if the bridge predicted the next track, pre-schedule its
-   // frame at this song's end (playing, elapsed 0, its own cover/timer)
-   // so the widget switches by itself even if the provider is never
-   // woken in the background. This only takes effect if the provider
-   // was woken at least once before the song ends (home return / tap /
-   // foreground refresh). Policy renews after the next song ends (+2s),
-   // or at this song's end +2s when the next duration is unknown.
+   let renewIn=min(endIn+2,45.0)
+   d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    if endIn>0,let next=loadNext(now.addingTimeInterval(endIn),current:e){
-    let renewIn=endIn+(next.duration>0 ? next.duration+2 : 2)
-    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
-    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterNextEnd renewIn=\(renewIn) endIn=\(endIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-    completion(Timeline(entries:[e,next],policy:.after(now.addingTimeInterval(renewIn))))
+    if endIn>expiryIn{
+     let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
+     let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
+     wlog("provider timeline entries=4 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
+     completion(Timeline(entries:[e,expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+    }else{
+     let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
+     wlog("provider timeline entries=3 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
+     completion(Timeline(entries:[e,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+    }
     return
    }
-   let renewIn=endIn+2
-   d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
-   let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode)
-   wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
-   completion(Timeline(entries:[e,endEntry],policy:.after(now.addingTimeInterval(renewIn))))
+   if endIn>expiryIn{
+    let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
+    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) next=none family=\(context.family)")
+    completion(Timeline(entries:[e,expiry],policy:.after(now.addingTimeInterval(renewIn))))
+   }else{
+    // Song ends before the expiry point: paused-at-end entry as
+    // before (tapLink=false; policy wake at end+2 re-renders with
+    // the real state, stale-heartbeat load() covers a killed host).
+    let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode)
+    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
+    completion(Timeline(entries:[e,endEntry],policy:.after(now.addingTimeInterval(renewIn))))
+   }
   }else if e.playing{
-   d?.set(now.timeIntervalSince1970+3600,forKey:"nextPolicyStamp"); d?.synchronize()
-   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=after3600 renewIn=3600 family=\(context.family)")
-   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
+   let renewIn=45.0
+   d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
+   let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:e.elapsed+expiryIn)
+   wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) expiryIn=\(expiryIn) dur=0 family=\(context.family)")
+   completion(Timeline(entries:[e,expiry],policy:.after(now.addingTimeInterval(renewIn))))
   }else if !e.tapLink{
    // App may suspend seconds after pausing; pre-schedule the Link
    // form so a later tap opens Coda without needing a provider wake.
