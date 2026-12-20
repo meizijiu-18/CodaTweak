@@ -710,9 +710,11 @@ static void qDownloadCover(NSString *pic,long long tid,int gen){
   dispatch_async(dispatch_get_main_queue(),^{
    if(gen!=qGen) return;
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
+   BOOL coverUnchanged=[name isEqualToString:[d stringForKey:@"nextCoverName"]?:@""];
    [d setObject:name forKey:@"nextCoverName"]; [d synchronize];
-   blog([NSString stringWithFormat:@"queue-cover cached id=%lld name=%@",tid,name]);
-   if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
+   blog([NSString stringWithFormat:@"queue-cover cached id=%lld name=%@ unchanged=%d",tid,name,coverUnchanged]);
+   if(coverUnchanged) blog([NSString stringWithFormat:@"reload suppressed unchanged reason=next-cover id=%lld app=%@",tid,appStateStr()]);
+   else if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
     reloadW(@"next-cover",realPlaying(),realPlaying());
   });
   return;
@@ -738,8 +740,10 @@ static void qDownloadCover(NSString *pic,long long tid,int gen){
   dispatch_async(dispatch_get_main_queue(),^{
    if(gen!=qGen){ blog([NSString stringWithFormat:@"queue-cover stale gen=%d latest=%d id=%lld",gen,qGen,tid]); return; }
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
+   BOOL coverUnchanged=[name isEqualToString:[d stringForKey:@"nextCoverName"]?:@""];
    [d setObject:name forKey:@"nextCoverName"]; [d synchronize];
-   blog([NSString stringWithFormat:@"queue-cover ok id=%lld name=%@ bytes=%lu app=%@",tid,name,(unsigned long)jpeg.length,appStateStr()]);
+   blog([NSString stringWithFormat:@"queue-cover ok id=%lld name=%@ bytes=%lu unchanged=%d app=%@",tid,name,(unsigned long)jpeg.length,coverUnchanged,appStateStr()]);
+   if(coverUnchanged){ blog([NSString stringWithFormat:@"reload suppressed unchanged reason=next-cover id=%lld app=%@",tid,appStateStr()]); return; }
    // Background/inactive reload may be deferred by the system, but the
    // pre-scheduled frame takes effect at the next provider wake (home
    // return force-refresh is device-confirmed). While active in Coda the
@@ -757,12 +761,21 @@ static void qWriteNext(NSDictionary *next,NSString *reason,NSString *detail){
   blog([NSString stringWithFormat:@"queue-next none reason=%@ %@",reason,detail?:@""]);
   return;
  }
+ BOOL sameNextCover=[[d stringForKey:@"nextTitle"]?:@"" isEqualToString:next[@"title"]?:@""]
+   && [[d objectForKey:@"nextId"]?:@0 isEqual:next[@"id"]?:@0]
+   && [[d stringForKey:@"nextForTitle"]?:@"" isEqualToString:trueTitle?:@""]
+   && [d stringForKey:@"nextCoverName"].length;
  [d setObject:next[@"title"] forKey:@"nextTitle"];
  [d setObject:next[@"artist"]?:@"" forKey:@"nextArtist"];
  [d setObject:next[@"album"]?:@"" forKey:@"nextAlbum"];
  [d setDouble:[next[@"duration"] doubleValue] forKey:@"nextDuration"];
  [d setObject:next[@"id"]?:@0 forKey:@"nextId"];
- [d setObject:@"" forKey:@"nextCoverName"];
+ // v2.2 test: same next track as already published -> keep its
+ // cover name instead of clear-then-restore churn, which forced a
+ // next-cover reload after every resign-active queue refresh even
+ // though nothing changed (TAPLOG: redundant reloads queued ahead
+ // of the tap reload). A different next track still clears it.
+ if(!sameNextCover) [d setObject:@"" forKey:@"nextCoverName"];
  [d setObject:trueTitle?:@"" forKey:@"nextForTitle"];
  [d setDouble:trueDur forKey:@"nextForDuration"];
  [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"nextStamp"];
@@ -773,6 +786,7 @@ static void qWriteNext(NSDictionary *next,NSString *reason,NSString *detail){
 }
 static void qRefresh(NSString *reason){
  int gen=++qGen;
+ NSString *prevNextSnapshot=[nextSnapshotStr() copy];
  @try{
   if(!qResolve()){ qWriteNext(nil,reason,@"resolve-fail"); return; }
   void *svc=qPlayerService();
@@ -793,7 +807,9 @@ static void qRefresh(NSString *reason){
     qWriteNext(next,reason,detail);
     NSString *curCover=[d stringForKey:@"coverName"]?:@"";
     if(curCover.length){ [d setObject:curCover forKey:@"nextCoverName"]; [d synchronize]; }
-    if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
+    if([nextSnapshotStr() isEqualToString:prevNextSnapshot] && curCover.length)
+     blog([NSString stringWithFormat:@"reload suppressed unchanged reason=next-ready repeat-one app=%@",appStateStr()]);
+    else if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
      reloadW(@"next-ready",realPlaying(),realPlaying());
    }else qWriteNext(nil,reason,[detail stringByAppendingString:@" repeat-one-no-current"]);
    return;
@@ -812,7 +828,9 @@ static void qRefresh(NSString *reason){
   if(pic.length) qDownloadCover(pic,[next[@"id"] longLongValue],gen);
   else{
    blog([NSString stringWithFormat:@"queue-cover none id=%@ title=%@",next[@"id"],next[@"title"]]);
-   if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
+   if([nextSnapshotStr() isEqualToString:prevNextSnapshot])
+    blog([NSString stringWithFormat:@"reload suppressed unchanged reason=next-ready no-cover app=%@",appStateStr()]);
+   else if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive)
     reloadW(@"next-ready",realPlaying(),realPlaying());
   }
  } @catch(id e){
@@ -872,6 +890,15 @@ static void lRefresh(NSString *reason,int attempt){
  @try{
   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
   if(![d boolForKey:@"widgetLyricsEnabled"]){ blog([NSString stringWithFormat:@"lyric-schedule skip switch-off reason=%@",reason]); return; }
+  // v2.2 test: resign-active/foreground re-read the whole schedule
+  // and reloaded even when it was already ready for this song;
+  // TAPLOG showed that reload (plus next-cover) queueing ahead of
+  // a tap reload. The force-refresh reload itself already rebuilds
+  // the timeline from the stored schedule, so skip the re-read.
+  // Track change clears ready first, so a new song still fetches.
+  if(lyricScheduleReady && [lyricScheduleTitle isEqualToString:trueTitle?:@""]
+     && ([reason isEqualToString:@"resign-active"]||[reason isEqualToString:@"foreground-return"])){
+   blog([NSString stringWithFormat:@"lyric-schedule skip already-ready reason=%@ title=%@",reason,trueTitle?:@""]); return; }
   if(!qResolve()||!lResolve()||!lValidate()){ blog([NSString stringWithFormat:@"lyric-schedule fail resolve/meta reason=%@",reason]); return; }
   void *svc=qPlayerService();
   if(!svc){ blog(@"lyric-schedule fail svc-nil"); return; }
@@ -935,6 +962,8 @@ static void lRefresh(NSString *reason,int attempt){
   NSData *json=[NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
   NSString *jsonStr=json?[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]:nil;
   if(!jsonStr.length){ blog(@"lyric-schedule fail json"); return; }
+  BOOL scheduleUnchanged=[jsonStr isEqualToString:[d stringForKey:@"lyricSchedule"]?:@""]
+    && [[d stringForKey:@"lyricScheduleForTitle"]?:@"" isEqualToString:forTitle?:@""];
   [d setObject:jsonStr forKey:@"lyricSchedule"];
   [d setObject:forTitle?:@"" forKey:@"lyricScheduleForTitle"];
   [d setDouble:forDur forKey:@"lyricScheduleForDuration"];
@@ -949,7 +978,9 @@ static void lRefresh(NSString *reason,int attempt){
   // reload only re-rendered the widget right after the morph.
   // Skip it in the tap window; a newly-ready schedule (lyrics
   // just fetched) still reloads immediately as before.
-  if(wasReady && inTapWindow()){
+  if(scheduleUnchanged && wasReady){
+   blog([NSString stringWithFormat:@"reload suppressed unchanged reason=lyric-schedule title=%@ app=%@",forTitle?:@"",appStateStr()]);
+  } else if(wasReady && inTapWindow()){
    blog([NSString stringWithFormat:@"reload suppressed tap-window reason=lyric-schedule tapAge=%.2f title=%@",CFAbsoluteTimeGetCurrent()-lastTapAt,forTitle?:@""]);
   } else {
    reloadWNow(@"lyric-schedule",realPlaying(),realPlaying());
@@ -1125,8 +1156,9 @@ __attribute__((constructor)) static void initBridge(void){
    // forward; two missed reloads still cannot reach it. Foreground
    // needs none (resign-active force-refresh covers leaving), and
    // paused needs none (no expiry entry is scheduled then).
+   double renewInterval=[[[NSUserDefaults alloc] initWithSuiteName:WG()] boolForKey:@"widgetLyricsEnabled"]?10:15;
    if(realPlaying() && [UIApplication sharedApplication].applicationState!=UIApplicationStateActive
-      && [NSDate date].timeIntervalSince1970-lastReloadFire>=15){
+      && [NSDate date].timeIntervalSince1970-lastReloadFire>=renewInterval){
      blog([NSString stringWithFormat:@"heartbeat-expiry-renew app=%@ sinceLastReload=%.1f %@",appStateStr(),[NSDate date].timeIntervalSince1970-lastReloadFire,sharedStateStr()]);
      reloadWNow(@"heartbeat-expiry-renew",YES,YES);
    }
