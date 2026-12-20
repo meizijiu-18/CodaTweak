@@ -15101,87 +15101,17 @@ void CodaTweakPerfRecord(const char *name, double ms) {
 - (void)codaTweak_setNowPlayingInfo:(NSDictionary *)info;
 @end
 
-// v2.2 perf round6 (PERF 2026-12-20 16:04, owner-approved trial):
-// plugin tasks all ~0 yet main-runloop busyMax ~50ms twice a
-// second, matching the host's ~2/s Now Playing writes. The timed
-// hooks excluded the ORIGINAL system setter, so the cost most
-// likely sits in that setter (or synchronous host work it
-// triggers). Coalesce redundant forwards: when nothing but the
-// elapsed time moved (same title/artist/album/duration/rate/
-// artwork presence+size and every other key), forward at most
-// once per 5s -- the lock screen extrapolates progress from
-// elapsed+rate, and the widget timeline is pre-scheduled from
-// its own stamp anchor. Track change, lyric-line change,
-// pause/play (rate change), artwork arriving, clear (nil/empty)
-// and seek (elapsed jump vs extrapolation, or any elapsed move
-// while paused) all forward immediately. noteNowPlayingInfoWrite:
-// still sees EVERY write, so true-song cache / lyric suppression
-// are unchanged; only the downstream forward is coalesced.
-// origNowPlaying times the original setter itself and
-// npCoalesced counts skipped forwards, so the next PERF log
-// proves whether the 50ms was in the setter.
-static NSDictionary *gCodaNPLastForwarded = nil;
-static double gCodaNPLastElapsed = -1;
-static CFAbsoluteTime gCodaNPLastForwardAt = 0;
-static BOOL CodaNPShouldForward(NSDictionary *info) {
-    if (![info isKindOfClass:[NSDictionary class]] || info.count == 0) {
-        gCodaNPLastForwarded = nil; gCodaNPLastElapsed = -1;
-        gCodaNPLastForwardAt = 0;
-        return YES;
-    }
-    id elapsedObj = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
-    if (!elapsedObj) return YES;
-    double elapsed = [elapsedObj doubleValue];
-    double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    // Signature: every key except elapsed; artwork compared by
-    // presence + bounds size only (a fresh artwork object per
-    // write must not defeat coalescing, and rendering it here
-    // would cost more than the setter).
-    NSMutableDictionary *sig = [info mutableCopy];
-    [sig removeObjectForKey:MPNowPlayingInfoPropertyElapsedPlaybackTime];
-    id artwork = sig[MPMediaItemPropertyArtwork];
-    if (artwork) {
-        CGSize bounds = CGSizeZero;
-        if ([artwork respondsToSelector:@selector(bounds)]) {
-            bounds = [(MPMediaItemArtwork *)artwork bounds].size;
-        }
-        sig[MPMediaItemPropertyArtwork] =
-            [NSString stringWithFormat:@"art:%.0fx%.0f",
-             bounds.width, bounds.height];
-    }
-    BOOL forward = YES;
-    if (gCodaNPLastForwarded &&
-        [sig isEqualToDictionary:gCodaNPLastForwarded] &&
-        now - gCodaNPLastForwardAt < 5.0) {
-        double expected = gCodaNPLastElapsed +
-            rate * (now - gCodaNPLastForwardAt);
-        BOOL jump = (rate > 0.01)
-            ? (fabs(elapsed - expected) > 2.0)
-            : (fabs(elapsed - gCodaNPLastElapsed) > 0.5);
-        if (!jump) forward = NO;
-    }
-    if (forward) {
-        gCodaNPLastForwarded = [sig copy];
-        gCodaNPLastElapsed = elapsed;
-        gCodaNPLastForwardAt = now;
-    }
-    return forward;
-}
-
+// v2.2 perf round9: coalesced Now Playing forwarding reverted.
+// Sampling proved the scroll hitch was defaultsDidChange sweeping
+// the accessory tree (round8 snapshot gate), not the system
+// setter (origNowPlaying ~0), so every write forwards as before
+// and lock-screen progress/lyrics carry no low-frequency risk.
+// origNowPlaying timing stays for PERF.
 @implementation MPNowPlayingInfoCenter (CodaTweakLyrics)
 - (void)codaTweak_setNowPlayingInfo:(NSDictionary *)info {
     CFAbsoluteTime _pt0 = CFAbsoluteTimeGetCurrent();
     [[CodaTweakManager sharedManager] noteNowPlayingInfoWrite:info];
     [[CodaTweakManager sharedManager] perfRecord:@"nowPlayingWrite" ms:(CFAbsoluteTimeGetCurrent()-_pt0)*1000.0];
-    BOOL forward;
-    @synchronized ([MPNowPlayingInfoCenter class]) {
-        forward = CodaNPShouldForward(info);
-    }
-    if (!forward) {
-        [[CodaTweakManager sharedManager] perfRecord:@"npCoalesced" ms:0];
-        return;
-    }
     // After the exchange this selector holds the ORIGINAL setter.
     CFAbsoluteTime _ot0 = CFAbsoluteTimeGetCurrent();
     [self codaTweak_setNowPlayingInfo:info];
