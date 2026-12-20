@@ -66,6 +66,15 @@ private func cwbLog(_ msg: String) {
     }
 }
 
+// v2.2 test (tap animation delay): cache whether our kind is in
+// the current configurations (checked once at launch below), so a
+// reload no longer waits on an async getCurrentConfigurations
+// round-trip before it may call reloadTimelines. nil = not yet
+// checked, reload by kind directly (the normal install). A cached
+// false (bundle-id mismatch) keeps the reloadAllTimelines
+// fallback exactly as before.
+private var cwbCachedHasKind: Bool? = nil
+
 @_cdecl("CWBLogWidgetConfigs")
 public func CWBLogWidgetConfigs() {
     let bundle = Bundle.main.bundleIdentifier ?? "?"
@@ -74,7 +83,8 @@ public func CWBLogWidgetConfigs() {
         switch result {
         case .success(let configs):
             let desc = configs.map { "\($0.kind)/\($0.family)" }.joined(separator: ",")
-            cwbLog("configs result count=\(configs.count) [\(desc)] bundle=\(bundle)")
+            cwbCachedHasKind = configs.contains { $0.kind == cwbKind }
+            cwbLog("configs result count=\(configs.count) [\(desc)] hasKind=\(cwbCachedHasKind!) bundle=\(bundle)")
         case .failure(let error):
             cwbLog("configs error \(error) bundle=\(bundle)")
         }
@@ -84,27 +94,18 @@ public func CWBLogWidgetConfigs() {
 @_cdecl("CWBReloadWidgetTimelines")
 public func CWBReloadWidgetTimelines() {
     let bundle = Bundle.main.bundleIdentifier ?? "?"
-    cwbLog("reload begin bundle=\(bundle) kind=\(cwbKind) mainThread=\(Thread.isMainThread)")
-    WidgetCenter.shared.getCurrentConfigurations { result in
-        switch result {
-        case .success(let configs):
-            let desc = configs.map { "\($0.kind)/\($0.family)" }.joined(separator: ",")
-            let hasKind = configs.contains { $0.kind == cwbKind }
-            cwbLog("reload configs count=\(configs.count) [\(desc)] hasKind=\(hasKind) bundle=\(bundle)")
-            // One reload only: bridge11 called reloadTimelines(ofKind:)
-            // AND reloadAllTimelines() back to back, double-spending
-            // whatever budget/deferral accounting the system applies.
-            if hasKind {
-                WidgetCenter.shared.reloadTimelines(ofKind: cwbKind)
-                cwbLog("reload called mode=kind kind=\(cwbKind)")
-            } else {
-                WidgetCenter.shared.reloadAllTimelines()
-                cwbLog("reload called mode=all (kind not in configs)")
-            }
-        case .failure(let error):
-            cwbLog("reload configs error \(error) bundle=\(bundle); calling reloadAllTimelines")
-            WidgetCenter.shared.reloadAllTimelines()
-            cwbLog("reload called mode=all (configs error)")
-        }
+    // One reload only, issued immediately: bridge11 called
+    // reloadTimelines(ofKind:) AND reloadAllTimelines() back to
+    // back, double-spending whatever budget/deferral accounting
+    // the system applies, and the old per-reload configs query
+    // delayed every reload (incl. tap state flips) behind an
+    // async round-trip. The launch-time configs check above
+    // caches hasKind for the id-mismatch fallback.
+    if cwbCachedHasKind == false {
+        WidgetCenter.shared.reloadAllTimelines()
+        cwbLog("reload called mode=all cachedHasKind=false bundle=\(bundle) mainThread=\(Thread.isMainThread)")
+    } else {
+        WidgetCenter.shared.reloadTimelines(ofKind: cwbKind)
+        cwbLog("reload called mode=kind kind=\(cwbKind) cachedHasKind=\(cwbCachedHasKind.map(String.init) ?? "unknown") bundle=\(bundle) mainThread=\(Thread.isMainThread)")
     }
 }

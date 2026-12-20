@@ -93,6 +93,16 @@ static NSString *fnvHash(NSData *data){ unsigned long long h=1469598103934665603
 extern void CWBReloadWidgetTimelines(void);
 extern void CWBLogWidgetConfigs(void);
 static int reloadGen=0; static NSString *pendingReloadReason=nil; static double lastReloadFire=0;
+// v2.2 test (tap animation delay): a widget tap already reloads the
+// timeline from the intent with the desired state. The bridge then
+// added a 0.6s-coalesced state-flip reload plus 0.9s queue/lyric
+// refresh reloads, so the morph started late / was re-rendered
+// mid-flight. lastTapAt + the next-track snapshot at tap time let
+// reloadW drop only the redundant post-tap reloads (data unchanged);
+// anything that actually changed still reloads as before.
+static double lastTapAt=0; static NSString *tapNextSnapshot=nil;
+static NSString *nextSnapshotStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()]; return [NSString stringWithFormat:@"%@|%@",[d stringForKey:@"nextTitle"]?:@"",[d objectForKey:@"nextId"]?:@0]; // cover name churns (cleared then restored) on every queue refresh, so identity is title|id only }
+static BOOL inTapWindow(void){ return lastTapAt>0 && CFAbsoluteTimeGetCurrent()-lastTapAt<3.0; }
 static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  // Public WidgetCenter first (bridge already links WidgetKit); private
  // WGWidgetCenter fallback. Verify selectors before calling: bridge5
@@ -114,6 +124,16 @@ static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  } @catch(id e){ blog([NSString stringWithFormat:@"reload EXCEPTION reason=%@ %@",reason,e]); }
 }
 static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
+ // v2.2 test: queue refresh fires 0.9s after a state flip and its
+ // next-ready/next-cover reload landed another 0.6s later, right
+ // after the tap morph. If the next-track fields are exactly what
+ // they were at tap time there is nothing new to show: skip this
+ // reload (fields are already written; heartbeat/provider wake
+ // picks them up). Changed next fields reload exactly as before.
+ if(([reason isEqualToString:@"next-ready"]||[reason isEqualToString:@"next-cover"]) && inTapWindow() && tapNextSnapshot && [nextSnapshotStr() isEqualToString:tapNextSnapshot]){
+  blog([NSString stringWithFormat:@"reload suppressed tap-window reason=%@ tapAge=%.2f app=%@ %@",reason,CFAbsoluteTimeGetCurrent()-lastTapAt,appStateStr(),sharedStateStr()]);
+  return;
+ }
  // Coalesce: track change emits rate 1->0->1 and lyric->true title within
  // ~1.3s; bridge10 sent 6 reloads in that window and system never loaded
  // provider afterwards (throttled/ignored). Wait for stability, send ONE.
@@ -341,7 +361,19 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
  if(playing!=prevPlaying || songChanged){
    blog([NSString stringWithFormat:@"state-change prevPlaying=%d newPlaying=%d songChanged=%d coverChanged=%d force=%d rate=%.2f app=%@ title=%@",prevPlaying,playing,songChanged,coverChanged,forceDesired,rate,appStateStr(),title]);
    lastReloadSongKey=[songKey copy];
-   reloadW(playing!=prevPlaying?@"state-flip":@"song-change",prevPlaying,playing);
+   // v2.2 test: a pure play/pause flip (widget tap, in-app, lock
+   // screen) has no cover to wait for, so the old 0.6s coalesce
+   // only delayed the widget morph. Reload immediately. A flip
+   // that is also a song change keeps the 1.0s song-change
+   // coalesce exactly as before (cover lands ~0.9s later, and
+   // track change emits rate 1->0->1 flips that must not each
+   // spend a reload).
+   if(playing!=prevPlaying && !songChanged){
+     blog([NSString stringWithFormat:@"reload immediate state-flip prevPlaying=%d newPlaying=%d force=%d app=%@ %@",prevPlaying,playing,forceDesired,appStateStr(),sharedStateStr()]);
+     reloadWNow(@"state-flip",prevPlaying,playing);
+   } else {
+     reloadW(@"song-change",prevPlaying,playing);
+   }
  } else if(lyricReloadDue && !lyricOnlyWrite){
    // v2.2 test: one reload per lyric line, ONLY while the lyrics
    // switch is on (off = zero extra reloads, formal behaviour).
@@ -432,6 +464,7 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  double launchEpoch=launchTime+978307200.0; if(stamp<launchEpoch-1 && ![parts[1] boolValue]){ blog([NSString stringWithFormat:@"cmd PRELAUNCH-DROPPED stamp=%.3f launchEpoch=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,launchEpoch,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // tap queued while app was dead must not pause autoplay on open
  if([NSDate date].timeIntervalSince1970-stamp>10){ blog([NSString stringWithFormat:@"cmd STALE-DROPPED stamp=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // stale command must not fight autoplay
  desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent(); tapToggleCount=0;
+ lastTapAt=lastCommand; tapNextSnapshot=[nextSnapshotStr() copy]; // v2.2 test: post-tap redundant-reload window
  double cmdStamp=stamp;
  dispatch_async(dispatch_get_main_queue(),^{
    // State machine: command carries DESIRED state. Only toggle if real
@@ -905,9 +938,20 @@ static void lRefresh(NSString *reason,int attempt){
   [d setDouble:forDur forKey:@"lyricScheduleForDuration"];
   [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"lyricScheduleStamp"];
   [d synchronize];
+  BOOL wasReady=lyricScheduleReady && [lyricScheduleTitle isEqualToString:forTitle?:@""];
   lyricScheduleReady=YES; lyricScheduleTitle=[forTitle copy];
   blog([NSString stringWithFormat:@"lyric-schedule lines=%lu src=lines reason=%@ title=%@ first=%.2f last=%.2f app=%@",(unsigned long)out.count,reason,forTitle,[out.firstObject[0] doubleValue],[out.lastObject[0] doubleValue],appStateStr()]);
-  reloadWNow(@"lyric-schedule",realPlaying(),realPlaying());
+  // v2.2 test: lyric refresh fires 0.9s after a resume flip. If
+  // the schedule was already ready for this song, the intent's
+  // tap reload already generated lyric entries from it, so this
+  // reload only re-rendered the widget right after the morph.
+  // Skip it in the tap window; a newly-ready schedule (lyrics
+  // just fetched) still reloads immediately as before.
+  if(wasReady && inTapWindow()){
+   blog([NSString stringWithFormat:@"reload suppressed tap-window reason=lyric-schedule tapAge=%.2f title=%@",CFAbsoluteTimeGetCurrent()-lastTapAt,forTitle?:@""]);
+  } else {
+   reloadWNow(@"lyric-schedule",realPlaying(),realPlaying());
+  }
  } @catch(id e){ blog([NSString stringWithFormat:@"lyric-schedule fail exception=%@ reason=%@",e,reason]); }
 }
 static void scheduleLyricRefresh(NSString *reason){
