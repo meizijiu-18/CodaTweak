@@ -916,6 +916,7 @@
 #import <objc/runtime.h>
 #import <string.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #import <dlfcn.h>
 #import <pthread.h>
 #import <unistd.h>
