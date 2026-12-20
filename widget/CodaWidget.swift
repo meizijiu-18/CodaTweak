@@ -173,7 +173,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0;var tapLyricSkip:Bool=false
+struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0;var tapLyricSkip:Bool=false;var mediumSpinMode:Int=2;var squareCover:Bool=false
  // v2.2 test: lyrics on + playing + a lyric line present -> title
  // line is the lock-screen lyric, subtitle becomes 歌名 · 歌手
  // (same pairing the lock screen shows). Otherwise true song name
@@ -206,7 +206,7 @@ struct Provider:TimelineProvider{
   return Entry(date:date,title:title,artist:d?.string(forKey:"nextArtist") ?? "",
                album:d?.string(forKey:"nextAlbum") ?? "",elapsed:0,
                duration:d?.double(forKey:"nextDuration") ?? 0,playing:true,
-               cover:loadCover(d?.string(forKey:"nextCoverName")),tapLink:false,bgMode:current.bgMode,spinMode:current.spinMode,lyric:"",showLyrics:current.showLyrics)
+               cover:loadCover(d?.string(forKey:"nextCoverName")),tapLink:false,bgMode:current.bgMode,spinMode:current.spinMode,lyric:"",showLyrics:current.showLyrics,mediumSpinMode:current.mediumSpinMode,squareCover:current.squareCover)
  }
  func load(_ date:Date)->Entry{
   let d=UserDefaults(suiteName:groupID)
@@ -266,7 +266,7 @@ struct Provider:TimelineProvider{
   let hbAge=hbAge0
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
   let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
-  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip)
+  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip,mediumSpinMode:min(max(d?.object(forKey:"widgetMediumSpinMode") == nil ? (d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2)) : (d?.integer(forKey:"widgetMediumSpinMode") ?? 2),0),2),squareCover:d?.bool(forKey:"widgetMediumSquareCover") ?? false)
  }
 
  // v2.2 test: whole-song lyric schedule written by the bridge
@@ -318,7 +318,7 @@ struct Provider:TimelineProvider{
    if startIn>window{break}
    let lineDur=max(0.5,nextT-t)
    if startIn>0.05{
-    let en=Entry(date:now.addingTimeInterval(startIn),title:e.title,artist:e.artist,album:e.album,elapsed:t,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:0)
+    let en=Entry(date:now.addingTimeInterval(startIn),title:e.title,artist:e.artist,album:e.album,elapsed:t,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:0,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover)
     out.append(en)
    }
    // long line: step the offset early so the hidden tail is fully
@@ -333,14 +333,14 @@ struct Provider:TimelineProvider{
      var frac=0.0
      for (f,at) in steps where prog>=at{frac=f}
      if frac>0{
-      out.append(Entry(date:now.addingTimeInterval(0.1),title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed+0.1,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac))
+      out.append(Entry(date:now.addingTimeInterval(0.1),title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed+0.1,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover))
      }
     }
     for (frac,at) in steps{
      let stepIn=startIn+lineDur*at
      if stepIn<=0.05{continue}
      if stepIn>window{break}
-     out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac))
+     out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover))
     }
    }
    if out.count>=28{break}
@@ -399,7 +399,7 @@ struct Provider:TimelineProvider{
   // reload at tap+3s). Normal lyric window 44s / cap 28, formal.
   let lyricWindow=e.tapLyricSkip ? 0.0 : 44.0
   func pausedEntry(_ src:Entry,at date:Date,elapsed:Double)->Entry{
-   Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode,lyric:"",showLyrics:src.showLyrics)
+   Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode,lyric:"",showLyrics:src.showLyrics,mediumSpinMode:src.mediumSpinMode,squareCover:src.squareCover)
   }
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
@@ -426,7 +426,7 @@ struct Provider:TimelineProvider{
     // Song ends before the expiry point: paused-at-end entry as
     // before (tapLink=false; policy wake at end+2 re-renders with
     // the real state, stale-heartbeat load() covers a killed host).
-    let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics)
+    let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover)
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
    }
@@ -441,7 +441,7 @@ struct Provider:TimelineProvider{
    // form so a later tap opens Coda without needing a provider wake.
    var linkEntry=e; linkEntry.tapLink=true
    let linkDate=now.addingTimeInterval(8)
-   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics)
+   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover)
    wlog("provider timeline entries=2 playing=false tapMode=paused-direct-play->paused-link-open in=8 title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
    done(Timeline(entries:[e,linkEntry],policy:.after(now.addingTimeInterval(3600))))
   }else{
@@ -575,6 +575,7 @@ struct WidgetView:View{
    let w=g.size.width,h=g.size.height
    let playing=entry.playing
    let medium=family == .systemMedium
+   let squareCover=medium && entry.mediumSpinMode==0 && entry.squareCover
    // Paused-layer geometry in the playing state = disc geometry.
    // Small: disc diameter 1.5w centred at y=-0.16w. Medium: disc
    // diameter 0.92h at left, centre x=14+0.46h. The full-cover
@@ -602,7 +603,7 @@ struct WidgetView:View{
       // Clip is a true circle at every intermediate scale.
       Image(uiImage:img).accentedFullColor()
        .frame(width:w+4,height:w+4)
-       .clipShape(RoundedRectangle(cornerRadius:playing ? (w+4)/2 : 0,style:.continuous))
+       .clipShape(RoundedRectangle(cornerRadius:playing ? (squareCover ? 16/((h*0.92)/(w+4)) : (w+4)/2) : 0,style:.continuous))
        .scaleEffect(playing ? (h*0.92)/(w+4) : 1.0)
        .offset(x:playing ? (14+h*0.46)-w/2 : 0,y:0)
        .animation(morph,value:playing)
@@ -615,7 +616,7 @@ struct WidgetView:View{
      }
      if medium{
       HStack(spacing:14){
-       Image(uiImage:img).accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).modifier(SpinMod(period:entry.spinMode==0 ? 0 : entry.spinMode==2 ? 48 : 24))
+       Image(uiImage:img).accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(RoundedRectangle(cornerRadius:squareCover ? 16 : (h*0.92)/2,style:.continuous)).modifier(SpinMod(period:entry.mediumSpinMode==0 ? 0 : entry.mediumSpinMode==2 ? 48 : 24))
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
         .layoutPriority(1)
