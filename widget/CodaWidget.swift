@@ -95,29 +95,39 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   let cur=d?.bool(forKey:"playing") ?? false
   let desired = !cur
   let stamp=t0
-  wlog("intent begin cur=\(cur) desired=\(desired) stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
+  wlog("TAPLOG intent begin cur=\(cur) desired=\(desired) stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
   // bridge26 hybrid: paused + stale heartbeat = app suspended, a
   // command would无人执行 and intent cannot open the app (dead
   // routes bridge24/25). Switch widget to Link form; next tap opens
   // Coda and auto-plays via URL callback. Fresh heartbeat falls
   // through to direct toggle play, no app open.
   if desired && hbAge>3{
+   if let dir=dir{ try? "\(stamp) 0".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8) }
    d?.set(true,forKey:"tapLink"); d?.synchronize()
    WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
    wlog("intent direct-play stale-heartbeat heartbeatAge=\(String(format:"%.2f",hbAge)) switch-to-link stamp=\(stamp) elapsed=\(el())")
    return .result()
   }
   if desired{ wlog("intent direct-play fresh-heartbeat heartbeatAge=\(String(format:"%.2f",hbAge)) stamp=\(stamp)") }
+  // tap-delay test: provider process can read stale/torn shared
+  // defaults for ~1s after a tap (device log: intent wrote
+  // playing=false, provider 8ms later still loaded playing=true,
+  // paused timeline only ~1.1s after tap). tap-state.txt is a
+  // direct file read with no defaults cache; provider trusts a
+  // fresh tap state over shared defaults. Bridge force-write /
+  // verify-revert stamps are newer and take over again.
+  if let dir=dir{ try? "\(stamp) \(desired ? 1 : 0)".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8) }
+  wlog("TAPLOG intent tap-state-written desired=\(desired) stamp=\(stamp) elapsed=\(el())")
   d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
   d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
   d?.synchronize()
   if let dir=dir{
    try? "\(stamp) \(desired ? 1 : 0)".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8)
   }
-  wlog("intent cmd-written stamp=\(stamp) elapsed=\(el())")
+  wlog("TAPLOG intent cmd-written stamp=\(stamp) elapsed=\(el())")
   CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-  wlog("intent reload-sent stamp=\(stamp) elapsed=\(el())")
+  wlog("TAPLOG intent reload-sent stamp=\(stamp) elapsed=\(el())")
   // bridge23: optimistic form change first. bridge22 waited up to
   // 3.2s for result.txt inside perform(), and the widget form only
   // changed after perform() returned (device: tap got slow). Now
@@ -132,16 +142,17 @@ struct TogglePlayIntent:AudioPlaybackIntent{
    if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
    try? await Task.sleep(nanoseconds:50_000_000)
   }
-  wlog("intent ack-wait acked=\(acked) stamp=\(stamp) elapsed=\(el())")
+  wlog("TAPLOG intent ack-wait acked=\(acked) stamp=\(stamp) elapsed=\(el())")
   if acked{
    d?.set(false,forKey:"tapLink"); d?.synchronize()
-   wlog("intent return-fast stamp=\(stamp) elapsed=\(el())")
+   wlog("TAPLOG intent return-fast stamp=\(stamp) elapsed=\(el())")
    return .result()
   }
   // No ack while playing form shown: app died under a stale playing
   // entry. Revert form to real (paused) state; next tap is then the
   // paused-state PlayOpenIntent, which opens Coda. No conditional
   // foreground attempt here: bridge24 log proved it refused.
+  if let dir=dir{ try? "\(Date().timeIntervalSince1970) 0".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8) }
   d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying")
   d?.set(true,forKey:"tapLink") // v2.1: no ack = host dead, next tap opens Coda
   d?.synchronize()
@@ -214,9 +225,28 @@ struct Provider:TimelineProvider{
      let first=t.split(separator:" ").first,let hb=Double(first){ hbStamp=hb }
   let hbAge0=hbStamp>0 ? date.timeIntervalSince1970-hbStamp : 999.0
   let stalePlaying=sharedPlaying && hbAge0>15
-  let playing=sharedPlaying && !stalePlaying
+  var playing=sharedPlaying && !stalePlaying
   var el=base+(playing ? max(0,date.timeIntervalSince1970-stamp):0)
   if stalePlaying && hbStamp>0{ el=base+max(0,hbStamp-stamp) }
+  // tap-delay test: fresh tap-state wins over stale shared defaults.
+  // Ignored once a clearly newer bridge write (force/verify revert,
+  // stamp > tapStamp+0.3) disagrees, so a mismatch revert is final.
+  var tapStamp=0.0; var tapDesired:Bool?=nil
+  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID),
+     let t=try? String(contentsOf:dir.appendingPathComponent("tap-state.txt"),encoding:.utf8){
+   let parts=t.split(separator:" ")
+   if parts.count>=2{ tapStamp=Double(parts[0]) ?? 0; tapDesired=(parts[1]=="1") }
+  }
+  let tapAge=tapStamp>0 ? date.timeIntervalSince1970-tapStamp : 999.0
+  let bridgeNewer=stamp>tapStamp+0.3
+  let tapFresh=tapDesired != nil && tapAge>=0 && tapAge<3 && !bridgeNewer
+  var tapApplied=false
+  if tapFresh,let td=tapDesired,td != playing{
+   tapApplied=true
+   if td{ playing=true; el=base+max(0,date.timeIntervalSince1970-tapStamp) }
+   else{ playing=false; el=base+max(0,tapStamp-stamp) }
+  }
+  wlog("TAPLOG provider-load now=\(date.timeIntervalSince1970) sharedPlaying=\(sharedPlaying) playing=\(playing) stamp=\(stamp) stampAge=\(date.timeIntervalSince1970-stamp) base=\(base) elapsed=\(el) tapStamp=\(tapStamp) tapAge=\(tapAge) tapDesired=\(tapDesired.map{String($0)} ?? "nil") tapFresh=\(tapFresh) tapApplied=\(tapApplied) bridgeNewer=\(bridgeNewer) hbAge=\(hbAge0) title=\(d?.string(forKey:"title") ?? "")")
   if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
   if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url),let raw=UIImage(data:data){
@@ -338,7 +368,13 @@ struct Provider:TimelineProvider{
   // Also pre-schedule an end entry at song end (paused, elapsed=duration)
   // so if provider is not woken, widget stops at end instead of spinning
   // empty past the total time; timer text interval already caps there.
-  let now=Date(); var e=load(now)
+  let now=Date(); wlog("TAPLOG timeline-begin family=\(context.family) now=\(now.timeIntervalSince1970)")
+  func done(_ t:Timeline<Entry>){
+   let sum=t.entries.map{String(format:"%+.2f:%@", $0.date.timeIntervalSince(now), $0.playing ? "play" : "pause")}.joined(separator:",")
+   wlog("TAPLOG timeline-done family=\(context.family) now=\(Date().timeIntervalSince1970) tookMs=\(String(format:"%.1f",(Date().timeIntervalSince1970-now.timeIntervalSince1970)*1000)) entries=[\(sum)]")
+   completion(t)
+  }
+  var e=load(now)
   if e.playing,e.showLyrics,let sl=scheduledLyric(e:e),!sl.isEmpty{e.lyric=sl}
   let d=UserDefaults(suiteName:groupID)
   // v2.1 kill fix: while playing, pre-schedule a paused full-cover
@@ -363,32 +399,32 @@ struct Provider:TimelineProvider{
      let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
      let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
      wlog("provider timeline entries=4 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     completion(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:expiryIn-1)+[expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:expiryIn-1)+[expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
     }else{
      let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
      wlog("provider timeline entries=3 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     completion(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(endIn,expiryIn)-1)+[next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(endIn,expiryIn)-1)+[next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
     }
     return
    }
    if endIn>expiryIn{
     let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) next=none family=\(context.family)")
-    completion(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:expiryIn-1)+[expiry],policy:.after(now.addingTimeInterval(renewIn))))
+    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:expiryIn-1)+[expiry],policy:.after(now.addingTimeInterval(renewIn))))
    }else{
     // Song ends before the expiry point: paused-at-end entry as
     // before (tapLink=false; policy wake at end+2 re-renders with
     // the real state, stale-heartbeat load() covers a killed host).
     let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics)
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
-    completion(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:endIn-0.5)+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
+    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:endIn-0.5)+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
    }
   }else if e.playing{
    let renewIn=22.5
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:e.elapsed+expiryIn)
    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) expiryIn=\(expiryIn) dur=0 family=\(context.family)")
-   completion(Timeline(entries:[e,expiry],policy:.after(now.addingTimeInterval(renewIn))))
+   done(Timeline(entries:[e,expiry],policy:.after(now.addingTimeInterval(renewIn))))
   }else if !e.tapLink{
    // App may suspend seconds after pausing; pre-schedule the Link
    // form so a later tap opens Coda without needing a provider wake.
@@ -396,10 +432,10 @@ struct Provider:TimelineProvider{
    let linkDate=now.addingTimeInterval(8)
    linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics)
    wlog("provider timeline entries=2 playing=false tapMode=paused-direct-play->paused-link-open in=8 title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
-   completion(Timeline(entries:[e,linkEntry],policy:.after(now.addingTimeInterval(3600))))
+   done(Timeline(entries:[e,linkEntry],policy:.after(now.addingTimeInterval(3600))))
   }else{
    wlog("provider timeline entries=1 playing=false tapMode=paused-link-open title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
-   completion(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
+   done(Timeline(entries:[e],policy:.after(now.addingTimeInterval(3600))))
   }
  }
 }
@@ -523,7 +559,7 @@ struct WidgetView:View{
  // in 0.4s delayed 0.25s.
  var morph:Animation{.timingCurve(0.25,0.9,0.3,1.0,duration:0.65)}
  var body:some View{
-  let _=logRender(family:family,mode:renderingMode,redacted:redaction,playing:entry.playing,cover:entry.cover != nil)
+  let _=logRender(family:family,mode:renderingMode,redacted:redaction,entry:entry)
   GeometryReader{g in
    let w=g.size.width,h=g.size.height
    let playing=entry.playing
@@ -637,9 +673,15 @@ extension Image{
  }
 }
 var lastRenderLog=""
-func logRender(family:WidgetFamily,mode:WidgetRenderingMode,redacted:RedactionReasons,playing:Bool,cover:Bool){
- let key="\(family)|\(mode)|\(redacted.rawValue)|\(playing)|\(cover)"
- if key != lastRenderLog{ lastRenderLog=key; wlog("view render family=\(family) renderingMode=\(mode) redacted=\(redacted.rawValue) playing=\(playing) cover=\(cover)") }
+func logRender(family:WidgetFamily,mode:WidgetRenderingMode,redacted:RedactionReasons,entry:Entry){
+ let now=Date().timeIntervalSince1970
+ let entryIn=entry.date.timeIntervalSince1970-now
+ // TAPLOG: every render of a near-current entry (archived future
+ // lyric entries are skipped to keep the log readable); dedup only
+ // identical repeats inside the same 100ms bucket.
+ if entryIn < -3 || entryIn > 3{ return }
+ let key="\(family)|\(entry.playing)|\(String(format:"%.1f",entry.date.timeIntervalSince1970))|\(Int(now*10))"
+ if key != lastRenderLog{ lastRenderLog=key; wlog("TAPLOG view-render now=\(now) family=\(family) renderingMode=\(mode) redacted=\(redacted.rawValue) playing=\(entry.playing) cover=\(entry.cover != nil) entryDate=\(entry.date.timeIntervalSince1970) entryIn=\(String(format:"%.3f",entryIn)) elapsed=\(entry.elapsed) title=\(entry.title)") }
 }
 struct AdaptiveBG:ViewModifier{var bg:Color
  func body(content:Content)->some View{
