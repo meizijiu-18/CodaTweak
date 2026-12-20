@@ -70,7 +70,7 @@ func applyMod<V:View,M:ViewModifier>(_ view:V,modifier:M)->some View{view.modifi
 extension View{
  func clockHandSpin(period:Double)->some View{applyClockHand(self,period:period)}
 }
-// v2.1 test: 播放转动 关闭(period 0)=静止唱片, 常规=现转速, 慢速=约一倍周期.
+// v2.2 test rename only: stored 0=关闭, 2=常规(默认,原慢速), 1=稍快(原常规); periods unchanged.
 struct SpinMod:ViewModifier{let period:Double;@ViewBuilder func body(content:Content)->some View{if period>0{content.clockHandSpin(period:period)}else{content}}}
 struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
@@ -163,7 +163,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=1;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0
+struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0
  // v2.2 test: lyrics on + playing + a lyric line present -> title
  // line is the lock-screen lyric, subtitle becomes 歌名 · 歌手
  // (same pairing the lock screen shows). Otherwise true song name
@@ -237,7 +237,7 @@ struct Provider:TimelineProvider{
   let hbAge=hbAge0
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
   let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
-  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 1 : (d?.integer(forKey:"widgetSpinMode") ?? 1),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false)
+  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false)
  }
 
  // v2.2 test: whole-song lyric schedule written by the bridge
@@ -328,7 +328,7 @@ struct Provider:TimelineProvider{
   }
   return cur
  }
- func placeholder(in context:Context)->Entry{wlog("provider placeholder family=\(context.family)"); return Entry(date:Date(),title:"Coda",artist:"",album:"",elapsed:0,duration:0,playing:false,cover:nil,tapLink:false,bgMode:3,spinMode:1)}
+ func placeholder(in context:Context)->Entry{wlog("provider placeholder family=\(context.family)"); return Entry(date:Date(),title:"Coda",artist:"",album:"",elapsed:0,duration:0,playing:false,cover:nil,tapLink:false,bgMode:3,spinMode:2)}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
   // bridge17: owner directed dropping the 1s renewal experiment
