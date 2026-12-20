@@ -436,15 +436,21 @@ struct ScrollTitle:View{
   let font=UIFont.systemFont(ofSize:size,weight:weight == .semibold ? .semibold : .medium)
   let tw=(text as NSString).size(withAttributes:[.font:font]).width
   if entry.lyricActive && tw>avail{
+   // v2.2 fix (owner screenshot): offset BEFORE frame+clipped.
+   // Offset after frame moved the clip window (and the whole text
+   // area) left over the disc; now the text area stays fixed and
+   // only the glyphs scroll inside it, clipped to avail.
    Text(text).font(.system(size:size,weight:weight)).foregroundColor(color).lineLimit(1)
     .fixedSize(horizontal:true,vertical:false)
-    .frame(width:avail,alignment:.leading)
     .offset(x:-(tw-avail)*entry.lyricOffset)
+    .frame(width:avail,alignment:.leading)
     .clipped()
   }else{
    Text(text).font(.system(size:size,weight:weight)).foregroundColor(color)
     .lineLimit(centered ? 1 : 2)
     .multilineTextAlignment(centered ? .center : .leading)
+    .frame(width:avail,alignment:centered ? .center : .leading)
+    .clipped()
   }
  }
 }
@@ -544,7 +550,8 @@ struct WidgetView:View{
        Image(uiImage:img).accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).modifier(SpinMod(period:entry.spinMode==0 ? 0 : entry.spinMode==2 ? 48 : 24))
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:13)}
+        .layoutPriority(1)
+       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped();TimeView(entry:entry,size:13)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)
         .blur(radius:playing ? 0 : 6)
         .offset(x:playing ? 0 : -8)
         .opacity(playing ? 1 : 0)
@@ -569,7 +576,7 @@ struct WidgetView:View{
        .position(x:w/2,y:-w*0.16)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-      VStack(spacing:3){Spacer();ScrollTitle(entry:entry,size:13,weight:.medium,color:fg,avail:w-20,centered:true);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
+      VStack(spacing:3){Spacer();ScrollTitle(entry:entry,size:13,weight:.medium,color:fg,avail:w-20,centered:true);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:w-20,alignment:.center).clipped();TimeView(entry:entry,size:12)}.frame(width:w-20).padding(.bottom,12).padding(.horizontal,10)
        .blur(radius:playing ? 0 : 8)
        .offset(y:playing ? 0 : 6)
        .opacity(playing ? 1 : 0)
@@ -580,7 +587,7 @@ struct WidgetView:View{
      // song text/time. Bare note hid the title entirely (iOS 26
      // report: white widget, note only, tap opens Coda).
      if medium{
-      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:13)};Spacer()}.padding(.horizontal,14).frame(width:w,height:h)
+      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped();TimeView(entry:entry,size:13)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading);Spacer()}.padding(.horizontal,14).frame(width:w,height:h)
      }else{
       VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.horizontal,10).frame(width:w,height:h)
      }
