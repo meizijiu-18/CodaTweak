@@ -57,6 +57,12 @@ v2.0 起带播放器小组件（小号/中号）。改主包名时，小组件�
   <img src="docs/images/widget-rongse-5.jpg" alt="小组件融色模式效果图 5" width="270">
 </p>
 
+小组件点按功能区示例图（播放状态，v2.3）：红色点按进 Coda app，蓝色播放/暂停，橙色 ＜ ＞ 切歌（44×44pt，优先）。
+
+<p>
+  <img src="docs/images/widget-hit-areas-v2.3.png" alt="Coda 小组件点按功能区示例图" width="560">
+</p>
+
 全能签里改小组件 bundle ID 的路径：
 
 **全能签签名配置 → 修改 App 包内文件 → PlugIns → CodaWidget.appex → Info.plist → CFBundleIdentifier 改为“主包名.widget” → 保存**
