@@ -276,17 +276,32 @@ struct Provider:TimelineProvider{
   for i in lines.indices{
    let (t,txt)=lines[i]
    let startIn=t-e.elapsed
-   if startIn<=0.05{continue}
-   if startIn>window{break}
    let nextT=i+1<lines.count ? lines[i+1].0 : e.duration
+   if nextT<=e.elapsed+0.05{continue}
+   if startIn>window{break}
    let lineDur=max(0.5,nextT-t)
-   let en=Entry(date:now.addingTimeInterval(startIn),title:e.title,artist:e.artist,album:e.album,elapsed:t,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:0)
-   out.append(en)
-   // long line: step the offset so the hidden tail scrolls in,
-   // pausing at the start like the lock-screen display
+   if startIn>0.05{
+    let en=Entry(date:now.addingTimeInterval(startIn),title:e.title,artist:e.artist,album:e.album,elapsed:t,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:0)
+    out.append(en)
+   }
+   // long line: step the offset early so the hidden tail is fully
+   // revealed by ~55% of the line (owner: tail was sung before the
+   // old 35/60/85% steps reached it). Same 3 steps, earlier.
    if estWidth(txt)>avail && lineDur>2{
-    for (frac,at) in [(0.4,0.35),(0.75,0.6),(1.0,0.85)]{
+    let steps:[(Double,Double)]=[(0.45,0.18),(0.8,0.38),(1.0,0.55)]
+    if startIn<=0.05{
+     // line already playing when timeline is built: jump straight
+     // to the offset for current progress, then remaining steps
+     let prog=(e.elapsed-t)/lineDur
+     var frac=0.0
+     for (f,at) in steps where prog>=at{frac=f}
+     if frac>0{
+      out.append(Entry(date:now.addingTimeInterval(0.1),title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed+0.1,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac))
+     }
+    }
+    for (frac,at) in steps{
      let stepIn=startIn+lineDur*at
+     if stepIn<=0.05{continue}
      if stepIn>window{break}
      out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac))
     }
