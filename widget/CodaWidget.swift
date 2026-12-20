@@ -174,7 +174,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0
+struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0;var tapLyricSkip:Bool=false
  // v2.2 test: lyrics on + playing + a lyric line present -> title
  // line is the lock-screen lyric, subtitle becomes 歌名 · 歌手
  // (same pairing the lock screen shows). Otherwise true song name
@@ -246,7 +246,8 @@ struct Provider:TimelineProvider{
    if td{ playing=true; el=base+max(0,date.timeIntervalSince1970-tapStamp) }
    else{ playing=false; el=base+max(0,tapStamp-stamp) }
   }
-  wlog("TAPLOG provider-load now=\(date.timeIntervalSince1970) sharedPlaying=\(sharedPlaying) playing=\(playing) stamp=\(stamp) stampAge=\(date.timeIntervalSince1970-stamp) base=\(base) elapsed=\(el) tapStamp=\(tapStamp) tapAge=\(tapAge) tapDesired=\(tapDesired.map{String($0)} ?? "nil") tapFresh=\(tapFresh) tapApplied=\(tapApplied) bridgeNewer=\(bridgeNewer) hbAge=\(hbAge0) title=\(d?.string(forKey:"title") ?? "")")
+  let tapLyricSkip=tapFresh && (tapApplied || tapAge<1.0)
+  wlog("TAPLOG provider-load now=\(date.timeIntervalSince1970) sharedPlaying=\(sharedPlaying) playing=\(playing) stamp=\(stamp) stampAge=\(date.timeIntervalSince1970-stamp) base=\(base) elapsed=\(el) tapStamp=\(tapStamp) tapAge=\(tapAge) tapDesired=\(tapDesired.map{String($0)} ?? "nil") tapFresh=\(tapFresh) tapApplied=\(tapApplied) tapLyricSkip=\(tapLyricSkip) bridgeNewer=\(bridgeNewer) hbAge=\(hbAge0) title=\(d?.string(forKey:"title") ?? "")")
   if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
   if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url),let raw=UIImage(data:data){
@@ -267,7 +268,7 @@ struct Provider:TimelineProvider{
   let hbAge=hbAge0
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
   let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
-  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false)
+  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip)
  }
 
  // v2.2 test: whole-song lyric schedule written by the bridge
@@ -277,9 +278,15 @@ struct Provider:TimelineProvider{
  // advance with no background wake (unchanged bundle ID included);
  // policy/heartbeat renewals roll the window forward. Long lines
  // get stepped offset entries so the tail scrolls into view like
- // the lock screen. Entry count capped (cover archived per entry).
+ // the lock screen. Entry count capped at 8 in a 16s window (was
+ // 28/44s): every entry archives the cover, and TAPLOG showed
+ // 18-25-entry timelines queueing ahead of a tap reload, delaying
+ // the pause morph ~1.3s. Policy renews at 8s and the bridge
+ // heartbeat reload at 10s while lyrics are on, so the window is
+ // rebuilt well before it runs out; a deferred renewal still has
+ // ~8s of entries in hand, then catches up to the current line.
  func lyricEntries(now:Date,e:Entry,family:WidgetFamily,window:Double)->[Entry]{
-  guard e.playing,e.showLyrics,e.duration>0 else{return []}
+  guard e.playing,e.showLyrics,e.duration>0,window>0 else{return []}
   let d=UserDefaults(suiteName:groupID)
   guard let json=d?.string(forKey:"lyricSchedule"),!json.isEmpty,
         let data=json.data(using:.utf8),
@@ -336,8 +343,9 @@ struct Provider:TimelineProvider{
      out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac))
     }
    }
-   if out.count>=28{break}
+   if out.count>=8{break}
   }
+  if out.count>8{out=Array(out.prefix(8))}
   if !out.isEmpty{wlog("provider lyric-entries count=\(out.count) window=\(window) elapsed=\(e.elapsed) title=\(e.title) family=\(family)")}
   return out
  }
@@ -387,37 +395,42 @@ struct Provider:TimelineProvider{
   // normal background playback never reaches it. The predicted
   // next-track entry is kept in every timeline (bridge18).
   let expiryIn=45.0
+  // Tap morph first: a timeline built for a fresh tap (or the
+  // bridge reload <1s after it) carries no future lyric entries,
+  // only the current line; short policy rebuilds with entries
+  // once the morph is done. Normal lyric window 16s / cap 8.
+  let lyricWindow=e.tapLyricSkip ? 0.0 : 16.0
   func pausedEntry(_ src:Entry,at date:Date,elapsed:Double)->Entry{
    Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode,lyric:"",showLyrics:src.showLyrics)
   }
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
-   let renewIn=min(endIn+2,22.5)
+   let renewIn=min(endIn+2,e.tapLyricSkip&&e.showLyrics ? 1.5 : (e.showLyrics ? 8.0 : 22.5))
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    if endIn>0,let next=loadNext(now.addingTimeInterval(endIn),current:e){
     if endIn>expiryIn{
      let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
      let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
      wlog("provider timeline entries=4 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:expiryIn-1)+[expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:lyricWindow)+[expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
     }else{
      let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
      wlog("provider timeline entries=3 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(endIn,expiryIn)-1)+[next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+[next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
     }
     return
    }
    if endIn>expiryIn{
     let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) next=none family=\(context.family)")
-    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:expiryIn-1)+[expiry],policy:.after(now.addingTimeInterval(renewIn))))
+    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:lyricWindow)+[expiry],policy:.after(now.addingTimeInterval(renewIn))))
    }else{
     // Song ends before the expiry point: paused-at-end entry as
     // before (tapLink=false; policy wake at end+2 re-renders with
     // the real state, stale-heartbeat load() covers a killed host).
     let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics)
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
-    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:endIn-0.5)+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
+    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
    }
   }else if e.playing{
    let renewIn=22.5
