@@ -2908,7 +2908,8 @@ static NSString *CWBResolvedGroupID(NSString *fallback){
 }
 static NSString *CodaWidgetGroupID(void){ return CWBResolvedGroupID(kWidgetGroupID); }
 __attribute__((unused)) static NSString *CodaWidgetGroupSource(void){ (void)CodaWidgetGroupID(); return cwbGroupSource; }
-static NSUserDefaults *CodaWidgetDefaults(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; [d registerDefaults:@{@"widgetSpinMode":@1,@"widgetBackgroundMode":@3}]; return d; } // v2.1 defaults: 播放转动常规, 小组件背景融色; saved choices win over registered defaults
+static NSUserDefaults *CodaWidgetDefaults(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; [d registerDefaults:@{@"widgetSpinMode":@1,@"widgetBackgroundMode":@3,@"widgetLyricsEnabled":@NO}]; return d; } // v2.1 defaults: 播放转动常规, 小组件背景融色; v2.2 test: 小组件歌词默认关; saved choices win over registered defaults
+static BOOL CodaWidgetLyricsEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLyricsEnabled"]; return v ? [v boolValue] : NO; } // v2.2 test default OFF
 static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
 static NSInteger CodaWidgetBackgroundMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetBackgroundMode"]; if(!v) return 3; return MIN(MAX([v integerValue],0),3); } // default 融色模式
 // v2.1 test: 播放转动 0=关闭 1=常规(默认,现转速) 2=慢速(约一倍周期).
@@ -2995,7 +2996,7 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.1";
+    self.title = @"CodaTweak v2.2 测试版";
     return self;
 }
 
@@ -3012,6 +3013,7 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
     [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetBackgroundCell"];
     [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetSpinCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogSwitchCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLyricsSwitchCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogClearCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogCopyCell"];
     // Settings UI matched to Coda's native grouped settings:
@@ -3131,7 +3133,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
     // (launch breadcrumb lines included), on every re-entry.
-    if (section == 2) return 2; // 小组件背景 + 播放转动
+    if (section == 2) return 3; // 小组件背景 + 播放转动 + 小组件歌词显示
     // User 2026-12-17: 插件仓库 / 检查更新 below 小组件, above 诊断日志.
     if (section == 3) return 2; // 插件仓库 + 检查更新
     if (section == 4)
@@ -3185,6 +3187,28 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.detailTextLabel.text = mode == 0 ? @"关闭" : mode == 2 ? @"慢速" : @"常规";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 2) {
+            // v2.2 test: 小组件歌词显示 switch, default OFF. On =
+            // widget title line follows the lock-screen lyric line;
+            // off = true song name, exactly as formal.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLyricsSwitchCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"小组件歌词显示";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.text = nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+                sw = [[UISwitch alloc] init];
+                cell.accessoryView = sw;
+            }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(widgetLyricsSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+            sw.on = CodaWidgetLyricsEnabled();
             return cell;
         }
     }
@@ -3786,6 +3810,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // Preview row appears/disappears with the switch at once.
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:4]
                   withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)widgetLyricsSwitchChanged:(UISwitch *)sender {
+    NSUserDefaults *d = CodaWidgetDefaults();
+    [d setBool:sender.isOn forKey:@"widgetLyricsEnabled"];
+    [d synchronize];
+    CWBReloadWidgetTimelines();
 }
 
 - (void)widgetLogSwitchChanged:(UISwitch *)sender {
