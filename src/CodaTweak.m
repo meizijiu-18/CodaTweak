@@ -6828,7 +6828,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.perfDisplayLink) return;
     self.perfTasks = [NSMutableDictionary dictionary];
     self.perfLastFrameTime = 0;
-    self.perfWindowStart = CFAbsoluteTimeGetCurrent();
+    self.perfWindowStart = 0; // CADisplayLink.timestamp clock; set on first tick (mixing CFAbsoluteTime here made the 1s window never elapse, so no PERF line was ever logged)
     self.perfFrames = self.perfHitch25 = self.perfHitch50 = 0;
     self.perfMaxFrameMs = self.perfSumFrameMs = 0;
     gCodaPerfScrollCalls = gCodaPerfScrollTracking = gCodaPerfScrollDecel = 0;
@@ -6864,11 +6864,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         }
     }
     self.perfLastFrameTime = now;
+    if (self.perfWindowStart == 0) { self.perfWindowStart = now; return; }
     if (now - self.perfWindowStart < 1.0) return;
     long scrollCalls = gCodaPerfScrollCalls;
-    // Only log windows where the user actually scrolled or a hitch
-    // happened, so idle seconds stay out of the ring.
-    if (scrollCalls > 0 || self.perfHitch25 > 0) {
+    // Diagnostic build: log EVERY 1s window while the log switch is
+    // on, scroll or not, so a returned log always proves whether the
+    // detector ran and what the scroll setter saw.
+    if (YES) {
         NSMutableString *tasks = [NSMutableString string];
         NSArray<NSString *> *names = [self.perfTasks.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *x, NSString *y) {
             return [self.perfTasks[y][1] compare:self.perfTasks[x][1]];
