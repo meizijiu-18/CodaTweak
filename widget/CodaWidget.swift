@@ -95,7 +95,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   let cur=d?.bool(forKey:"playing") ?? false
   let desired = !cur
   let stamp=t0
-  wlog("TAPLOG intent begin cur=\(cur) desired=\(desired) stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
+  wlog("intent begin cur=\(cur) desired=\(desired) stamp=\(stamp) heartbeatAge=\(String(format:"%.2f",hbAge)) heartbeatState=\(hbState) title=\(d?.string(forKey:"title") ?? "")")
   // bridge26 hybrid: paused + stale heartbeat = app suspended, a
   // command would无人执行 and intent cannot open the app (dead
   // routes bridge24/25). Switch widget to Link form; next tap opens
@@ -117,17 +117,16 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   // fresh tap state over shared defaults. Bridge force-write /
   // verify-revert stamps are newer and take over again.
   if let dir=dir{ try? "\(stamp) \(desired ? 1 : 0)".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8) }
-  wlog("TAPLOG intent tap-state-written desired=\(desired) stamp=\(stamp) elapsed=\(el())")
   d?.set(desired,forKey:"playing"); d?.set(desired,forKey:"desiredPlaying")
   d?.set(stamp,forKey:"commandStamp"); d?.set(stamp,forKey:"stamp")
   d?.synchronize()
   if let dir=dir{
    try? "\(stamp) \(desired ? 1 : 0)".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8)
   }
-  wlog("TAPLOG intent cmd-written stamp=\(stamp) elapsed=\(el())")
+  wlog("intent cmd-written stamp=\(stamp) elapsed=\(el())")
   CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
   WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-  wlog("TAPLOG intent reload-sent stamp=\(stamp) elapsed=\(el())")
+  wlog("intent reload-sent stamp=\(stamp) elapsed=\(el())")
   // bridge23: optimistic form change first. bridge22 waited up to
   // 3.2s for result.txt inside perform(), and the widget form only
   // changed after perform() returned (device: tap got slow). Now
@@ -142,10 +141,10 @@ struct TogglePlayIntent:AudioPlaybackIntent{
    if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
    try? await Task.sleep(nanoseconds:50_000_000)
   }
-  wlog("TAPLOG intent ack-wait acked=\(acked) stamp=\(stamp) elapsed=\(el())")
+  wlog("intent ack-wait acked=\(acked) stamp=\(stamp) elapsed=\(el())")
   if acked{
    d?.set(false,forKey:"tapLink"); d?.synchronize()
-   wlog("TAPLOG intent return-fast stamp=\(stamp) elapsed=\(el())")
+   wlog("intent return-fast stamp=\(stamp) elapsed=\(el())")
    return .result()
   }
   // No ack while playing form shown: app died under a stale playing
@@ -247,7 +246,6 @@ struct Provider:TimelineProvider{
    else{ playing=false; el=base+max(0,tapStamp-stamp) }
   }
   let tapLyricSkip=tapFresh && tapAge<1.5 // optimistic morph first; full 44s lyric timeline rebuilt after (policy 1.8s + bridge tap-lyric-rebuild 3s)
-  wlog("TAPLOG provider-load now=\(date.timeIntervalSince1970) sharedPlaying=\(sharedPlaying) playing=\(playing) stamp=\(stamp) stampAge=\(date.timeIntervalSince1970-stamp) base=\(base) elapsed=\(el) tapStamp=\(tapStamp) tapAge=\(tapAge) tapDesired=\(tapDesired.map{String($0)} ?? "nil") tapFresh=\(tapFresh) tapApplied=\(tapApplied) tapLyricSkip=\(tapLyricSkip) bridgeNewer=\(bridgeNewer) hbAge=\(hbAge0) title=\(d?.string(forKey:"title") ?? "")")
   if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
   if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url),let raw=UIImage(data:data){
@@ -378,12 +376,8 @@ struct Provider:TimelineProvider{
   // Also pre-schedule an end entry at song end (paused, elapsed=duration)
   // so if provider is not woken, widget stops at end instead of spinning
   // empty past the total time; timer text interval already caps there.
-  let now=Date(); wlog("TAPLOG timeline-begin family=\(context.family) now=\(now.timeIntervalSince1970)")
-  func done(_ t:Timeline<Entry>){
-   let sum=t.entries.map{String(format:"%+.2f:%@", $0.date.timeIntervalSince(now), $0.playing ? "play" : "pause")}.joined(separator:",")
-   wlog("TAPLOG timeline-done family=\(context.family) now=\(Date().timeIntervalSince1970) tookMs=\(String(format:"%.1f",(Date().timeIntervalSince1970-now.timeIntervalSince1970)*1000)) entries=[\(sum)]")
-   completion(t)
-  }
+  let now=Date()
+  func done(_ t:Timeline<Entry>){ completion(t) }
   var e=load(now)
   if e.playing,e.showLyrics,let sl=scheduledLyric(e:e),!sl.isEmpty{e.lyric=sl}
   let d=UserDefaults(suiteName:groupID)
@@ -691,14 +685,8 @@ extension Image{
 }
 var lastRenderLog=""
 func logRender(family:WidgetFamily,mode:WidgetRenderingMode,redacted:RedactionReasons,entry:Entry){
- let now=Date().timeIntervalSince1970
- let entryIn=entry.date.timeIntervalSince1970-now
- // TAPLOG: every render of a near-current entry (archived future
- // lyric entries are skipped to keep the log readable); dedup only
- // identical repeats inside the same 100ms bucket.
- if entryIn < -3 || entryIn > 3{ return }
- let key="\(family)|\(entry.playing)|\(String(format:"%.1f",entry.date.timeIntervalSince1970))|\(Int(now*10))"
- if key != lastRenderLog{ lastRenderLog=key; wlog("TAPLOG view-render now=\(now) family=\(family) renderingMode=\(mode) redacted=\(redacted.rawValue) playing=\(entry.playing) cover=\(entry.cover != nil) entryDate=\(entry.date.timeIntervalSince1970) entryIn=\(String(format:"%.3f",entryIn)) elapsed=\(entry.elapsed) title=\(entry.title)") }
+ let key="\(family)|\(mode)|\(redacted.rawValue)|\(entry.playing)|\(entry.cover != nil)"
+ if key != lastRenderLog{ lastRenderLog=key; wlog("view render family=\(family) renderingMode=\(mode) redacted=\(redacted.rawValue) playing=\(entry.playing) cover=\(entry.cover != nil)") }
 }
 struct AdaptiveBG:ViewModifier{var bg:Color
  func body(content:Content)->some View{

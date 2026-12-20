@@ -484,9 +484,9 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
    // this timeline carries the complete 44s of lyric entries.
    if(desiredPlaying && [[[NSUserDefaults alloc] initWithSuiteName:WG()] boolForKey:@"widgetLyricsEnabled"]){
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(3.0*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-     if(cmdStamp!=handledStamp){ blog([NSString stringWithFormat:@"TAPLOG tap-lyric-rebuild skipped newer-tap stamp=%.3f handled=%.3f",cmdStamp,handledStamp]); return; }
-     if(!realPlaying()){ blog([NSString stringWithFormat:@"TAPLOG tap-lyric-rebuild skipped not-playing stamp=%.3f app=%@",cmdStamp,appStateStr()]); return; }
-     blog([NSString stringWithFormat:@"TAPLOG tap-lyric-rebuild stamp=%.3f age=%.2f app=%@ %@",cmdStamp,[NSDate date].timeIntervalSince1970-cmdStamp,appStateStr(),sharedStateStr()]);
+     if(cmdStamp!=handledStamp){ blog([NSString stringWithFormat:@"tap-lyric-rebuild skipped newer-tap stamp=%.3f handled=%.3f",cmdStamp,handledStamp]); return; }
+     if(!realPlaying()){ blog([NSString stringWithFormat:@"tap-lyric-rebuild skipped not-playing stamp=%.3f app=%@",cmdStamp,appStateStr()]); return; }
+     blog([NSString stringWithFormat:@"tap-lyric-rebuild stamp=%.3f age=%.2f app=%@ %@",cmdStamp,[NSDate date].timeIntervalSince1970-cmdStamp,appStateStr(),sharedStateStr()]);
      reloadWNow(@"tap-lyric-rebuild",YES,YES);
     });
    }
@@ -787,7 +787,7 @@ static void qWriteNext(NSDictionary *next,NSString *reason,NSString *detail){
  // v2.2 test: same next track as already published -> keep its
  // cover name instead of clear-then-restore churn, which forced a
  // next-cover reload after every resign-active queue refresh even
- // though nothing changed (TAPLOG: redundant reloads queued ahead
+ // though nothing changed (device log: redundant reloads queued ahead
  // of the tap reload). A different next track still clears it.
  if(!sameNextCover) [d setObject:@"" forKey:@"nextCoverName"];
  [d setObject:trueTitle?:@"" forKey:@"nextForTitle"];
@@ -906,7 +906,7 @@ static void lRefresh(NSString *reason,int attempt){
   if(![d boolForKey:@"widgetLyricsEnabled"]){ blog([NSString stringWithFormat:@"lyric-schedule skip switch-off reason=%@",reason]); return; }
   // v2.2 test: resign-active/foreground re-read the whole schedule
   // and reloaded even when it was already ready for this song;
-  // TAPLOG showed that reload (plus next-cover) queueing ahead of
+  // Device log showed that reload (plus next-cover) queueing ahead of
   // a tap reload. The force-refresh reload itself already rebuilds
   // the timeline from the stored schedule, so skip the re-read.
   // Track change clears ready first, so a new song still fetches.
