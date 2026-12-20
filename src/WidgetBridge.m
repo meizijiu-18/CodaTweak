@@ -78,6 +78,10 @@ static double lastLoggedRate=-999; static NSString *lastLoggedKey=nil;
 static NSString *lastReloadSongKey=nil;
 static NSString *trueTitle=nil; static NSString *trueArtist=nil; static NSString *trueAlbum=nil; static double trueDur=0;
 static NSString *lastRawTitle=nil; static NSString *lastRawArtist=nil;
+static BOOL prevHasArtwork=NO; // v2.2 perf: cover encode gate (below)
+static double coverRecheck1=0, coverRecheck2=0; // post-track-change cover rechecks
+static CGSize lastArtworkBounds={0,0};
+extern void CodaTweakPerfRecord(const char *name, double ms); // CodaTweak.m PERF
 static NSString *lastLyricLogged=nil; static double prevElapsed=-1; static double prevDur=0;
 // v2.2 test: current lock-screen lyric line (Now Playing title while
 // Coda rewrites it), published separately so true-song identity and
@@ -125,7 +129,7 @@ static void reloadW(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
    reloadWNow(pendingReloadReason,prevPlaying,[d boolForKey:@"playing"]);
  });
 }
-static void writeInfo(NSDictionary *info, BOOL forceDesired){
+static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
  if(!info) return;
  NSString *rawTitle=info[MPMediaItemPropertyTitle]?:@""; NSString *artist=info[MPMediaItemPropertyArtist]?:@"";
  NSString *album=info[MPMediaItemPropertyAlbumTitle]?:@"";
@@ -146,9 +150,12 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  // no artwork yet, title/artist moved). Same duration+album with
  // moved title/artist = lyric line, suppressed.
  MPMediaItemArtwork *art0=info[MPMediaItemPropertyArtwork];
- UIImage *img0=art0?[art0 imageWithSize:CGSizeMake(600,600)]:nil;
- NSData *jpeg0=img0?UIImageJPEGRepresentation(img0,0.85):nil;
- NSString *artHash=jpeg0?fnvHash(jpeg0):@"noart";
+ // v2.2 perf (scroll hitch): do NOT render+JPEG-encode the 600px
+ // cover on every Now Playing write (lyric lines / elapsed polls,
+ // ~2/s on the main thread). Encode is gated below to track
+ // change / artwork appearing / no cover stored yet -- once per
+ // song, not per write. Identity never used the hash, so lyric
+ // suppression and true-song caching are unchanged.
  BOOL hasArtwork = art0 != nil;
  BOOL titleMoved = ![rawTitle isEqualToString:lastRawTitle?:@""];
  BOOL artistMoved = ![artist isEqualToString:lastRawArtist?:@""];
@@ -165,7 +172,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  BOOL elapsedReset = [reason isEqualToString:@"elapsed-reset"] || [reason isEqualToString:@"track-start"];
  NSString *key=[NSString stringWithFormat:@"%@|%@|%@|%.0f",trueTitle?:rawTitle,trueArtist?:artist,trueAlbum?:album,trueDur>0?trueDur:dur];
  if(trackChanged){
-   blog([NSString stringWithFormat:@"track-detect reason=%@ identityChanged=%d elapsedReset=%d app=%@ rawTitle=%@ artist=%@ album=%@ dur=%.3f el=%.2f prevEl=%.2f prevDur=%.3f artHash=%@ rate=%.2f",reason,identityChanged,elapsedReset,appStateStr(),rawTitle,artist,album,dur,el,prevElapsed,prevDur,artHash,rate]);
+   blog([NSString stringWithFormat:@"track-detect reason=%@ identityChanged=%d elapsedReset=%d app=%@ rawTitle=%@ artist=%@ album=%@ dur=%.3f el=%.2f prevEl=%.2f prevDur=%.3f hasArt=%d rate=%.2f",reason,identityChanged,elapsedReset,appStateStr(),rawTitle,artist,album,dur,el,prevElapsed,prevDur,(int)hasArtwork,rate]);
    trueTitle=[rawTitle copy]; trueArtist=[artist copy]; trueAlbum=[album copy];
    if(dur>0) trueDur=dur;
    key=[NSString stringWithFormat:@"%@|%@|%@|%.0f",trueTitle,trueArtist,trueAlbum,trueDur];
@@ -197,6 +204,24 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  [d setBool:playing forKey:@"playing"]; if(playing) [d setBool:NO forKey:@"tapLink"]; [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"stamp"];
  [d setObject:currentLyric?:@"" forKey:@"lyricLine"]; if(lyricChanged) [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"lyricStamp"];
  if(trackChanged) clearNextFields(d); // stale prediction must not pre-schedule the wrong song
+ // A track-change write can still carry the OLD artwork (the new
+ // cover lands ~0.9s later, bridge11 log), so re-encode once at
+ // +1.0s and once at +2.5s after a track change to catch the swap
+ // -- at most 3 encodes per song instead of ~2 per second. A
+ // bounds change also re-encodes immediately.
+ double _nowCover=CFAbsoluteTimeGetCurrent();
+ if(trackChanged){ coverRecheck1=_nowCover+1.0; coverRecheck2=_nowCover+2.5; }
+ BOOL recheckDue=(coverRecheck1>0 && _nowCover>=coverRecheck1) || (coverRecheck2>0 && _nowCover>=coverRecheck2);
+ BOOL boundsMoved=hasArtwork && (fabs(art0.bounds.size.width-lastArtworkBounds.width)>0.5 || fabs(art0.bounds.size.height-lastArtworkBounds.height)>0.5);
+ BOOL needCover=hasArtwork && (trackChanged || !prevHasArtwork || recheckDue || boundsMoved || ![d stringForKey:@"coverName"].length);
+ if(needCover){
+   if(coverRecheck1>0 && _nowCover>=coverRecheck1) coverRecheck1=0;
+   if(coverRecheck2>0 && _nowCover>=coverRecheck2) coverRecheck2=0;
+   lastArtworkBounds=art0.bounds.size;
+ }
+ UIImage *img0=needCover?[art0 imageWithSize:CGSizeMake(600,600)]:nil;
+ NSData *jpeg0=img0?UIImageJPEGRepresentation(img0,0.85):nil;
+ NSString *artHash=jpeg0?fnvHash(jpeg0):@"noart";
  BOOL coverChanged=NO;
  if(jpeg0){
    NSString *name=[NSString stringWithFormat:@"cover-%@.jpg",artHash];
@@ -245,6 +270,18 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  if(trackChanged){ lyricScheduleReady=NO; scheduleQueueRefresh(@"track-change"); scheduleLyricRefresh(@"track-change"); }
  else if(playing!=prevPlaying){ scheduleQueueRefresh(@"state-flip"); if(playing) scheduleLyricRefresh(@"state-flip"); }
  else if(lyricChanged && playing && !lyricScheduleReady) scheduleLyricRefresh(@"lyric-first");
+ // Consume the artwork-appeared transition only when the cover was
+ // actually encoded (or there is none); a failed encode retries on
+ // the next write, as the old every-write encode did. The stale-
+ // suppressed early return above deliberately does not consume it.
+ if(!hasArtwork || jpeg0 || [d stringForKey:@"coverName"].length) prevHasArtwork=hasArtwork;
+}
+// v2.2 PERF: time the bridge half of every Now Playing write too
+// (previously unmeasured; only noteNowPlayingInfoWrite was timed).
+static void writeInfo(NSDictionary *info, BOOL forceDesired){
+ CFAbsoluteTime _pt0=CFAbsoluteTimeGetCurrent();
+ writeInfoInner(info,forceDesired);
+ CodaTweakPerfRecord("bridgeWrite",(CFAbsoluteTimeGetCurrent()-_pt0)*1000.0);
 }
 static BOOL realPlaying(void);
 static int tapToggleCount=0;
