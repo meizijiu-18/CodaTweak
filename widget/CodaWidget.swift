@@ -162,6 +162,36 @@ struct TogglePlayIntent:AudioPlaybackIntent{
  }
 }
 
+
+// v2.3 test: ＜ ＞ beside the time row skip prev/next. Command file
+// carries "stamp prev|next"; bridge calls PlayerService.previous()/next().
+// Buttons sit ABOVE the full-area play/pause button in the ZStack, so
+// their 26pt frames win the tap and the rest still toggles play/pause.
+func performSkip(next:Bool)async{
+ let stamp=Date().timeIntervalSince1970
+ let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)
+ wlog("intent skip begin dir=\(next ? "next" : "prev") stamp=\(stamp)")
+ if let dir=dir{ try? "\(stamp) \(next ? "next" : "prev")".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8) }
+ CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
+ let ackURL=dir?.appendingPathComponent("ack.txt"); var acked=false
+ for _ in 0..<14{
+  if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
+  try? await Task.sleep(nanoseconds:50_000_000)
+ }
+ wlog("intent skip ack-wait acked=\(acked) dir=\(next ? "next" : "prev") stamp=\(stamp)")
+ WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
+}
+struct PrevTrackIntent:AudioPlaybackIntent{
+ static var title:LocalizedStringResource="上一曲"
+ static var isDiscoverable=false
+ func perform()async throws->some IntentResult{ await performSkip(next:false); return .result() }
+}
+struct NextTrackIntent:AudioPlaybackIntent{
+ static var title:LocalizedStringResource="下一曲"
+ static var isDiscoverable=false
+ func perform()async throws->some IntentResult{ await performSkip(next:true); return .result() }
+}
+
 // bridge26: paused-state tap is a system Link to coda-widget://open?play=1.
 // bridge25 device log: openAppWhenRun intent produced NO intent log at
 // all on paused tap (system never ran it), joining continueInForeground
@@ -620,7 +650,7 @@ struct WidgetView:View{
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
         .layoutPriority(1)
-       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped();TimeView(entry:entry,size:13)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)
+       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped();TimeView(entry:entry,size:13).padding(.leading,20)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)
         .blur(radius:playing ? 0 : 6)
         .offset(x:playing ? 0 : -8)
         .opacity(playing ? 1 : 0)
@@ -669,6 +699,15 @@ struct WidgetView:View{
       Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
      }else{
       Link(destination:URL(string:"coda-widget://open?play=1")!){Color.clear.frame(width:w,height:h)}
+     }
+     // v2.3 test: prev/next flank the time row, above the full-area
+     // toggle so only their frames skip; everywhere else play/pause.
+     if playing{
+      let timeY:CGFloat=medium ? h/2+23.5 : h-19.5
+      let prevX:CGFloat=medium ? 14+h*0.92+14+8 : w/2-48
+      let nextX:CGFloat=medium ? 14+h*0.92+14+20+78+10 : w/2+48
+      Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(.gray).frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).position(x:prevX,y:timeY)
+      Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(.gray).frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).position(x:nextX,y:timeY)
      }
     }
    }.frame(width:w,height:h).clipped()

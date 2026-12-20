@@ -439,18 +439,21 @@ extern void CWBSwiftCallVoid(uintptr_t fn,id self);
 // Bool/enum tag in x0, String words in x0/x1 for artistNames).
 __asm__(".text\n.globl _CWBSwiftCallRet2\n.private_extern _CWBSwiftCallRet2\n_CWBSwiftCallRet2:\n stp x20,x30,[sp,#-16]!\n mov x16,x0\n mov x20,x1\n mov x0,#0\n blr x16\n ldp x20,x30,[sp],#16\n ret\n");
 static BOOL realPlaying(void){ NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; double rate=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]; return rate>0.01; }
-static BOOL doToggle(NSString *why){
+static BOOL doPlayerVoid(const char *sym,NSString *why,BOOL countToggle){
  uintptr_t storage=lookupSym("_$s8CodaCore13PlayerServiceC6sharedACvpZ");
- uintptr_t toggle=lookupSym("_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF");
+ uintptr_t toggle=lookupSym(sym);
  uintptr_t meta=lookupSym("_$s8CodaCore13PlayerServiceCMa");
  blog([NSString stringWithFormat:@"toggle why=%@ storage=%p toggle=%p meta=%p real=%d desired=%d",why,(void*)storage,(void*)toggle,(void*)meta,realPlaying(),desiredPlaying]);
  if(!storage||!toggle||!meta||!(inSeg(storage,"__DATA")||inSeg(storage,"__DATA_CONST"))||!inSeg(toggle,"__TEXT")||!inSeg(meta,"__TEXT")){blog(@"toggle resolve-failed");return NO;}
  void *raw=*(void**)storage; if(!raw){blog(@"toggle svc-nil");return NO;}
  typedef void *(*MetaFn)(long); void *expected=((MetaFn)meta)(0); uintptr_t p=(uintptr_t)raw;
  if((p&0xF)||p<0x100000000ULL||!expected||(*(void**)p!=expected&&*(void**)(p+8)!=expected)){blog(@"toggle svc-invalid");return NO;}
- tapToggleCount++;
+ if(countToggle) tapToggleCount++;
  blog([NSString stringWithFormat:@"toggle BEFORE why=%@ real=%d desired=%d app=%@ %@",why,realPlaying(),desiredPlaying,appStateStr(),sharedStateStr()]); CWBSwiftCallVoid(toggle,(__bridge id)raw); blog([NSString stringWithFormat:@"toggle called why=%@ realAfter=%d desired=%d app=%@ %@",why,realPlaying(),desiredPlaying,appStateStr(),sharedStateStr()]); return YES;
 }
+static BOOL doToggle(NSString *why){ return doPlayerVoid("_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF",why,YES); }
+// v2.3 test: widget ＜ ＞ skip via PlayerService.previous()/next()
+static BOOL doSkip(BOOL next){ return doPlayerVoid(next?"_$s8CodaCore13PlayerServiceC4nextyyF":"_$s8CodaCore13PlayerServiceC8previousyyF",next?@"skip-next":@"skip-prev",NO); }
 static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*obj,CFDictionaryRef u){
  // Command comes via a file in the App Group container: cross-process
  // NSUserDefaults reads in the app can be stale (cfprefsd cache), which made
@@ -465,6 +468,25 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
  handledStamp=stamp; persistHandledStamp(); deleteCommandIfUnchanged(txt); // consume once: never replay
  double launchEpoch=launchTime+978307200.0; if(stamp<launchEpoch-1 && ![parts[1] boolValue]){ blog([NSString stringWithFormat:@"cmd PRELAUNCH-DROPPED stamp=%.3f launchEpoch=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,launchEpoch,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // tap queued while app was dead must not pause autoplay on open
  if([NSDate date].timeIntervalSince1970-stamp>10){ blog([NSString stringWithFormat:@"cmd STALE-DROPPED stamp=%.3f age=%.1f desiredInFile=%d real=%d app=%@ %@",stamp,[NSDate date].timeIntervalSince1970-stamp,[parts[1] boolValue],realPlaying(),appStateStr(),sharedStateStr()]); return; } // stale command must not fight autoplay
+ // v2.3 test: "stamp prev|next" skip command; play state preserved,
+ // no desired-state verify/toggle machinery.
+ if([parts[1] isEqualToString:@"prev"]||[parts[1] isEqualToString:@"next"]){
+  BOOL next=[parts[1] isEqualToString:@"next"];
+  desiredPlaying=realPlaying(); lastCommand=CFAbsoluteTimeGetCurrent();
+  double skipStamp=stamp;
+  dispatch_async(dispatch_get_main_queue(),^{
+   blog([NSString stringWithFormat:@"cmd skip dir=%@ stamp=%.3f age=%.2f real=%d app=%@ %@",next?@"next":@"prev",skipStamp,[NSDate date].timeIntervalSince1970-skipStamp,realPlaying(),appStateStr(),sharedStateStr()]);
+   { NSURL *au=groupURL(@"ack.txt"); if(au) [[NSString stringWithFormat:@"%.3f",skipStamp] writeToURL:au atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+   doSkip(next);
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+    desiredPlaying=realPlaying();
+    writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
+    scheduleQueueRefresh(@"skip"); if(realPlaying()) scheduleLyricRefresh(@"skip");
+    lastCommand=0;
+   });
+  });
+  return;
+ }
  desiredPlaying=[parts[1] boolValue]; lastCommand=CFAbsoluteTimeGetCurrent(); tapToggleCount=0;
  lastTapAt=lastCommand; tapNextSnapshot=[nextSnapshotStr() copy]; // v2.2 test: post-tap redundant-reload window
  double cmdStamp=stamp;
