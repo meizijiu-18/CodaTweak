@@ -2948,13 +2948,13 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
     cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)ip.row];
-    NSInteger stored=@[@0,@2,@1][(NSUInteger)ip.row].integerValue;
+    NSInteger stored=(NSInteger[]){0,2,1}[ip.row];
     cell.accessoryType=(CodaWidgetSpinMode()==stored)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
     return cell;
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [t deselectRowAtIndexPath:ip animated:YES];
-    NSUserDefaults *d=CodaWidgetDefaults(); [d setInteger:@[@0,@2,@1][(NSUInteger)ip.row].integerValue forKey:@"widgetSpinMode"]; [d synchronize];
+    NSUserDefaults *d=CodaWidgetDefaults(); [d setInteger:(NSInteger[]){0,2,1}[ip.row] forKey:@"widgetSpinMode"]; [d synchronize];
     CWBReloadWidgetTimelines();
     [t reloadData];
     [self.navigationController popViewControllerAnimated:YES];
