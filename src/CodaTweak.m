@@ -4710,34 +4710,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// OFF. The cache is maintained regardless of the toggle so
 /// flipping OFF mid-song restores the song text at once.
 
-/// v1.37 widget: publish true song data to App Group.
-- (void)publishWidgetInfo:(NSDictionary *)info {
-    static NSTimeInterval lastPublish = 0;
-    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-    if (now - lastPublish < 0.9) return;
-    lastPublish = now;
-    NSString *group = CodaWidgetGroupID();
-    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:group];
-    if (!defaults) { [self diagLog:@"FG widget no-app-group"]; return; }
-    NSString *title = self.cachedSongTitle ?: info[MPMediaItemPropertyTitle];
-    NSString *artist = self.cachedSongArtist ?: info[MPMediaItemPropertyArtist];
-    [defaults setObject:title ?: @"" forKey:@"title"];
-    [defaults setObject:artist ?: @"" forKey:@"artist"];
-    [defaults setDouble:[info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] forKey:@"elapsed"];
-    [defaults setDouble:[info[MPMediaItemPropertyPlaybackDuration] doubleValue] forKey:@"duration"];
-    [defaults setBool:[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue] > 0 forKey:@"playing"];
-    [defaults setDouble:now forKey:@"stamp"];
-    MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
-    if (artwork) {
-        UIImage *image = [artwork imageWithSize:CGSizeMake(500, 500)];
-        NSData *jpeg = UIImageJPEGRepresentation(image, 0.85);
-        NSURL *container = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:group];
-        if (jpeg && container) [jpeg writeToURL:[container URLByAppendingPathComponent:@"cover.jpg"] atomically:YES];
-    }
-    Class centerClass = NSClassFromString(@"WGWidgetCenter");
-    id center = [centerClass performSelector:NSSelectorFromString(@"sharedCenter")];
-    [center performSelector:NSSelectorFromString(@"reloadAllTimelines")];
-}
+/// v2.2 test (scroll hitch fix): the legacy v1.37 publishWidgetInfo
+/// is REMOVED. WidgetBridge.writeInfo is the sole App Group
+/// publisher (title/artist/album/elapsed/duration/playing/stamp/
+/// coverName, lyricLine); the legacy path duplicated those writes
+/// and, every ~0.9s on the main thread, rendered the artwork at
+/// 500px, JPEG-encoded it, atomically rewrote cover.jpg (which the
+/// widget no longer reads -- it loads coverName) and called
+/// reloadAllTimelines. PERF log 2026-12-20 proved the cost:
+/// nowPlayingWrite max 43-48ms once per second, hitch25/hitch50
+/// every second while scrolling, all other tasks ~0. Removing the
+/// duplicate publish changes no widget data, lyric suppression,
+/// true-song cache or lock-screen behaviour (the info dict still
+/// passes through untouched below).
 
 - (void)noteNowPlayingInfoWrite:(NSDictionary *)info {
     if (![info isKindOfClass:[NSDictionary class]] || info.count == 0) {
@@ -4828,7 +4813,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.lastRawInfoTitle = title;
     self.lastRawInfoArtist = artist;
     if (elapsed >= 0) self.lastInfoElapsed = elapsed;
-    [self publishWidgetInfo:info];
+    // No publishWidgetInfo here: WidgetBridge.writeInfo publishes
+    // to the App Group (see removal note above).
 }
 
 /// v1.33 test (lyrics toggle): the ONLY title/artist/album
@@ -14790,6 +14776,21 @@ static void CodaInstallSelectedIndexSwizzle(void) {
             method_exchangeImplementations(orig, replacement);
         }
     });
+}
+
+/// v2.2 test PERF: WidgetBridge (separate TU, same dylib) records
+/// its writeInfo cost through here so the PERF line covers BOTH
+/// Now Playing hooks, not only noteNowPlayingInfoWrite above.
+void CodaTweakPerfRecord(const char *name, double ms) {
+    if (!gCodaPerfEnabled || !name) return;
+    NSString *n = [NSString stringWithUTF8String:name];
+    if ([NSThread isMainThread]) {
+        [[CodaTweakManager sharedManager] perfRecord:n ms:ms];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[CodaTweakManager sharedManager] perfRecord:n ms:ms];
+        });
+    }
 }
 
 /// v1.33 test (lyrics toggle): observe every Now Playing write
