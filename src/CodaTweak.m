@@ -940,6 +940,15 @@ static NSString * const kStyleDefaultsKey = @"settings.bottomBarStyle";
 // v1.26 (thirteenth pass): diagnostic-log on/off switch, persisted
 // separately from the style so the switch survives restarts.
 static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
+// v2.2 perf log build: only active while diagnostic log is ON.
+// Scroll setter counts are written by the UIScrollView swizzle at
+// the bottom of this file; everything else is aggregated by the
+// manager and summarised once per second (PERF lines).
+static volatile BOOL gCodaPerfEnabled = NO;
+static volatile long gCodaPerfScrollCalls = 0;
+static volatile long gCodaPerfScrollTracking = 0;
+static volatile long gCodaPerfScrollDecel = 0;
+static volatile double gCodaPerfScrollMaxMs = 0;
 // v1.33 test (lyrics toggle): Coda 0.1.8 lock-screen lyrics write
 // the current lyric line into MPNowPlayingInfoCenter (title /
 // artist), so the plugin bar followed the lyric. This switch
@@ -2204,6 +2213,16 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // records nothing new; the existing lines stay until the user
 // clears them.
 @property (nonatomic, assign) BOOL diagLogEnabled;
+// v2.2 perf log state (diagnostic ON only)
+@property (nonatomic, strong) CADisplayLink *perfDisplayLink;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *perfTasks;
+@property (nonatomic, assign) CFAbsoluteTime perfLastFrameTime;
+@property (nonatomic, assign) CFAbsoluteTime perfWindowStart;
+@property (nonatomic, assign) long perfFrames;
+@property (nonatomic, assign) long perfHitch25;
+@property (nonatomic, assign) long perfHitch50;
+@property (nonatomic, assign) double perfMaxFrameMs;
+@property (nonatomic, assign) double perfSumFrameMs;
 // v1.33 test (lyrics toggle): 底栏歌词显示, default OFF. The
 // cached* fields hold the true song metadata captured from the
 // track-start Now Playing write (see noteNowPlayingInfoWrite:);
@@ -2756,6 +2775,12 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)noteBarDisplayTitle:(NSString *)title songIdentity:(NSString *)identity;
 // TRACE BUILD (v1.27 trace): start/stop the showNowPlaying sampler
 // and run the report-only symbol scan once. Additive only.
+- (void)perfStart;
+- (void)perfStop;
+- (void)perfRecord:(NSString *)name ms:(double)ms;
+- (void)perfFrameTick:(CADisplayLink *)link;
+- (void)perfDrawnTick:(CADisplayLink *)link;
+- (void)drawnDisplayLinkTick:(CADisplayLink *)link;
 - (void)traceStart;
 - (void)traceStop;
 - (void)traceShowNowPlayingTick;
@@ -3996,7 +4021,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
         strongSelf.installRetryCount++;
-        [strongSelf installIfNeeded];
+        { CFAbsoluteTime _t=CFAbsoluteTimeGetCurrent(); [strongSelf installIfNeeded]; [strongSelf perfRecord:@"installRetry" ms:(CFAbsoluteTimeGetCurrent()-_t)*1000.0]; }
         if (strongSelf.tabBarController || strongSelf.installRetryCount >= 15) {
             [timer invalidate];
             strongSelf.installRetryTimer = nil;
@@ -4352,7 +4377,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
     NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
     [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
-    while (self.diagLogLines.count > 120) [self.diagLogLines removeObjectAtIndex:0];
+    while (self.diagLogLines.count > 400) [self.diagLogLines removeObjectAtIndex:0];
 }
 
 /// Last 40 log lines for the settings-page viewer.
@@ -4386,7 +4411,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
     NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
     [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
-    while (self.diagLogLines.count > 120) [self.diagLogLines removeObjectAtIndex:0];
+    while (self.diagLogLines.count > 400) [self.diagLogLines removeObjectAtIndex:0];
 }
 
 /// Persist what the next direct PlayerService call is about to act
@@ -4429,8 +4454,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     _diagLogEnabled = enabled;
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDiagLogEnabledDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    if (enabled) [self traceStart];
-    else [self traceStop];
+    if (enabled) { [self traceStart]; [self perfStart]; }
+    else { [self traceStop]; [self perfStop]; }
 }
 
 /// v1.33 test (lyrics toggle): persist 底栏歌词显示 and refresh
@@ -6752,10 +6777,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                                 block:^(NSTimer *timer) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
+        CFAbsoluteTime _pt0 = CFAbsoluteTimeGetCurrent();
         [strongSelf refreshSettingsEntryButton];
+        [strongSelf perfRecord:@"settingsEntry" ms:(CFAbsoluteTimeGetCurrent()-_pt0)*1000.0]; _pt0 = CFAbsoluteTimeGetCurrent();
         // v23: keep the two-finger long-press entry attached to
         // the current key window (recovers a window change).
         [strongSelf ensureTwoFingerLongPress];
+        [strongSelf perfRecord:@"twoFinger" ms:(CFAbsoluteTimeGetCurrent()-_pt0)*1000.0]; _pt0 = CFAbsoluteTimeGetCurrent();
         // perf: while a sheet (Settings / Now Playing / plugin
         // settings) covers the bar, the 1s full-tree maintenance
         // only steals main-thread time from scrolling that sheet.
@@ -6763,24 +6791,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // (viewDidAppear + next heartbeat).
         if ([strongSelf modalCoveringBar]) {
             [strongSelf handleOrientationIfChanged];
+            [strongSelf perfRecord:@"heartbeatModal" ms:(CFAbsoluteTimeGetCurrent()-_pt0)*1000.0];
             return;
         }
         // v8 heartbeat: keep .onScrollDown in force while the style
         // is scrollCollapse (the app's re-render can reset it).
-        [strongSelf maintainScrollCollapse];
+        { CFAbsoluteTime _t=CFAbsoluteTimeGetCurrent(); [strongSelf maintainScrollCollapse]; [strongSelf perfRecord:@"maintainScrollCollapse" ms:(CFAbsoluteTimeGetCurrent()-_t)*1000.0]; }
         // v1.26 (eighth pass, diagnostic only): heartbeat log for
         // scroll-collapse (offset + getter + tab bar hidden +
         // frame, plus a bottom-zone dump while scrolling to catch
         // the ghosting). Read-only; the collapse itself is still
         // the native minimise, exactly as in v1.25.
-        [strongSelf diagLogScrollHeartbeat];
+        { CFAbsoluteTime _t=CFAbsoluteTimeGetCurrent(); [strongSelf diagLogScrollHeartbeat]; [strongSelf perfRecord:@"diagScrollHeartbeat" ms:(CFAbsoluteTimeGetCurrent()-_t)*1000.0]; }
         // v10 heartbeat guards: orientation change (rotation),
         // the Safari bar staying in force, and a leaked bar row
         // in a non-Safari style being torn down.
-        [strongSelf handleOrientationIfChanged];
-        [strongSelf removeAllPluginHostsForLandscape:@"heartbeat"];
-        [strongSelf maintainSafariBar];
-        [strongSelf removeLeakedPluginBarIfNeeded];
+        { CFAbsoluteTime _t=CFAbsoluteTimeGetCurrent(); [strongSelf handleOrientationIfChanged]; [strongSelf removeAllPluginHostsForLandscape:@"heartbeat"]; [strongSelf perfRecord:@"orientationHosts" ms:(CFAbsoluteTimeGetCurrent()-_t)*1000.0]; }
+        { CFAbsoluteTime _t=CFAbsoluteTimeGetCurrent(); [strongSelf maintainSafariBar]; [strongSelf perfRecord:@"maintainSafariBar" ms:(CFAbsoluteTimeGetCurrent()-_t)*1000.0]; }
+        { CFAbsoluteTime _t=CFAbsoluteTimeGetCurrent(); [strongSelf removeLeakedPluginBarIfNeeded]; [strongSelf perfRecord:@"removeLeaked" ms:(CFAbsoluteTimeGetCurrent()-_t)*1000.0]; }
     }];
 }
 
@@ -6791,6 +6819,87 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// turned ON (and at install when it is already ON). Main thread
 /// only — diagLog: drops off-thread calls, and the timer must live
 /// on the main run loop; an off-thread call is re-dispatched.
+
+#pragma mark - PERF log (v2.2 diagnostic only)
+
+- (void)perfStart {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ [self perfStart]; }); return; }
+    gCodaPerfEnabled = YES;
+    if (self.perfDisplayLink) return;
+    self.perfTasks = [NSMutableDictionary dictionary];
+    self.perfLastFrameTime = 0;
+    self.perfWindowStart = CFAbsoluteTimeGetCurrent();
+    self.perfFrames = self.perfHitch25 = self.perfHitch50 = 0;
+    self.perfMaxFrameMs = self.perfSumFrameMs = 0;
+    gCodaPerfScrollCalls = gCodaPerfScrollTracking = gCodaPerfScrollDecel = 0;
+    gCodaPerfScrollMaxMs = 0;
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(perfFrameTick:)];
+    [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    self.perfDisplayLink = link;
+    [self diagLog:@"PERF start style=%@ modal=%d", self.currentStyle ?: @"?", (int)[self modalCoveringBar]];
+}
+- (void)perfStop {
+    gCodaPerfEnabled = NO;
+    [self.perfDisplayLink invalidate]; self.perfDisplayLink = nil;
+}
+- (void)perfRecord:(NSString *)name ms:(double)ms {
+    if (!gCodaPerfEnabled || !name) return;
+    if (!self.perfTasks) self.perfTasks = [NSMutableDictionary dictionary];
+    NSMutableArray<NSNumber *> *a = self.perfTasks[name];
+    if (!a) { a = [NSMutableArray arrayWithObjects:@0, @0.0, @0.0, nil]; self.perfTasks[name] = a; }
+    a[0] = @(a[0].longValue + 1);
+    a[1] = @(a[1].doubleValue + ms);
+    if (ms > a[2].doubleValue) a[2] = @(ms);
+}
+- (void)perfFrameTick:(CADisplayLink *)link {
+    if (!gCodaPerfEnabled) return;
+    CFAbsoluteTime now = link.timestamp;
+    if (self.perfLastFrameTime > 0) {
+        double ms = (now - self.perfLastFrameTime) * 1000.0;
+        if (ms > 0 && ms < 1000) {
+            self.perfFrames++; self.perfSumFrameMs += ms;
+            if (ms > self.perfMaxFrameMs) self.perfMaxFrameMs = ms;
+            if (ms > 25) self.perfHitch25++;
+            if (ms > 50) self.perfHitch50++;
+        }
+    }
+    self.perfLastFrameTime = now;
+    if (now - self.perfWindowStart < 1.0) return;
+    long scrollCalls = gCodaPerfScrollCalls;
+    // Only log windows where the user actually scrolled or a hitch
+    // happened, so idle seconds stay out of the ring.
+    if (scrollCalls > 0 || self.perfHitch25 > 0) {
+        NSMutableString *tasks = [NSMutableString string];
+        NSArray<NSString *> *names = [self.perfTasks.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *x, NSString *y) {
+            return [self.perfTasks[y][1] compare:self.perfTasks[x][1]];
+        }];
+        for (NSString *n in names) {
+            NSArray<NSNumber *> *a = self.perfTasks[n];
+            [tasks appendFormat:@" %@ n=%ld tot=%.1f max=%.1f", n, a[0].longValue, a[1].doubleValue, a[2].doubleValue];
+        }
+        [self diagLog:@"PERF frame n=%ld avg=%.1f max=%.1f hitch25=%ld hitch50=%ld scroll calls=%ld track=%ld decel=%ld setOffMax=%.1f style=%@ modal=%d tasks:%@",
+            self.perfFrames,
+            self.perfFrames ? self.perfSumFrameMs / self.perfFrames : 0,
+            self.perfMaxFrameMs, self.perfHitch25, self.perfHitch50,
+            scrollCalls, gCodaPerfScrollTracking, gCodaPerfScrollDecel,
+            gCodaPerfScrollMaxMs, self.currentStyle ?: @"?",
+            (int)[self modalCoveringBar], tasks.length ? tasks : @" none"];
+    }
+    self.perfWindowStart = now;
+    self.perfFrames = self.perfHitch25 = self.perfHitch50 = 0;
+    self.perfMaxFrameMs = self.perfSumFrameMs = 0;
+    gCodaPerfScrollCalls = gCodaPerfScrollTracking = gCodaPerfScrollDecel = 0;
+    gCodaPerfScrollMaxMs = 0;
+    [self.perfTasks removeAllObjects];
+}
+// Timed wrapper for the drawn-bar display link tick.
+- (void)perfDrawnTick:(CADisplayLink *)link {
+    if (!gCodaPerfEnabled) { [self drawnDisplayLinkTick:link]; return; }
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    [self drawnDisplayLinkTick:link];
+    [self perfRecord:@"drawnTick" ms:(CFAbsoluteTimeGetCurrent() - t0) * 1000.0];
+}
+
 - (void)traceStart {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self traceStart]; });
@@ -6804,7 +6913,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                                       block:^(NSTimer *timer) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
-        [strongSelf traceShowNowPlayingTick];
+        { CFAbsoluteTime _t=CFAbsoluteTimeGetCurrent(); [strongSelf traceShowNowPlayingTick]; [strongSelf perfRecord:@"traceTick" ms:(CFAbsoluteTimeGetCurrent()-_t)*1000.0]; }
     }];
 }
 
@@ -8192,8 +8301,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         self.playLoadingPollTimer = nil;
         return;
     }
+    CFAbsoluteTime _t0 = CFAbsoluteTimeGetCurrent();
     [self refreshNowPlaying];
     if (self.drawnActive) [self refreshDrawnNowPlaying];
+    [self perfRecord:@"playLoadingPoll" ms:(CFAbsoluteTimeGetCurrent()-_t0)*1000.0];
 }
 
 /// Shared sync verdict from refreshNowPlaying /
@@ -10825,11 +10936,16 @@ static void collectAccessibleElementsInView(UIView *view,
 
 - (void)startNowPlayingTimer {
     [self stopNowPlayingTimer];
+    __weak typeof(self) weakSelfNP = self;
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                      target:self
-                                                    selector:@selector(refreshNowPlaying)
-                                                    userInfo:nil
-                                                     repeats:YES];
+                                                     repeats:YES
+                                                       block:^(NSTimer *t) {
+        __strong typeof(weakSelfNP) strongSelf = weakSelfNP;
+        if (!strongSelf) { [t invalidate]; return; }
+        CFAbsoluteTime _t0 = CFAbsoluteTimeGetCurrent();
+        [strongSelf refreshNowPlaying];
+        [strongSelf perfRecord:@"nowPlaying1s" ms:(CFAbsoluteTimeGetCurrent()-_t0)*1000.0];
+    }];
     self.nowPlayingTimer = timer;
 }
 
@@ -13162,7 +13278,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (self.drawnDisplayLink) return;
     CADisplayLink *link =
         [CADisplayLink displayLinkWithTarget:self
-                                    selector:@selector(drawnDisplayLinkTick:)];
+                                    selector:@selector(perfDrawnTick:)];
     [link addToRunLoop:[NSRunLoop mainRunLoop]
                forMode:NSRunLoopCommonModes];
     self.drawnDisplayLink = link;
@@ -14526,6 +14642,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // After the exchange, this selector holds the ORIGINAL
     // implementation — this call is NOT recursion at runtime.
     [self codaTweak_viewDidAppear:animated];
+    CFAbsoluteTime _pt0 = CFAbsoluteTimeGetCurrent();
     [[CodaTweakManager sharedManager] refreshSettingsEntryButton];
     // v8: every page appearance also re-asserts scrollCollapse
     // (the new page's render can reset the minimize behaviour).
@@ -14539,6 +14656,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [[CodaTweakManager sharedManager] handleOrientationIfChanged];
     [[CodaTweakManager sharedManager] maintainSafariBar];
     [[CodaTweakManager sharedManager] removeLeakedPluginBarIfNeeded];
+    [[CodaTweakManager sharedManager] perfRecord:@"viewDidAppearPlugin" ms:(CFAbsoluteTimeGetCurrent()-_pt0)*1000.0];
 }
 
 /// v11: viewWillAppear swizzle — the dismissal-transition trigger.
@@ -14683,7 +14801,9 @@ static void CodaInstallSelectedIndexSwizzle(void) {
 
 @implementation MPNowPlayingInfoCenter (CodaTweakLyrics)
 - (void)codaTweak_setNowPlayingInfo:(NSDictionary *)info {
+    CFAbsoluteTime _pt0 = CFAbsoluteTimeGetCurrent();
     [[CodaTweakManager sharedManager] noteNowPlayingInfoWrite:info];
+    [[CodaTweakManager sharedManager] perfRecord:@"nowPlayingWrite" ms:(CFAbsoluteTimeGetCurrent()-_pt0)*1000.0];
     // After the exchange this selector holds the ORIGINAL setter.
     [self codaTweak_setNowPlayingInfo:info];
 }
@@ -14698,6 +14818,33 @@ static void CodaInstallNowPlayingInfoSwizzle(void) {
         if (orig && replacement) {
             method_exchangeImplementations(orig, replacement);
         }
+    });
+}
+
+
+#pragma mark - PERF scroll setter counter (diagnostic only)
+@interface UIScrollView (CodaTweakPerf)
+- (void)codaTweak_setContentOffset:(CGPoint)offset;
+@end
+@implementation UIScrollView (CodaTweakPerf)
+- (void)codaTweak_setContentOffset:(CGPoint)offset {
+    if (!gCodaPerfEnabled) { [self codaTweak_setContentOffset:offset]; return; }
+    CFAbsoluteTime _t0 = CFAbsoluteTimeGetCurrent();
+    [self codaTweak_setContentOffset:offset];
+    double _ms = (CFAbsoluteTimeGetCurrent() - _t0) * 1000.0;
+    gCodaPerfScrollCalls++;
+    if (self.isTracking) gCodaPerfScrollTracking++;
+    if (self.isDecelerating) gCodaPerfScrollDecel++;
+    if (_ms > gCodaPerfScrollMaxMs) gCodaPerfScrollMaxMs = _ms;
+}
+@end
+static void CodaInstallScrollPerfSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UIScrollView class];
+        Method orig = class_getInstanceMethod(cls, @selector(setContentOffset:));
+        Method repl = class_getInstanceMethod(cls, @selector(codaTweak_setContentOffset:));
+        if (orig && repl) method_exchangeImplementations(orig, repl);
     });
 }
 
@@ -14773,10 +14920,11 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             // TRACE BUILD: log modal presentations + tab changes.
             CodaInstallPresentViewControllerSwizzle();
             CodaInstallSelectedIndexSwizzle();
+            CodaInstallScrollPerfSwizzle();
             // TRACE BUILD: start the trace now if the diagnostic
             // log was already ON (it persists across launches);
             // otherwise traceStart runs when the switch is flipped.
-            if (manager.diagLogEnabled) [manager traceStart];
+            if (manager.diagLogEnabled) { [manager traceStart]; [manager perfStart]; }
             [manager startInstallRetryTimer];
             [manager installIfNeeded];
             // Test (autoplay mode): launch entry auto-play

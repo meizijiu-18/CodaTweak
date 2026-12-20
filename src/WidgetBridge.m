@@ -954,6 +954,7 @@ __attribute__((constructor)) static void initBridge(void){
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ blog([NSString stringWithFormat:@"bridge18 bundle=%@ app=%@",[NSBundle mainBundle].bundleIdentifier?:@"?",appStateStr()]); CWBLogWidgetConfigs(); writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); scheduleQueueRefresh(@"launch"); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
+   CFAbsoluteTime _perfT0=CFAbsoluteTimeGetCurrent();
    { NSURL *hu=groupURL(@"heartbeat.txt"); if(hu){ NSString *hb=[NSString stringWithFormat:@"%.3f %@ %d",[NSDate date].timeIntervalSince1970,appStateStr(),realPlaying()]; static dispatch_queue_t hbQ=nil; static dispatch_once_t hbOnce; dispatch_once(&hbOnce,^{ hbQ=dispatch_queue_create("coda.widget.heartbeat",DISPATCH_QUEUE_SERIAL); }); dispatch_async(hbQ,^{ [hb writeToURL:hu atomically:YES encoding:NSUTF8StringEncoding error:nil]; }); } } // perf: atomic file write off main thread
    // v2.1 kill fix: the widget pre-schedules a paused expiry entry
    // 45s out while playing (so a killed host flips it back to the
@@ -969,7 +970,7 @@ __attribute__((constructor)) static void initBridge(void){
    }
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
    // v2.0: log copy/clear moved into plugin settings rows; no overlay buttons.
-   NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info) return;
+   NSDictionary *info=[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo; if(!info){ double _ms=(CFAbsoluteTimeGetCurrent()-_perfT0)*1000.0; if(_ms>3) blog([NSString stringWithFormat:@"PERF bridge1s ms=%.1f noInfo=1",_ms]); return; }
    NSString *key=lastKey?:@""; // identity (no lyric title) judged in writeInfo
    BOOL playing=[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue]>0.01;
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
@@ -988,5 +989,6 @@ __attribute__((constructor)) static void initBridge(void){
        scheduleQueueRefresh(@"near-end"); }
    }
    if(mismatch) writeInfo(info,NO);
+   { double _ms=(CFAbsoluteTimeGetCurrent()-_perfT0)*1000.0; if(_ms>3) blog([NSString stringWithFormat:@"PERF bridge1s ms=%.1f mismatch=%d",_ms,(int)mismatch]); }
  }];
 }
