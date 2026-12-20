@@ -778,11 +778,25 @@ static void lRefresh(NSString *reason,int attempt){
  } @catch(id e){ blog([NSString stringWithFormat:@"lyric-schedule fail exception=%@ reason=%@",e,reason]); }
 }
 static void scheduleLyricRefresh(NSString *reason){
- int gen=++lSchedGen;
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-  if(gen!=lSchedGen) return;
-  lRefresh(reason,0);
- });
+ // v2.2 crash rollback (2026-12-20): owner reports crash on open
+ // with the lyric-schedule pre-read build. The only new host-memory
+ // read on the launch path is lRefresh (PlayerService.lyrics sret
+ // call + element walk + optional destroy); until a crash log
+ // proves which step faults, do not run it. Lyrics switch and
+ // per-line reload fallback stay; stale schedule is cleared once
+ // so the widget cannot use entries from the crashing build.
+ static BOOL cleared=NO;
+ lyricScheduleReady=NO;
+ if(!cleared){
+  cleared=YES;
+  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
+  [d removeObjectForKey:@"lyricSchedule"];
+  [d removeObjectForKey:@"lyricScheduleForTitle"];
+  [d removeObjectForKey:@"lyricScheduleForDuration"];
+  [d removeObjectForKey:@"lyricScheduleStamp"];
+  [d synchronize];
+  blog([NSString stringWithFormat:@"lyric-schedule DISABLED crash-rollback reason=%@",reason]);
+ }
 }
 
 // Copy-log entry inside plugin settings, added by the bridge only.
