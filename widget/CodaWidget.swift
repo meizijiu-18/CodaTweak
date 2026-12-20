@@ -483,7 +483,7 @@ struct Provider:TimelineProvider{
 func fmt(_ s:Double)->String{let v=max(0,Int(s));return String(format:"%d:%02d",v/60,v%60)}
 struct DigitText:View{var text:String
  var body:some View{HStack(spacing:0){ForEach(Array(text.enumerated()),id:\.offset){i,ch in Text(String(ch)).monospacedDigit().id("\(i)-\(ch)").transaction{tx in tx.animation=nil}.contentTransition(.identity)}}}}
-struct TimeView:View{var entry:Entry;var size:CGFloat
+struct TimeView:View{var entry:Entry;var size:CGFloat;var color:Color
  var body:some View{HStack(spacing:0){
   if entry.playing && entry.duration>0{
    // system-driven per-second progress, no timeline entries needed.
@@ -498,8 +498,27 @@ struct TimeView:View{var entry:Entry;var size:CGFloat
   }
   Text(" / ").monospacedDigit()
   DigitText(text:fmt(entry.duration))
- }.font(.system(size:size)).foregroundColor(.gray)}}
+ }.font(.system(size:size)).foregroundColor(color)}}
 
+// v2.3 test fix: ＜ ＞ flank the time in its own row. Colour is the
+// background-following text colour (slightly faded), never fixed
+// light gray (invisible on a light 融色 background). Buttons sit
+// above the full-area toggle layer; only their 24x20 frames skip,
+// everywhere else still play/pause.
+struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing:Bool
+ var body:some View{HStack(spacing:4){
+  if playing{
+   if #available(iOS 17.0,*){
+    Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:24,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
+   }else{Color.clear.frame(width:24,height:20).allowsHitTesting(false)}
+  }else{Color.clear.frame(width:24,height:20).allowsHitTesting(false)}
+  TimeView(entry:entry,size:size,color:color).allowsHitTesting(false)
+  if playing{
+   if #available(iOS 17.0,*){
+    Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:24,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
+   }else{Color.clear.frame(width:24,height:20).allowsHitTesting(false)}
+  }else{Color.clear.frame(width:24,height:20).allowsHitTesting(false)}
+ }}}
 // v2.1 融色: saturation-weighted average of a 24x24 downsample.
 func blendDominant(_ img:UIImage?)->(Double,Double,Double){
  guard let cg=img?.cgImage else{return (0.85,0.55,0.55)}
@@ -606,6 +625,22 @@ struct WidgetView:View{
    let playing=entry.playing
    let medium=family == .systemMedium
    let squareCover=medium && entry.mediumSpinMode==0 && entry.squareCover
+   // v2.3 test fix (owner screenshot): square cover was h*0.92 tall
+   // (top/bottom inset ~0.04h, ~7pt at h=170) against a 14pt left
+   // inset, radius 16 unrelated to the widget corner. Now inset is
+   // 14pt on top/bottom/left alike, cover side h-28 (142pt at
+   // h=170), radius = outer radius - inset (iOS 26+ outer ~28pt
+   // measured on device screenshot -> 14pt; earlier ~22 -> 8pt),
+   // concentric with the widget corner. Text column widens by the
+   // shrink, nothing is squeezed. Round vinyl keeps h*0.92 exactly.
+   let coverInset:CGFloat=14
+   let mediumCover:CGFloat=squareCover ? h-2*coverInset : h*0.92
+   let outerRadius:CGFloat=ProcessInfo.processInfo.operatingSystemVersion.majorVersion>=26 ? 28 : 22
+   let squareRadius:CGFloat=max(0,outerRadius-coverInset)
+   let textAvail=max(80,w-coverInset-mediumCover-14-coverInset)
+   // Time/buttons: same light/dark verdict as title (fg), slightly
+   // faded but readable on light and dark backgrounds alike.
+   let timeColor=fg.opacity(0.8)
    // Paused-layer geometry in the playing state = disc geometry.
    // Small: disc diameter 1.5w centred at y=-0.16w. Medium: disc
    // diameter 0.92h at left, centre x=14+0.46h. The full-cover
@@ -633,9 +668,9 @@ struct WidgetView:View{
       // Clip is a true circle at every intermediate scale.
       Image(uiImage:img).accentedFullColor()
        .frame(width:w+4,height:w+4)
-       .clipShape(RoundedRectangle(cornerRadius:playing ? (squareCover ? 16/((h*0.92)/(w+4)) : (w+4)/2) : 0,style:.continuous))
-       .scaleEffect(playing ? (h*0.92)/(w+4) : 1.0)
-       .offset(x:playing ? (14+h*0.46)-w/2 : 0,y:0)
+       .clipShape(RoundedRectangle(cornerRadius:playing ? (squareCover ? squareRadius/(mediumCover/(w+4)) : (w+4)/2) : 0,style:.continuous))
+       .scaleEffect(playing ? mediumCover/(w+4) : 1.0)
+       .offset(x:playing ? (coverInset+mediumCover/2)-w/2 : 0,y:0)
        .animation(morph,value:playing)
      }else{
       Image(uiImage:img).accentedFullColor().frame(width:w,height:h)
@@ -644,13 +679,29 @@ struct WidgetView:View{
        .offset(x:playing ? discDX : 0,y:playing ? discDY : 0)
        .animation(morph,value:playing)
      }
+    }
+    if #available(iOS 17.0,*){
+     // bridge26 state-separated tap, full area both states (no layout
+     // or animation change): playing -> pause intent in place;
+     // paused -> system Link opens Coda via coda-widget://open?play=1,
+     // bridge auto-plays on the URL callback. Layer sits below the
+     // content so the time-row ＜ ＞ buttons (in the content) win
+     // their own frames; content views are allowsHitTesting(false)
+     // so every other point still reaches this layer.
+     if playing || !entry.tapLink{
+      Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
+     }else{
+      Link(destination:URL(string:"coda-widget://open?play=1")!){Color.clear.frame(width:w,height:h)}
+     }
+    }
+    if let img=entry.cover{
      if medium{
       HStack(spacing:14){
-       Image(uiImage:img).accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(RoundedRectangle(cornerRadius:squareCover ? 16 : (h*0.92)/2,style:.continuous)).modifier(SpinMod(period:entry.mediumSpinMode==0 ? 0 : entry.mediumSpinMode==2 ? 48 : 24))
+       Image(uiImage:img).accentedFullColor().frame(width:mediumCover,height:mediumCover).clipShape(RoundedRectangle(cornerRadius:squareCover ? squareRadius : mediumCover/2,style:.continuous)).modifier(SpinMod(period:entry.mediumSpinMode==0 ? 0 : entry.mediumSpinMode==2 ? 48 : 24))
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-        .layoutPriority(1)
-       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped();TimeView(entry:entry,size:13).padding(.leading,20)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)
+        .layoutPriority(1).allowsHitTesting(false)
+       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:textAvail,centered:false).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:textAvail,alignment:.leading).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:13,color:timeColor,playing:playing)}.frame(width:textAvail,alignment:.leading)
         .blur(radius:playing ? 0 : 6)
         .offset(x:playing ? 0 : -8)
         .opacity(playing ? 1 : 0)
@@ -671,10 +722,10 @@ struct WidgetView:View{
        .modifier(SpinMod(period:entry.spinMode==0 ? 0 : entry.spinMode==2 ? 58 : 29))
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
-       .position(x:w/2,y:-w*0.16)
+       .position(x:w/2,y:-w*0.16).allowsHitTesting(false)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-      VStack(spacing:3){Spacer();ScrollTitle(entry:entry,size:13,weight:.medium,color:fg,avail:w-20,centered:true);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:w-20,alignment:.center).clipped();TimeView(entry:entry,size:12)}.frame(width:w-20).padding(.bottom,12).padding(.horizontal,10)
+      VStack(spacing:3){Spacer();ScrollTitle(entry:entry,size:13,weight:.medium,color:fg,avail:w-20,centered:true).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:w-20,alignment:.center).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.frame(width:w-20).padding(.bottom,12).padding(.horizontal,10)
        .blur(radius:playing ? 0 : 8)
        .offset(y:playing ? 0 : 6)
        .opacity(playing ? 1 : 0)
@@ -685,29 +736,9 @@ struct WidgetView:View{
      // song text/time. Bare note hid the title entirely (iOS 26
      // report: white widget, note only, tap opens Coda).
      if medium{
-      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped();TimeView(entry:entry,size:13)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)}.padding(.horizontal,14).frame(width:w,height:h)
+      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1).allowsHitTesting(false);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:13,color:timeColor,playing:playing)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)}.padding(.horizontal,14).frame(width:w,height:h)
      }else{
-      VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.horizontal,10).frame(width:w,height:h)
-     }
-    }
-    if #available(iOS 17.0,*){
-     // bridge26 state-separated tap, full area both states (no layout
-     // or animation change): playing -> pause intent in place;
-     // paused -> system Link opens Coda via coda-widget://open?play=1,
-     // bridge auto-plays on the URL callback.
-     if playing || !entry.tapLink{
-      Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
-     }else{
-      Link(destination:URL(string:"coda-widget://open?play=1")!){Color.clear.frame(width:w,height:h)}
-     }
-     // v2.3 test: prev/next flank the time row, above the full-area
-     // toggle so only their frames skip; everywhere else play/pause.
-     if playing{
-      let timeY:CGFloat=medium ? h/2+23.5 : h-19.5
-      let prevX:CGFloat=medium ? 14+h*0.92+14+8 : w/2-48
-      let nextX:CGFloat=medium ? 14+h*0.92+14+20+78+10 : w/2+48
-      Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(.gray).frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).position(x:prevX,y:timeY)
-      Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(.gray).frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).position(x:nextX,y:timeY)
+      VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray).allowsHitTesting(false);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.padding(.horizontal,10).frame(width:w,height:h)
      }
     }
    }.frame(width:w,height:h).clipped()
