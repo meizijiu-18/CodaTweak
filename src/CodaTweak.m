@@ -14857,7 +14857,49 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self defaultsDidChange:note]; });
         return;
     }
+    // v2.2 test perf round8: NSUserDefaultsDidChangeNotification
+    // fires for EVERY defaults write, including the widget
+    // bridge publishing playback info into the shared suite
+    // ~2x/sec while playing. Sampled stacks proved each fire
+    // ran applyCurrentStyle -> applySafariStyle -> full-tree
+    // locateAccessory sweeps (~50ms, hitch50 twice a second
+    // while scrolling). Snapshot only the plugin's own
+    // settings (standard defaults + widget suite settings);
+    // unrelated bridge/host writes leave the snapshot
+    // unchanged and return immediately. A real settings
+    // change still applies exactly as before. The suite
+    // defaults object is cached once and read raw (no
+    // registerDefaults per fire), so the check itself stays
+    // cheap. First fire has no snapshot and applies once.
+    static NSDictionary *lastSettingsSnapshot = nil;
+    static NSUserDefaults *widgetSuiteDefaults = nil;
+    if (!widgetSuiteDefaults) {
+        widgetSuiteDefaults =
+            [[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()];
+    }
+    NSUserDefaults *std = [NSUserDefaults standardUserDefaults];
+    NSDictionary *snapshot = @{
+        kStyleDefaultsKey: [std objectForKey:kStyleDefaultsKey] ?: [NSNull null],
+        kDiagLogEnabledDefaultsKey: [std objectForKey:kDiagLogEnabledDefaultsKey] ?: [NSNull null],
+        kBarLyricsEnabledDefaultsKey: [std objectForKey:kBarLyricsEnabledDefaultsKey] ?: [NSNull null],
+        kAutoPlayModeDefaultsKey: [std objectForKey:kAutoPlayModeDefaultsKey] ?: [NSNull null],
+        kAutoPlayOnLaunchDefaultsKey: [std objectForKey:kAutoPlayOnLaunchDefaultsKey] ?: [NSNull null],
+        kExploreTopSearchDefaultsKey: [std objectForKey:kExploreTopSearchDefaultsKey] ?: [NSNull null],
+        @"widgetBackgroundMode": [widgetSuiteDefaults objectForKey:@"widgetBackgroundMode"] ?: [NSNull null],
+        @"widgetSpinMode": [widgetSuiteDefaults objectForKey:@"widgetSpinMode"] ?: [NSNull null],
+        @"widgetLyricsEnabled": [widgetSuiteDefaults objectForKey:@"widgetLyricsEnabled"] ?: [NSNull null],
+        @"widgetLogEnabled": [widgetSuiteDefaults objectForKey:@"widgetLogEnabled"] ?: [NSNull null],
+    };
+    if (lastSettingsSnapshot &&
+        [snapshot isEqualToDictionary:lastSettingsSnapshot]) {
+        [self perfRecord:@"defaultsSkip" ms:0];
+        return;
+    }
+    lastSettingsSnapshot = snapshot;
+    CFAbsoluteTime _pt0 = CFAbsoluteTimeGetCurrent();
     [self applyCurrentStyle];
+    [self perfRecord:@"defaultsApply"
+                  ms:(CFAbsoluteTimeGetCurrent() - _pt0) * 1000.0];
 }
 
 @end
