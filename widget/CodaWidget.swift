@@ -163,7 +163,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=1;var lyric:String="";var showLyrics:Bool=false
+struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=1;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0
  // v2.2 test: lyrics on + playing + a lyric line present -> title
  // line is the lock-screen lyric, subtitle becomes 歌名 · 歌手
  // (same pairing the lock screen shows). Otherwise true song name
@@ -239,6 +239,80 @@ struct Provider:TimelineProvider{
   let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 1 : (d?.integer(forKey:"widgetSpinMode") ?? 1),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false)
  }
+
+ // v2.2 test: whole-song lyric schedule written by the bridge
+ // (lyricSchedule JSON [[time,text],...], trusted only for the
+ // song it was read for). Future lines inside the 45s heartbeat
+ // expiry window are pre-scheduled as timeline entries, so lyrics
+ // advance with no background wake (unchanged bundle ID included);
+ // policy/heartbeat renewals roll the window forward. Long lines
+ // get stepped offset entries so the tail scrolls into view like
+ // the lock screen. Entry count capped (cover archived per entry).
+ func lyricEntries(now:Date,e:Entry,family:WidgetFamily,window:Double)->[Entry]{
+  guard e.playing,e.showLyrics,e.duration>0 else{return []}
+  let d=UserDefaults(suiteName:groupID)
+  guard let json=d?.string(forKey:"lyricSchedule"),!json.isEmpty,
+        let data=json.data(using:.utf8),
+        let raw=(try? JSONSerialization.jsonObject(with:data)) as? [[Any]] else{return []}
+  let forTitle=d?.string(forKey:"lyricScheduleForTitle") ?? ""
+  let forDur=d?.double(forKey:"lyricScheduleForDuration") ?? 0
+  if !forTitle.isEmpty && forTitle != e.title{return []}
+  if forDur>0 && abs(forDur-e.duration)>2{return []}
+  var lines:[(Double,String)]=[]
+  for pair in raw where pair.count>=2{
+   if let t=(pair[0] as? NSNumber)?.doubleValue,let txt=pair[1] as? String,!txt.isEmpty{lines.append((t,txt))}
+  }
+  lines.sort{$0.0<$1.0}
+  guard !lines.isEmpty else{return []}
+  let medium=family == .systemMedium
+  let fontSize:Double=medium ? 17 : 13
+  let avail:Double=medium ? 175 : 138
+  func estWidth(_ txt:String)->Double{
+   var w=0.0
+   for ch in txt.unicodeScalars{ w += ch.value>0x2E7F ? fontSize : fontSize*0.55 }
+   return w
+  }
+  var out:[Entry]=[]
+  for i in lines.indices{
+   let (t,txt)=lines[i]
+   let startIn=t-e.elapsed
+   if startIn<=0.05{continue}
+   if startIn>window{break}
+   let nextT=i+1<lines.count ? lines[i+1].0 : e.duration
+   let lineDur=max(0.5,nextT-t)
+   let en=Entry(date:now.addingTimeInterval(startIn),title:e.title,artist:e.artist,album:e.album,elapsed:t,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:0)
+   out.append(en)
+   // long line: step the offset so the hidden tail scrolls in,
+   // pausing at the start like the lock-screen display
+   if estWidth(txt)>avail && lineDur>2{
+    for (frac,at) in [(0.4,0.35),(0.75,0.6),(1.0,0.85)]{
+     let stepIn=startIn+lineDur*at
+     if stepIn>window{break}
+     out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac))
+    }
+   }
+   if out.count>=28{break}
+  }
+  if !out.isEmpty{wlog("provider lyric-entries count=\(out.count) window=\(window) elapsed=\(e.elapsed) title=\(e.title) family=\(family)")}
+  return out
+ }
+ // current scheduled lyric for the entry being rendered now
+ func scheduledLyric(e:Entry)->String?{
+  guard e.playing,e.showLyrics else{return nil}
+  let d=UserDefaults(suiteName:groupID)
+  guard let json=d?.string(forKey:"lyricSchedule"),!json.isEmpty,
+        let data=json.data(using:.utf8),
+        let raw=(try? JSONSerialization.jsonObject(with:data)) as? [[Any]] else{return nil}
+  let forTitle=d?.string(forKey:"lyricScheduleForTitle") ?? ""
+  if !forTitle.isEmpty && forTitle != e.title{return nil}
+  var cur:String?=nil
+  for pair in raw where pair.count>=2{
+   if let t=(pair[0] as? NSNumber)?.doubleValue,let txt=pair[1] as? String{
+    if t<=e.elapsed+0.05{cur=txt}else{break}
+   }
+  }
+  return cur
+ }
  func placeholder(in context:Context)->Entry{wlog("provider placeholder family=\(context.family)"); return Entry(date:Date(),title:"Coda",artist:"",album:"",elapsed:0,duration:0,playing:false,cover:nil,tapLink:false,bgMode:3,spinMode:1)}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
@@ -249,7 +323,8 @@ struct Provider:TimelineProvider{
   // Also pre-schedule an end entry at song end (paused, elapsed=duration)
   // so if provider is not woken, widget stops at end instead of spinning
   // empty past the total time; timer text interval already caps there.
-  let now=Date(); let e=load(now)
+  let now=Date(); var e=load(now)
+  if e.playing,e.showLyrics,let sl=scheduledLyric(e:e),!sl.isEmpty{e.lyric=sl}
   let d=UserDefaults(suiteName:groupID)
   // v2.1 kill fix: while playing, pre-schedule a paused full-cover
   // entry expiryIn seconds out. If the host is killed, its 1s
@@ -273,25 +348,25 @@ struct Provider:TimelineProvider{
      let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
      let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
      wlog("provider timeline entries=4 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     completion(Timeline(entries:[e,expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+     completion(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:expiryIn-1)+[expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
     }else{
      let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
      wlog("provider timeline entries=3 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     completion(Timeline(entries:[e,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+     completion(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(endIn,expiryIn)-1)+[next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
     }
     return
    }
    if endIn>expiryIn{
     let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) next=none family=\(context.family)")
-    completion(Timeline(entries:[e,expiry],policy:.after(now.addingTimeInterval(renewIn))))
+    completion(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:expiryIn-1)+[expiry],policy:.after(now.addingTimeInterval(renewIn))))
    }else{
     // Song ends before the expiry point: paused-at-end entry as
     // before (tapLink=false; policy wake at end+2 re-renders with
     // the real state, stale-heartbeat load() covers a killed host).
     let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics)
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
-    completion(Timeline(entries:[e,endEntry],policy:.after(now.addingTimeInterval(renewIn))))
+    completion(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:endIn-0.5)+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
    }
   }else if e.playing{
    let renewIn=22.5
@@ -348,6 +423,30 @@ func blendDominant(_ img:UIImage?)->(Double,Double,Double){
  }
  if ws<=0{return (0.85,0.55,0.55)}
  return (r/ws,g/ws,b/ws)
+}
+
+// v2.2 test: long lyric line scrolls like the lock screen. The
+// provider pre-schedules offset steps; here the text is laid out
+// at full width, clipped to the available width and shifted left
+// by lyricOffset of the overflow. Short lines render as before.
+struct ScrollTitle:View{
+ var entry:Entry;var size:CGFloat;var weight:Font.Weight;var color:Color;var avail:CGFloat;var centered:Bool
+ var body:some View{
+  let text=entry.displayTitle
+  let font=UIFont.systemFont(ofSize:size,weight:weight == .semibold ? .semibold : .medium)
+  let tw=(text as NSString).size(withAttributes:[.font:font]).width
+  if entry.lyricActive && tw>avail{
+   Text(text).font(.system(size:size,weight:weight)).foregroundColor(color).lineLimit(1)
+    .fixedSize(horizontal:true,vertical:false)
+    .frame(width:avail,alignment:.leading)
+    .offset(x:-(tw-avail)*entry.lyricOffset)
+    .clipped()
+  }else{
+   Text(text).font(.system(size:size,weight:weight)).foregroundColor(color)
+    .lineLimit(centered ? 1 : 2)
+    .multilineTextAlignment(centered ? .center : .leading)
+  }
+ }
 }
 struct WidgetView:View{
  var entry:Entry
@@ -445,7 +544,7 @@ struct WidgetView:View{
        Image(uiImage:img).accentedFullColor().frame(width:h*0.92,height:h*0.92).clipShape(Circle()).modifier(SpinMod(period:entry.spinMode==0 ? 0 : entry.spinMode==2 ? 48 : 24))
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-       VStack(alignment:.leading,spacing:5){Text(entry.displayTitle).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:13)}
+       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:13)}
         .blur(radius:playing ? 0 : 6)
         .offset(x:playing ? 0 : -8)
         .opacity(playing ? 1 : 0)
@@ -470,7 +569,7 @@ struct WidgetView:View{
        .position(x:w/2,y:-w*0.16)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-      VStack(spacing:3){Spacer();Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
+      VStack(spacing:3){Spacer();ScrollTitle(entry:entry,size:13,weight:.medium,color:fg,avail:w-20,centered:true);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.bottom,12).padding(.horizontal,10)
        .blur(radius:playing ? 0 : 8)
        .offset(y:playing ? 0 : 6)
        .opacity(playing ? 1 : 0)
@@ -481,7 +580,7 @@ struct WidgetView:View{
      // song text/time. Bare note hid the title entirely (iOS 26
      // report: white widget, note only, tap opens Coda).
      if medium{
-      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92);VStack(alignment:.leading,spacing:5){Text(entry.displayTitle).font(.system(size:17,weight:.semibold)).foregroundColor(fg).lineLimit(2);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:13)};Spacer()}.padding(.horizontal,14).frame(width:w,height:h)
+      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:13)};Spacer()}.padding(.horizontal,14).frame(width:w,height:h)
      }else{
       VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.horizontal,10).frame(width:w,height:h)
      }
