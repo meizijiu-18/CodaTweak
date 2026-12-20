@@ -2937,17 +2937,26 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
 }
 @end
 
+@interface CodaWidgetSpinSubtitleCell : UITableViewCell
+@end
+@implementation CodaWidgetSpinSubtitleCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier { return [super initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:reuseIdentifier]; }
+@end
+
 @interface CodaWidgetSpinViewController : UITableViewController
 @end
 @implementation CodaWidgetSpinViewController
 - (instancetype)init { self=[super initWithStyle:UITableViewStyleInsetGrouped]; if(!self) return nil; self.title=@"播放转动"; return self; }
-- (void)viewDidLoad { [super viewDidLoad]; [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetSpinOptionCell"]; self.tableView.rowHeight=54; }
+- (void)viewDidLoad { [super viewDidLoad]; [self.tableView registerClass:[CodaWidgetSpinSubtitleCell class] forCellReuseIdentifier:@"CodaWidgetSpinOptionCell"]; self.tableView.rowHeight=54; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 1; }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return 3; }
-- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)sec { return @"小组件帧率限制可能看起来有掉帧感"; }
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip { return ip.row==2 ? 72 : 54; }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
     cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)ip.row];
+    cell.detailTextLabel.text=(ip.row==2)?@"小组件帧率限制可能看起来有掉帧感":nil;
+    cell.detailTextLabel.font=[UIFont systemFontOfSize:13];
+    cell.detailTextLabel.textColor=[UIColor secondaryLabelColor];
     NSInteger stored=(NSInteger[]){0,2,1}[ip.row];
     cell.accessoryType=(CodaWidgetSpinMode()==stored)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
     return cell;
