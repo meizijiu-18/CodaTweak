@@ -813,7 +813,24 @@ struct WidgetView:View{
       // it ends at the cover's right edge 14+coverW (prev skip box
       // starts 3pt further right). Paused is unchanged: full-area
       // direct play, or Link open?play=1 when the host is gone.
-      Link(destination:URL(string:"coda-widget://open")!){Color.clear.frame(width:medium ? 14+mediumCover : w,height:medium ? h : w*0.399017)}.frame(width:w,height:h,alignment:medium ? .leading : .top)
+      // Owner device report: the small open-app region behaved as
+      // the disc semicircle, not the rectangle -- the arch segment
+      // below the intersection line (disc arc down to y=0.59w at
+      // centre) also opened Coda instead of toggling. The disc
+      // image sits above the full-area toggle layer, so taps on
+      // the disc shape never reached it. Fix in two parts, both
+      // above the content: (1) the Link label is an explicit
+      // rectangle shape (near-invisible fill + contentShape), not
+      // Color.clear, so its hit region is the full-width rectangle
+      // above the line; (2) a toggle button strip covering the
+      // arch band from the line down to y=0.62w, above the disc
+      // image, so the black arch area play/pauses. The strip ends
+      // above the title/time rows, so skip frames keep priority
+      // and text-area taps keep reaching the toggle layer below.
+      if !medium{
+       Button(intent:TogglePlayIntent()){Rectangle().fill(Color.black.opacity(0.001)).frame(width:w,height:w*0.221).contentShape(Rectangle())}.buttonStyle(.plain).frame(width:w,height:h,alignment:.top).offset(y:w*0.399017)
+      }
+      Link(destination:URL(string:"coda-widget://open")!){Rectangle().fill(Color.black.opacity(0.001)).frame(width:medium ? 14+mediumCover : w,height:medium ? h : w*0.399017).contentShape(Rectangle())}.frame(width:w,height:h,alignment:medium ? .leading : .top)
      }
     }
    }.frame(width:w,height:h).clipped()
