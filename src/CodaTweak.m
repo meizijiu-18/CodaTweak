@@ -915,6 +915,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
+#import <mach/mach.h>
 
 // NOTE: setTabBarHidden:animated: / isTabBarHidden are iOS 26 APIs, so they
 // must NOT be referenced at compile time (this dylib is built against an
@@ -949,6 +950,62 @@ static volatile long gCodaPerfScrollCalls = 0;
 static volatile long gCodaPerfScrollTracking = 0;
 static volatile long gCodaPerfScrollDecel = 0;
 static volatile double gCodaPerfScrollMaxMs = 0;
+// v2.2 perf round5 (diagnostic ON only, log-only): plugin tasks all
+// read ~0 yet hitch50 persists 1-2/s, so separate WHERE the frame
+// time goes: main-runloop busy (sources/timers/layout on main
+// thread) vs waiting (render/GPU/system), main-thread CPU per
+// window, per-hitch breadcrumbs (last plugin task / last scroll
+// setter), and untimed plugin paths (hitTest/layout/diagLog).
+// All counters are plain statics; nothing here changes behaviour.
+static volatile double gCodaPerfLastScrollAt = 0;   // CACurrentMediaTime
+static volatile long gCodaPerfLastScrollState = 0;  // 1=tracking 2=decel
+static char gCodaPerfLastTask[40] = "";
+static volatile double gCodaPerfLastTaskMs = 0;
+static volatile double gCodaPerfLastTaskEndAt = 0;  // CACurrentMediaTime
+static volatile long gCodaPerfHitN = 0;
+static volatile double gCodaPerfHitTotMs = 0, gCodaPerfHitMaxMs = 0;
+static volatile long gCodaPerfLayoutN = 0;
+static volatile double gCodaPerfLayoutTotMs = 0, gCodaPerfLayoutMaxMs = 0;
+static volatile long gCodaPerfDiagN = 0;
+static volatile double gCodaPerfDiagTotMs = 0, gCodaPerfDiagMaxMs = 0;
+static CFRunLoopObserverRef gCodaPerfRunLoopObserver = NULL;
+static volatile double gCodaPerfRLBusyStart = 0, gCodaPerfRLWaitStart = 0;
+static volatile double gCodaPerfRLBusyTotMs = 0, gCodaPerfRLBusyMaxMs = 0;
+static volatile double gCodaPerfRLWaitTotMs = 0, gCodaPerfRLWaitMaxMs = 0;
+static volatile long gCodaPerfRLPasses = 0, gCodaPerfRLBusyLong25 = 0;
+static volatile double gCodaPerfRLLastBusyMs = 0, gCodaPerfRLLastWaitMs = 0;
+static void CodaPerfRunLoopObserver(CFRunLoopObserverRef observer,
+                                    CFRunLoopActivity activity, void *info) {
+    if (!gCodaPerfEnabled) return;
+    double now = CACurrentMediaTime();
+    if (activity == kCFRunLoopAfterWaiting) {
+        if (gCodaPerfRLWaitStart > 0) {
+            double ms = (now - gCodaPerfRLWaitStart) * 1000.0;
+            gCodaPerfRLWaitTotMs += ms; gCodaPerfRLLastWaitMs = ms;
+            if (ms > gCodaPerfRLWaitMaxMs) gCodaPerfRLWaitMaxMs = ms;
+            gCodaPerfRLWaitStart = 0;
+        }
+        gCodaPerfRLBusyStart = now;
+    } else if (activity == kCFRunLoopBeforeWaiting) {
+        if (gCodaPerfRLBusyStart > 0) {
+            double ms = (now - gCodaPerfRLBusyStart) * 1000.0;
+            gCodaPerfRLBusyTotMs += ms; gCodaPerfRLLastBusyMs = ms;
+            if (ms > gCodaPerfRLBusyMaxMs) gCodaPerfRLBusyMaxMs = ms;
+            if (ms > 25) gCodaPerfRLBusyLong25++;
+            gCodaPerfRLPasses++;
+            gCodaPerfRLBusyStart = 0;
+        }
+        gCodaPerfRLWaitStart = now;
+    }
+}
+static double CodaPerfMainThreadCpuMs(void) {
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(mach_thread_self(), THREAD_BASIC_INFO,
+                    (thread_info_t)&info, &count) != KERN_SUCCESS) return -1;
+    return (info.user_time.seconds + info.system_time.seconds) * 1000.0
+         + (info.user_time.microseconds + info.system_time.microseconds) / 1000.0;
+}
 // v1.33 test (lyrics toggle): Coda 0.1.8 lock-screen lyrics write
 // the current lyric line into MPNowPlayingInfoCenter (title /
 // artist), so the plugin bar followed the lyric. This switch
@@ -1951,7 +2008,16 @@ static NSString *CodaShortClassName(Class cls) {
 @implementation CodaPassthroughView
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (!gCodaPerfEnabled) {
+        UIView *hit = [super hitTest:point withEvent:event];
+        if (hit == self) return nil;
+        return hit;
+    }
+    double _t0 = CACurrentMediaTime();
     UIView *hit = [super hitTest:point withEvent:event];
+    double _ms = (CACurrentMediaTime() - _t0) * 1000.0;
+    gCodaPerfHitN++; gCodaPerfHitTotMs += _ms;
+    if (_ms > gCodaPerfHitMaxMs) gCodaPerfHitMaxMs = _ms;
     if (hit == self) return nil;
     return hit;
 }
@@ -2048,6 +2114,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 }
 
 - (void)layoutSubviews {
+    if (gCodaPerfEnabled) gCodaPerfLayoutN++;
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width;
     if (w > 0 && fabs(w - _availableWidth) > 0.5) {
@@ -2149,7 +2216,13 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 /// play-pause exclusion + the graphics-view locate); nil means
 /// no forwarding and the normal hit stands.
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    double _pt0 = gCodaPerfEnabled ? CACurrentMediaTime() : 0;
     UIView *hit = [super hitTest:point withEvent:event];
+    if (_pt0 > 0) {
+        double _ms = (CACurrentMediaTime() - _pt0) * 1000.0;
+        gCodaPerfHitN++; gCodaPerfHitTotMs += _ms;
+        if (_ms > gCodaPerfHitMaxMs) gCodaPerfHitMaxMs = _ms;
+    }
     if (!hit) return nil;
     if (self.passthroughHandler) {
         UIView *forwarded = self.passthroughHandler(hit, point);
@@ -2159,6 +2232,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 }
 
 - (void)layoutSubviews {
+    if (gCodaPerfEnabled) gCodaPerfLayoutN++;
     [super layoutSubviews];
     UIWindow *window = self.window;
     if (!window || !self.barRowBottomConstraint) return;
@@ -2223,6 +2297,9 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) long perfHitch50;
 @property (nonatomic, assign) double perfMaxFrameMs;
 @property (nonatomic, assign) double perfSumFrameMs;
+@property (nonatomic, strong) NSMutableArray<NSString *> *perfHitches;
+@property (nonatomic, assign) double perfCpuStartMs;
+@property (nonatomic, assign) double perfPrevTargetTime;
 // v1.33 test (lyrics toggle): 底栏歌词显示, default OFF. The
 // cached* fields hold the true song metadata captured from the
 // track-start Now Playing write (see noteNowPlayingInfoWrite:);
@@ -4366,6 +4443,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// dispatched, so logging can never change scheduling.
 - (void)diagLog:(NSString *)format, ... {
     if (![NSThread isMainThread]) return;
+    double _perfT0 = gCodaPerfEnabled ? CACurrentMediaTime() : 0;
     // v1.26 (thirteenth pass): the settings-page switch. Off means
     // no new lines; existing lines stay until the user clears them.
     if (!self.diagLogEnabled) return;
@@ -4378,6 +4456,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
     [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
     while (self.diagLogLines.count > 400) [self.diagLogLines removeObjectAtIndex:0];
+    if (_perfT0 > 0) {
+        double _ms = (CACurrentMediaTime() - _perfT0) * 1000.0;
+        gCodaPerfDiagN++; gCodaPerfDiagTotMs += _ms;
+        if (_ms > gCodaPerfDiagMaxMs) gCodaPerfDiagMaxMs = _ms;
+    }
 }
 
 /// Last 40 log lines for the settings-page viewer.
@@ -6819,6 +6902,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.perfMaxFrameMs = self.perfSumFrameMs = 0;
     gCodaPerfScrollCalls = gCodaPerfScrollTracking = gCodaPerfScrollDecel = 0;
     gCodaPerfScrollMaxMs = 0;
+    self.perfHitches = [NSMutableArray array];
+    self.perfCpuStartMs = CodaPerfMainThreadCpuMs();
+    self.perfPrevTargetTime = 0;
+    gCodaPerfHitN = gCodaPerfLayoutN = gCodaPerfDiagN = 0;
+    gCodaPerfHitTotMs = gCodaPerfHitMaxMs = 0;
+    gCodaPerfLayoutTotMs = gCodaPerfLayoutMaxMs = 0;
+    gCodaPerfDiagTotMs = gCodaPerfDiagMaxMs = 0;
+    gCodaPerfRLBusyTotMs = gCodaPerfRLBusyMaxMs = 0;
+    gCodaPerfRLWaitTotMs = gCodaPerfRLWaitMaxMs = 0;
+    gCodaPerfRLPasses = gCodaPerfRLBusyLong25 = 0;
+    gCodaPerfRLBusyStart = gCodaPerfRLWaitStart = 0;
+    if (!gCodaPerfRunLoopObserver) {
+        gCodaPerfRunLoopObserver = CFRunLoopObserverCreate(
+            NULL, kCFRunLoopAfterWaiting | kCFRunLoopBeforeWaiting,
+            true, 0, CodaPerfRunLoopObserver, NULL);
+        CFRunLoopAddObserver(CFRunLoopGetMain(),
+                             gCodaPerfRunLoopObserver,
+                             kCFRunLoopCommonModes);
+    }
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(perfFrameTick:)];
     [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     self.perfDisplayLink = link;
@@ -6826,6 +6928,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 - (void)perfStop {
     gCodaPerfEnabled = NO;
+    if (gCodaPerfRunLoopObserver) {
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(),
+                                gCodaPerfRunLoopObserver,
+                                kCFRunLoopCommonModes);
+        CFRelease(gCodaPerfRunLoopObserver);
+        gCodaPerfRunLoopObserver = NULL;
+    }
     [self.perfDisplayLink invalidate]; self.perfDisplayLink = nil;
 }
 - (void)perfRecord:(NSString *)name ms:(double)ms {
@@ -6833,6 +6942,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.perfTasks) self.perfTasks = [NSMutableDictionary dictionary];
     NSMutableArray<NSNumber *> *a = self.perfTasks[name];
     if (!a) { a = [NSMutableArray arrayWithObjects:@0, @0.0, @0.0, nil]; self.perfTasks[name] = a; }
+    strncpy(gCodaPerfLastTask, name.UTF8String ?: "?",
+            sizeof(gCodaPerfLastTask) - 1);
+    gCodaPerfLastTaskMs = ms;
+    gCodaPerfLastTaskEndAt = CACurrentMediaTime();
     a[0] = @(a[0].longValue + 1);
     a[1] = @(a[1].doubleValue + ms);
     if (ms > a[2].doubleValue) a[2] = @(ms);
@@ -6845,7 +6958,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (ms > 0 && ms < 1000) {
             self.perfFrames++; self.perfSumFrameMs += ms;
             if (ms > self.perfMaxFrameMs) self.perfMaxFrameMs = ms;
-            if (ms > 25) self.perfHitch25++;
+            if (ms > 25) {
+                self.perfHitch25++;
+                if (self.perfHitches.count < 8) {
+                    double scrollAgo = gCodaPerfLastScrollAt > 0
+                        ? (now - gCodaPerfLastScrollAt) * 1000.0 : -1;
+                    double taskAgo = gCodaPerfLastTaskEndAt > 0
+                        ? (now - gCodaPerfLastTaskEndAt) * 1000.0 : -1;
+                    [self.perfHitches addObject:[NSString stringWithFormat:
+                        @"[+%.0fms frame=%.0f scrollAgo=%.0f st=%ld last=%s/%.1fms@-%.0f rlBusy=%.0f rlWait=%.0f]",
+                        (now - self.perfWindowStart) * 1000.0, ms,
+                        scrollAgo, gCodaPerfLastScrollState,
+                        gCodaPerfLastTask, gCodaPerfLastTaskMs, taskAgo,
+                        gCodaPerfRLLastBusyMs, gCodaPerfRLLastWaitMs]];
+                }
+            }
             if (ms > 50) self.perfHitch50++;
         }
     }
@@ -6865,19 +6992,37 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             NSArray<NSNumber *> *a = self.perfTasks[n];
             [tasks appendFormat:@" %@ n=%ld tot=%.1f max=%.1f", n, a[0].longValue, a[1].doubleValue, a[2].doubleValue];
         }
-        [self diagLog:@"PERF frame n=%ld avg=%.1f max=%.1f hitch25=%ld hitch50=%ld scroll calls=%ld track=%ld decel=%ld setOffMax=%.1f style=%@ modal=%d tasks:%@",
+        double cpuMs = CodaPerfMainThreadCpuMs() - self.perfCpuStartMs;
+        [self diagLog:@"PERF frame n=%ld avg=%.1f max=%.1f hitch25=%ld hitch50=%ld dur=%.1f cpu=%.0f rl passes=%ld busyTot=%.0f busyMax=%.0f busyLong25=%ld waitTot=%.0f waitMax=%.0f hit n=%ld tot=%.1f max=%.1f layout n=%ld diag n=%ld tot=%.1f max=%.1f scroll calls=%ld track=%ld decel=%ld setOffMax=%.1f style=%@ modal=%d hitches:%@ tasks:%@",
             self.perfFrames,
             self.perfFrames ? self.perfSumFrameMs / self.perfFrames : 0,
             self.perfMaxFrameMs, self.perfHitch25, self.perfHitch50,
+            link.duration * 1000.0, cpuMs,
+            gCodaPerfRLPasses, gCodaPerfRLBusyTotMs, gCodaPerfRLBusyMaxMs,
+            gCodaPerfRLBusyLong25, gCodaPerfRLWaitTotMs, gCodaPerfRLWaitMaxMs,
+            gCodaPerfHitN, gCodaPerfHitTotMs, gCodaPerfHitMaxMs,
+            gCodaPerfLayoutN,
+            gCodaPerfDiagN, gCodaPerfDiagTotMs, gCodaPerfDiagMaxMs,
             scrollCalls, gCodaPerfScrollTracking, gCodaPerfScrollDecel,
             gCodaPerfScrollMaxMs, self.currentStyle ?: @"?",
-            (int)[self modalCoveringBar], tasks.length ? tasks : @" none"];
+            (int)[self modalCoveringBar],
+            self.perfHitches.count
+                ? [self.perfHitches componentsJoinedByString:@" "] : @"none",
+            tasks.length ? tasks : @" none"];
+        self.perfCpuStartMs = CodaPerfMainThreadCpuMs();
     }
     self.perfWindowStart = now;
     self.perfFrames = self.perfHitch25 = self.perfHitch50 = 0;
     self.perfMaxFrameMs = self.perfSumFrameMs = 0;
     gCodaPerfScrollCalls = gCodaPerfScrollTracking = gCodaPerfScrollDecel = 0;
     gCodaPerfScrollMaxMs = 0;
+    [self.perfHitches removeAllObjects];
+    gCodaPerfHitN = gCodaPerfLayoutN = gCodaPerfDiagN = 0;
+    gCodaPerfHitTotMs = gCodaPerfHitMaxMs = 0;
+    gCodaPerfDiagTotMs = gCodaPerfDiagMaxMs = 0;
+    gCodaPerfRLBusyTotMs = gCodaPerfRLBusyMaxMs = 0;
+    gCodaPerfRLWaitTotMs = gCodaPerfRLWaitMaxMs = 0;
+    gCodaPerfRLPasses = gCodaPerfRLBusyLong25 = 0;
     [self.perfTasks removeAllObjects];
 }
 // Timed wrapper for the drawn-bar display link tick.
@@ -14838,6 +14983,9 @@ static void CodaInstallNowPlayingInfoSwizzle(void) {
     gCodaPerfScrollCalls++;
     if (self.isTracking) gCodaPerfScrollTracking++;
     if (self.isDecelerating) gCodaPerfScrollDecel++;
+    gCodaPerfLastScrollAt = CACurrentMediaTime();
+    gCodaPerfLastScrollState = (self.isTracking ? 1 : 0)
+                             | (self.isDecelerating ? 2 : 0);
     if (_ms > gCodaPerfScrollMaxMs) gCodaPerfScrollMaxMs = _ms;
 }
 @end
