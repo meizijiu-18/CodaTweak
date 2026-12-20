@@ -748,17 +748,22 @@ static void lRefresh(NSString *reason,int attempt){
     }
    } else blog([NSString stringWithFormat:@"lyric-schedule lines count=%lld unreasonable",count]);
   }
-  // destroy the +1 optional copy (VWT destroy at meta-8, first fn);
+  // destroy the +1 optional copy. VWT (at meta-8) layout:
+  // [0]=initializeBufferWithCopyOfBuffer(dest,src,meta),
+  // [1]=destroy(value,meta), [2]=initializeWithCopy, ... size at +64.
   // nil optional = lines buffer nil (extra inhabitant), nothing owned.
   if(linesBuf){
-   // VWT destroy signature is destroy(value, metadata). The first
-   // build called it with value only, so the host destroy read a
-   // nil metadata register and crashed on open (2026-12-20 .ips:
-   // EXC_BAD_ACCESS at 0, lRefresh -> host wCP). Pass meta, and
-   // only call through pointers that look like real code/data.
+   // Two crashes proved the slot: build 1 called slot [0] with
+   // (buf) only and build 2 with (buf,meta) -- both ran
+   // initializeBufferWithCopyOfBuffer treating meta as the source
+   // struct, retaining its first word (metadata kind 0x200) as the
+   // lines buffer: swift_retain(0x200) EXC_BAD_ACCESS in lRefresh
+   // (2026-12-20 10:01 .ips, x0=512 x1=ParsedLyrics metadata).
+   // Destroy is slot [1]; call it with (buf,meta), and only through
+   // pointers that look like real code/data.
    void *meta=((void*(*)(long))lSymParsedMeta)(0);
    const void *vwt=(meta&&qPtrLike((uintptr_t)meta))?*(const void**)((const unsigned char*)meta-8):NULL;
-   void *destroyFn=(vwt&&qPtrLike((uintptr_t)vwt))?*(void**)vwt:NULL;
+   void *destroyFn=(vwt&&qPtrLike((uintptr_t)vwt))?*(void**)((const unsigned char*)vwt+8):NULL;
    blog([NSString stringWithFormat:@"lyric-schedule destroy meta=%p vwt=%p fn=%p linesBuf=%p",meta,vwt,destroyFn,(void*)linesBuf]);
    if(destroyFn&&qPtrLike((uintptr_t)destroyFn)) ((void(*)(void*,void*))destroyFn)(buf,meta);
    else blog(@"lyric-schedule destroy SKIPPED bad-pointer (leak one copy, no crash)");
