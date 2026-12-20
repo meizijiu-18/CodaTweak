@@ -2917,20 +2917,20 @@ static NSString *CWBResolvedGroupID(NSString *fallback){
 }
 static NSString *CodaWidgetGroupID(void){ return CWBResolvedGroupID(kWidgetGroupID); }
 __attribute__((unused)) static NSString *CodaWidgetGroupSource(void){ (void)CodaWidgetGroupID(); return cwbGroupSource; }
-static NSUserDefaults *CodaWidgetDefaults(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; [d registerDefaults:@{@"widgetSpinMode":@2,@"widgetBackgroundMode":@3,@"widgetLyricsEnabled":@NO,@"widgetMediumSquareCover":@NO}]; return d; } // v2.2 test defaults: 播放转动常规(原慢速速度), 小组件背景融色; v2.2 test: 小组件歌词默认关; saved choices win over registered defaults
+static NSUserDefaults *CodaWidgetDefaults(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; [d registerDefaults:@{@"widgetSpinMode":@2,@"widgetMediumSpinMode":@0,@"widgetBackgroundMode":@3,@"widgetLyricsEnabled":@NO,@"widgetMediumSquareCover":@YES}]; return d; } // v2.3 reissue defaults: 小号转动常规, 中号转动关闭, 中号方形封面开, 小组件背景融色, 小组件歌词关; saved choices win over registered defaults
 static BOOL CodaWidgetLyricsEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLyricsEnabled"]; return v ? [v boolValue] : NO; } // v2.2 test default OFF
 static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
 static NSInteger CodaWidgetBackgroundMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetBackgroundMode"]; if(!v) return 3; return MIN(MAX([v integerValue],0),3); } // default 融色模式
 // v2.2 test rename only, speeds/stored values unchanged: 0=关闭 2=常规(默认,原慢速 48/58s) 1=稍快(原常规 24/29s). Display order 关闭-常规-稍快 maps rows 0,1,2 -> stored 0,2,1 so saved choices keep their speed.
 static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetSpinMode"]; if(!v) return 2; return MIN(MAX([v integerValue],0),2); }
-// v2.3 test: 小号/中号转动分开,各自 key 各自读取,互不影响。
-// widgetSpinMode=小号(保留旧保存值);widgetMediumSpinMode=中号。
-// 中号未设置时仅首次跟随旧值:打开播放转动页(或改小号前)把当前
-// 有效值落盘成中号自己的 key,之后改小号不再带动中号(主人反馈:
-// 点小号常规中号也变常规,即中号 key 一直没落盘、始终跟随小号)。
-static NSInteger CodaWidgetMediumSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSpinMode"]; if(!v) return CodaWidgetSpinMode(); return MIN(MAX([v integerValue],0),2); }
-static void CodaWidgetMaterializeMediumSpinMode(void){ NSUserDefaults *d=CodaWidgetDefaults(); if(![d objectForKey:@"widgetMediumSpinMode"]){ [d setInteger:CodaWidgetSpinMode() forKey:@"widgetMediumSpinMode"]; [d synchronize]; } }
-static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSquareCover"]; return v ? [v boolValue] : NO; }
+// v2.3: 小号/中号转动分开,各自 key 各自读取,互不影响。
+// widgetSpinMode=小号(默认常规,保留旧保存值);
+// widgetMediumSpinMode=中号(默认关闭)。中号未设置时不再跟随
+// 小号/旧值,直接默认关闭;已保存的中号选择优先,不被覆盖。
+static NSInteger CodaWidgetMediumSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSpinMode"]; if(!v) return 0; return MIN(MAX([v integerValue],0),2); }
+static void CodaWidgetMaterializeMediumSpinMode(void){ NSUserDefaults *d=CodaWidgetDefaults(); if(![d objectForKey:@"widgetMediumSpinMode"]){ [d setInteger:0 forKey:@"widgetMediumSpinMode"]; [d synchronize]; } }
+// 中号方形封面默认开;已保存的开关选择优先。
+static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSquareCover"]; return v ? [v boolValue] : YES; }
 
 @interface CodaWidgetBackgroundViewController : UITableViewController
 @end
