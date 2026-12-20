@@ -266,7 +266,7 @@ struct Provider:TimelineProvider{
   guard !lines.isEmpty else{return []}
   let medium=family == .systemMedium
   let fontSize:Double=medium ? 17 : 13
-  let avail:Double=medium ? 175 : 138
+  let avail:Double=medium ? 160 : 148
   func estWidth(_ txt:String)->Double{
    var w=0.0
    for ch in txt.unicodeScalars{ w += ch.value>0x2E7F ? fontSize : fontSize*0.55 }
@@ -436,14 +436,20 @@ struct ScrollTitle:View{
   let font=UIFont.systemFont(ofSize:size,weight:weight == .semibold ? .semibold : .medium)
   let tw=(text as NSString).size(withAttributes:[.font:font]).width
   if entry.lyricActive && tw>avail{
-   // v2.2 fix (owner screenshot): offset BEFORE frame+clipped.
-   // Offset after frame moved the clip window (and the whole text
-   // area) left over the disc; now the text area stays fixed and
-   // only the glyphs scroll inside it, clipped to avail.
-   Text(text).font(.system(size:size,weight:weight)).foregroundColor(color).lineLimit(1)
-    .fixedSize(horizontal:true,vertical:false)
-    .offset(x:-(tw-avail)*entry.lyricOffset)
+   // v2.2 fix2 (owner: short text also shifted left): the text
+   // area is a fixed avail-wide box (invisible base text sets its
+   // height); the full-width line lives in an overlay aligned to
+   // the box's leading edge and scrolls inside it, clipped to
+   // the box. Overlay never affects layout, so neither the text
+   // area nor the disc can move, long or short.
+   Text(text).font(.system(size:size,weight:weight)).lineLimit(1)
+    .opacity(0)
     .frame(width:avail,alignment:.leading)
+    .overlay(alignment:.leading){
+     Text(text).font(.system(size:size,weight:weight)).foregroundColor(color).lineLimit(1)
+      .fixedSize(horizontal:true,vertical:false)
+      .offset(x:-(tw-avail)*entry.lyricOffset)
+    }
     .clipped()
   }else{
    Text(text).font(.system(size:size,weight:weight)).foregroundColor(color)
@@ -559,7 +565,6 @@ struct WidgetView:View{
         // expands over it (video showed title ghosting on the cover)
         // and only return once the cover has shrunk back to the disc.
         .animation(playing ? .easeOut(duration:0.35).delay(0.35) : .easeIn(duration:0.18),value:playing)
-       Spacer()
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else{
       Image(uiImage:img).accentedFullColor().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
@@ -587,7 +592,7 @@ struct WidgetView:View{
      // song text/time. Bare note hid the title entirely (iOS 26
      // report: white widget, note only, tap opens Coda).
      if medium{
-      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped();TimeView(entry:entry,size:13)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading);Spacer()}.padding(.horizontal,14).frame(width:w,height:h)
+      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped();TimeView(entry:entry,size:13)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)}.padding(.horizontal,14).frame(width:w,height:h)
      }else{
       VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1);TimeView(entry:entry,size:12)}.padding(.horizontal,10).frame(width:w,height:h)
      }
