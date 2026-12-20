@@ -61,6 +61,8 @@ static NSString *WGSource(void){ (void)WG(); return cwbGroupSource; }
 static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void blog(NSString *msg);
 static void scheduleQueueRefresh(NSString *reason);
+static void scheduleLyricRefresh(NSString *reason);
+static BOOL lyricScheduleReady=NO; static NSString *lyricScheduleTitle=nil;
 static void clearNextFields(NSUserDefaults *d);
 // handledStamp must survive relaunch: command.txt stays in the App Group
 // container, and an in-memory stamp resets to 0 on every launch, so an
@@ -216,7 +218,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
    blog([NSString stringWithFormat:@"state-change prevPlaying=%d newPlaying=%d songChanged=%d coverChanged=%d force=%d rate=%.2f app=%@ title=%@",prevPlaying,playing,songChanged,coverChanged,forceDesired,rate,appStateStr(),title]);
    lastReloadSongKey=[songKey copy];
    reloadW(playing!=prevPlaying?@"state-flip":@"song-change",prevPlaying,playing);
- } else if(lyricChanged && playing && [d boolForKey:@"widgetLyricsEnabled"]){
+ } else if(lyricChanged && playing && [d boolForKey:@"widgetLyricsEnabled"] && !(lyricScheduleReady && [lyricScheduleTitle isEqualToString:trueTitle?:@""])){
    // v2.2 test: one reload per lyric line, ONLY while the lyrics
    // switch is on (off = zero extra reloads, formal behaviour).
    // Lines land every few seconds; coalesce bursts (seek/rapid
@@ -240,8 +242,9 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
      });
    }
  }
- if(trackChanged) scheduleQueueRefresh(@"track-change");
- else if(playing!=prevPlaying) scheduleQueueRefresh(@"state-flip");
+ if(trackChanged){ lyricScheduleReady=NO; scheduleQueueRefresh(@"track-change"); scheduleLyricRefresh(@"track-change"); }
+ else if(playing!=prevPlaying){ scheduleQueueRefresh(@"state-flip"); if(playing) scheduleLyricRefresh(@"state-flip"); }
+ else if(lyricChanged && playing && !lyricScheduleReady) scheduleLyricRefresh(@"lyric-first");
 }
 static BOOL realPlaying(void);
 static int tapToggleCount=0;
@@ -267,6 +270,7 @@ static void forceRefresh(NSString *reason){
  blog([NSString stringWithFormat:@"force-refresh reason=%@ app=%@ real=%d title=%@ %@",reason,appStateStr(),playing,trueTitle?:@"",sharedStateStr()]);
  reloadWNow(reason,playing,playing);
  scheduleQueueRefresh(reason);
+ if(playing) scheduleLyricRefresh(reason);
 }
 @interface MPNowPlayingInfoCenter(CWB) @end
 @implementation MPNowPlayingInfoCenter(CWB)
@@ -672,6 +676,112 @@ static void scheduleQueueRefresh(NSString *reason){
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
   if(gen!=qSchedGen) return;
   qRefresh(reason);
+ });
+}
+
+
+// ---- v2.2 test: whole-song lyric schedule pre-read ----
+// Owner: without changed bundle ID, per-line background reloads do
+// not reach the widget, so lyrics never move. Fix like bridge18
+// queue pre-scheduling: read PlayerService.lyrics (ParsedLyrics?)
+// once per song, write the timed lines into the App Group, reload
+// ONCE; the provider pre-schedules future lyric entries in the
+// timeline and they advance with no background wake. Metadata is
+// validated (descriptor name + field sequence) before any offset
+// is trusted; any failure logs lyric-schedule fail and the old
+// per-line reload stays as fallback.
+__asm__(".text\n.globl _CWBSwiftCallSret\n.private_extern _CWBSwiftCallSret\n_CWBSwiftCallSret:\n stp x20,x30,[sp,#-16]!\n mov x16,x0\n mov x20,x1\n mov x8,x2\n mov x0,#0\n blr x16\n ldp x20,x30,[sp],#16\n ret\n");
+extern void CWBSwiftCallSret(uintptr_t fn,id self,void *sret);
+static uintptr_t lSymLyrics=0,lSymParsedMeta=0,lSymLineMeta=0; static BOOL lResolved=NO;
+static uint32_t lParsedOff[5]; static uint64_t lParsedSize=0; static BOOL lParsedOK=NO;
+static uint32_t lLineOff[8]; static uint64_t lLineSize=0,lLineStride=0; static BOOL lLineOK=NO;
+static int lSchedGen=0;
+static BOOL lResolve(void){
+ if(lResolved) return lSymLyrics&&lSymParsedMeta&&lSymLineMeta;
+ lResolved=YES;
+ lSymLyrics=lookupSym("_$s8CodaCore13PlayerServiceC6lyricsAA12ParsedLyricsVSgvg");
+ lSymParsedMeta=lookupSym("_$s8CodaCore12ParsedLyricsVMa");
+ lSymLineMeta=lookupSym("_$s8CodaCore9LyricLineVMa");
+ blog([NSString stringWithFormat:@"lyric-resolve lyrics=%p parsedMeta=%p lineMeta=%p", (void*)lSymLyrics,(void*)lSymParsedMeta,(void*)lSymLineMeta]);
+ BOOL ok=lSymLyrics&&lSymParsedMeta&&lSymLineMeta&&inSeg(lSymLyrics,"__TEXT")&&inSeg(lSymParsedMeta,"__TEXT")&&inSeg(lSymLineMeta,"__TEXT");
+ if(!ok) blog(@"lyric-resolve FAIL");
+ return ok;
+}
+static BOOL lValidate(void){
+ if(lParsedOK&&lLineOK) return YES;
+ static const char *parsedFields[5]={"lines","isInstrumental","contributor","translationContributor","timeline"};
+ static const char *lineFields[8]={"id","time","text","translation","romaji","furigana","words","background"};
+ uint64_t st=0;
+ if(!lParsedOK) lParsedOK=qValidateMeta(lSymParsedMeta,"ParsedLyrics",parsedFields,5,lParsedOff,&lParsedSize,&st);
+ if(!lLineOK) lLineOK=qValidateMeta(lSymLineMeta,"LyricLine",lineFields,8,lLineOff,&lLineSize,&lLineStride);
+ return lParsedOK&&lLineOK&&lParsedSize>0&&lParsedSize<=4096&&lLineStride>=lLineSize;
+}
+static void lRefresh(NSString *reason,int attempt){
+ @try{
+  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
+  if(![d boolForKey:@"widgetLyricsEnabled"]){ blog([NSString stringWithFormat:@"lyric-schedule skip switch-off reason=%@",reason]); return; }
+  if(!qResolve()||!lResolve()||!lValidate()){ blog([NSString stringWithFormat:@"lyric-schedule fail resolve/meta reason=%@",reason]); return; }
+  void *svc=qPlayerService();
+  if(!svc){ blog(@"lyric-schedule fail svc-nil"); return; }
+  NSString *forTitle=[trueTitle copy]; double forDur=trueDur;
+  void *buf=calloc(1,lParsedSize+16);
+  CWBSwiftCallSret(lSymLyrics,(__bridge id)svc,buf);
+  uintptr_t linesBuf=*(uintptr_t*)((unsigned char*)buf+lParsedOff[0]);
+  NSMutableArray *out=[NSMutableArray array];
+  if(linesBuf&&qPtrLike(linesBuf)){
+   int64_t count=*(const int64_t*)(linesBuf+16);
+   if(count>=0&&count<=2000){
+    for(int64_t i=0;i<count;i++){
+     const unsigned char *elem=(const unsigned char*)(linesBuf+32+i*lLineStride);
+     double t=*(const double*)(elem+lLineOff[1]);
+     uintptr_t tw0=*(const uintptr_t*)(elem+lLineOff[2]);
+     uintptr_t tw1=*(const uintptr_t*)(elem+lLineOff[2]+8);
+     NSString *text=tw1?qBridgeString(tw0,tw1,NO):nil;
+     text=[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+     if(text.length&&t>=0&&t<36000){
+      if(text.length>200) text=[text substringToIndex:200];
+      [out addObject:@[@(t),text]];
+     }
+    }
+   } else blog([NSString stringWithFormat:@"lyric-schedule lines count=%lld unreasonable",count]);
+  }
+  // destroy the +1 optional copy (VWT destroy at meta-8, first fn);
+  // nil optional = lines buffer nil (extra inhabitant), nothing owned.
+  if(linesBuf){
+   void *meta=((void*(*)(long))lSymParsedMeta)(0);
+   const void *vwt=meta?*(const void**)((const unsigned char*)meta-8):NULL;
+   if(vwt) ((void(*)(void*))(*(void**)vwt))(buf);
+  }
+  free(buf);
+  if(![forTitle isEqualToString:trueTitle?:@""]){ blog([NSString stringWithFormat:@"lyric-schedule stale for=%@ cur=%@",forTitle,trueTitle]); return; }
+  if(!out.count){
+   blog([NSString stringWithFormat:@"lyric-schedule lines=0 reason=%@ attempt=%d title=%@",reason,attempt,forTitle]);
+   if(attempt<3){
+    int gen=lSchedGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ if(gen==lSchedGen) lRefresh(reason,attempt+1); });
+   }
+   return;
+  }
+  [out sortUsingComparator:^NSComparisonResult(NSArray *a,NSArray *b){ return [a[0] compare:b[0]]; }];
+  if(out.count>400) [out removeObjectsInRange:NSMakeRange(400,out.count-400)];
+  NSData *json=[NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+  NSString *jsonStr=json?[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]:nil;
+  if(!jsonStr.length){ blog(@"lyric-schedule fail json"); return; }
+  [d setObject:jsonStr forKey:@"lyricSchedule"];
+  [d setObject:forTitle?:@"" forKey:@"lyricScheduleForTitle"];
+  [d setDouble:forDur forKey:@"lyricScheduleForDuration"];
+  [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"lyricScheduleStamp"];
+  [d synchronize];
+  lyricScheduleReady=YES; lyricScheduleTitle=[forTitle copy];
+  blog([NSString stringWithFormat:@"lyric-schedule lines=%lu src=lines reason=%@ title=%@ first=%.2f last=%.2f app=%@",(unsigned long)out.count,reason,forTitle,[out.firstObject[0] doubleValue],[out.lastObject[0] doubleValue],appStateStr()]);
+  reloadWNow(@"lyric-schedule",realPlaying(),realPlaying());
+ } @catch(id e){ blog([NSString stringWithFormat:@"lyric-schedule fail exception=%@ reason=%@",e,reason]); }
+}
+static void scheduleLyricRefresh(NSString *reason){
+ int gen=++lSchedGen;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+  if(gen!=lSchedGen) return;
+  lRefresh(reason,0);
  });
 }
 
