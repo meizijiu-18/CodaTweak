@@ -916,7 +916,7 @@
 #import <objc/runtime.h>
 #import <string.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
+#import <mach/vm_map.h>
 #import <dlfcn.h>
 #import <pthread.h>
 #import <unistd.h>
@@ -1043,10 +1043,10 @@ static void CodaPerfSampleMainThread(double busyMs) {
         uintptr_t fp = (uintptr_t)state.__fp & mask;
         while (n < 24 && fp && (fp & 0x7) == 0) {
             uintptr_t pair[2] = {0, 0};
-            mach_vm_size_t outSize = 0;
-            if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)fp,
-                                       sizeof(pair), (mach_vm_address_t)pair,
-                                       &outSize) != KERN_SUCCESS ||
+            vm_size_t outSize = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp,
+                                  sizeof(pair), (vm_address_t)pair,
+                                  &outSize) != KERN_SUCCESS ||
                 outSize != sizeof(pair)) break;
             uintptr_t prev = pair[0] & mask;
             uintptr_t lr = pair[1] & mask;
