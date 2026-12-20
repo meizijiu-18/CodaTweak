@@ -187,7 +187,7 @@ func performSkip(next:Bool)async{
  let forTitle=d?.string(forKey:prefix+"ForTitle") ?? ""
  let forDur=d?.double(forKey:prefix+"ForDuration") ?? 0
  let repeatMode=d?.integer(forKey:"repeatMode") ?? 0
- let trusted=!pTitle.isEmpty && (forTitle.isEmpty || forTitle==curTitle) && !(forDur>0 && curDur>0 && abs(forDur-curDur)>2) && !(next && repeatMode==2)
+ let trusted = !pTitle.isEmpty && (forTitle.isEmpty || forTitle==curTitle) && !(forDur>0 && curDur>0 && abs(forDur-curDur)>2) && !(next && repeatMode==2)
  wlog("intent skip begin dir=\(next ? "next" : "prev") stamp=\(stamp) optimistic=\(trusted) cur=\(curTitle) pred=\(pTitle) for=\(forTitle) repeat=\(repeatMode)")
  if trusted{
   if let dir=dir{ try? "\(stamp) 1".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8)
@@ -535,20 +535,23 @@ struct TimeView:View{var entry:Entry;var size:CGFloat;var color:Color
 // skip, everywhere else still play/pause.
 struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing:Bool;var leadingGlyph:Bool=false;var rowWidth:CGFloat=0
  // Layout height is the original time-text height (size+2), NOT the
- // 20pt button height: the taller row pushed the small widget's
+ // button height: the taller row pushed the small widget's
  // title/subtitle up from their formal position (owner report).
- // Buttons keep a 22x20 tap frame centred on the row, overflowing
- // it vertically without moving any text; only their frames skip.
+ // Each skip slot keeps its 22x20 layout frame so glyph and time
+ // positions never move; the button itself is a 44x44 hit frame
+ // centred on the slot (overlay, glyph drawn in the original
+ // 22x20 box inside it). Outside the two 44x44 boxes every tap
+ // still reaches the full-area play/pause layer below.
  var body:some View{HStack(spacing:2){
   if playing{
    if #available(iOS 17.0,*){
-    Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20,alignment:leadingGlyph ? .leading : .center).contentShape(Rectangle())}.buttonStyle(.plain)
+    Color.clear.frame(width:22,height:20).overlay{Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20,alignment:leadingGlyph ? .leading : .center).frame(width:44,height:44).contentShape(Rectangle())}.buttonStyle(.plain)}
    }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
   }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
   TimeView(entry:entry,size:size,color:color).allowsHitTesting(false)
   if playing{
    if #available(iOS 17.0,*){
-    Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
+    Color.clear.frame(width:22,height:20).overlay{Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20).frame(width:44,height:44).contentShape(Rectangle())}.buttonStyle(.plain)}
    }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
   }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
  }.frame(height:size+2).frame(width:rowWidth>0 ? rowWidth : nil,alignment:.leading)}}
