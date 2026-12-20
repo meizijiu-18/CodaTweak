@@ -47,14 +47,13 @@
 
 v2.0 起带播放器小组件（小号/中号）。改主包名时，小组件包名必须同步改：小组件包名 = 改后的主包名 + `.widget` 后缀。例如主包改成 `com.example.coda`，小组件就改成 `com.example.coda.widget`。只改主包、不改小组件，小组件会读不到数据或直接白屏。
 
-小组件效果图（融色模式：中号播放 / 小号播放 / 小号暂停全屏封面）：
+小组件效果图（v2.3，融色模式：中号方形封面播放 / 小号播放 / 小号暂停全屏封面，时间左右为 ＜ ＞ 切歌按钮）：
 
 <p>
-  <img src="docs/images/widget-rongse-1.jpg" alt="小组件融色模式效果图 1" width="270">
-  <img src="docs/images/widget-rongse-2.jpg" alt="小组件融色模式效果图 2" width="270">
-  <img src="docs/images/widget-rongse-3.jpg" alt="小组件融色模式效果图 3" width="270">
-  <img src="docs/images/widget-rongse-4.jpg" alt="小组件融色模式效果图 4" width="270">
-  <img src="docs/images/widget-rongse-5.jpg" alt="小组件融色模式效果图 5" width="270">
+  <img src="docs/images/widget-v2.3-1.jpg" alt="小组件 v2.3 效果图 1" width="270">
+  <img src="docs/images/widget-v2.3-2.jpg" alt="小组件 v2.3 效果图 2" width="270">
+  <img src="docs/images/widget-v2.3-3.jpg" alt="小组件 v2.3 效果图 3" width="270">
+  <img src="docs/images/widget-v2.3-4.jpg" alt="小组件 v2.3 效果图 4" width="270">
 </p>
 
 小组件点按功能区示例图（播放状态，v2.3）：红色点按进 Coda app，蓝色播放/暂停，橙色 ＜ ＞ 切歌（44×44pt，优先）。
