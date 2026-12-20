@@ -1163,18 +1163,28 @@ __attribute__((constructor)) static void initBridge(void){
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
    { NSURL *hu=groupURL(@"heartbeat.txt"); if(hu){ NSString *hb=[NSString stringWithFormat:@"%.3f %@ %d",[NSDate date].timeIntervalSince1970,appStateStr(),realPlaying()]; static dispatch_queue_t hbQ=nil; static dispatch_once_t hbOnce; dispatch_once(&hbOnce,^{ hbQ=dispatch_queue_create("coda.widget.heartbeat",DISPATCH_QUEUE_SERIAL); }); dispatch_async(hbQ,^{ [hb writeToURL:hu atomically:YES encoding:NSUTF8StringEncoding error:nil]; }); } } // perf: atomic file write off main thread
-   // v2.1 kill fix: the widget pre-schedules a paused expiry entry
-   // 45s out while playing (so a killed host flips it back to the
-   // paused full-cover). While this process lives and plays in the
-   // background, reload the timeline every 15s to push that expiry
-   // forward; two missed reloads still cannot reach it. Foreground
-   // needs none (resign-active force-refresh covers leaving), and
-   // paused needs none (no expiry entry is scheduled then).
-   double renewInterval=15; // formal; 10s lyrics-on reloads burned refresh budget and unchanged-ID follow stalled
-   if(realPlaying() && [UIApplication sharedApplication].applicationState!=UIApplicationStateActive
+   // v2.2 test false-pause root fix: the widget no longer
+   // pre-schedules a paused expiry entry, so this periodic reload
+   // pushes no expiry forward and lyrics-off background playback
+   // needs no periodic reload at all (archived playing / 45s
+   // check / next-track entries carry it; track-change and
+   // play-state reloads still fire from writeInfo, and the
+   // provider policy checkpoint wake judges heartbeat freshness).
+   // Reloading every 15s anyway only burned the unchanged-ID
+   // refresh budget that important reloads need, which is part
+   // of why wakes were deferred. Lyrics-on still needs the 44s
+   // lyric window rolled before it runs out: reload at 30s (14s
+   // margin; the 22.5s policy checkpoint is the other roller,
+   // and 45s check entries jump to the then-current scheduled
+   // line if both are deferred). Foreground needs none
+   // (resign-active force-refresh covers leaving), paused none.
+   NSUserDefaults *hbDefaults=[[NSUserDefaults alloc] initWithSuiteName:WG()];
+   BOOL widgetLyricsOn=[hbDefaults boolForKey:@"widgetLyricsEnabled"];
+   double renewInterval=30;
+   if(widgetLyricsOn && realPlaying() && [UIApplication sharedApplication].applicationState!=UIApplicationStateActive
       && [NSDate date].timeIntervalSince1970-lastReloadFire>=renewInterval){
-     blog([NSString stringWithFormat:@"heartbeat-expiry-renew app=%@ sinceLastReload=%.1f %@",appStateStr(),[NSDate date].timeIntervalSince1970-lastReloadFire,sharedStateStr()]);
-     reloadWNow(@"heartbeat-expiry-renew",YES,YES);
+     blog([NSString stringWithFormat:@"heartbeat-lyric-renew app=%@ sinceLastReload=%.1f lyricsOn=1 %@",appStateStr(),[NSDate date].timeIntervalSince1970-lastReloadFire,sharedStateStr()]);
+     reloadWNow(@"heartbeat-lyric-renew",YES,YES);
    }
    onToggle(NULL,NULL,NULL,NULL,NULL); // picks up pending command file
    // v2.0: log copy/clear moved into plugin settings rows; no overlay buttons.
