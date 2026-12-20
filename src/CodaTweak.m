@@ -2954,7 +2954,7 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
     cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)ip.row];
-    cell.detailTextLabel.text=(ip.row==2)?@"小组件帧率限制可能看起来有掉帧感":nil;
+    cell.detailTextLabel.text=(ip.row==2)?@"小组件帧率限制，可能看起来有掉帧感":nil;
     cell.detailTextLabel.font=[UIFont systemFontOfSize:13];
     cell.detailTextLabel.textColor=[UIColor secondaryLabelColor];
     NSInteger stored=(NSInteger[]){0,2,1}[ip.row];
