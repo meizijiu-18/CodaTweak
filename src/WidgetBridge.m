@@ -218,12 +218,47 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
  BOOL prevPlaying=havePubPlaying?lastPubPlaying:[d boolForKey:@"playing"];
  BOOL widgetLyricsOn=[d boolForKey:@"widgetLyricsEnabled"];
- BOOL importantEarly=forceDesired || trackChanged || playing!=prevPlaying || (lyricChanged && playing && widgetLyricsOn);
+ // v2.2 perf round4 (PERF 2026-12-20 15:55): round3 moved routine
+ // writes to background (bridgeWrite ~0), but lyric-line writes were
+ // still "important" and published synchronously on main --
+ // bridgeDefaults ~50ms every ~3s, hitch50 each time. Only track
+ // change / state flip / forced desired stay synchronous (reload
+ // ordering vs cover and pause morph). A lyric-only write now goes
+ // to the same background serial queue, generation-guarded like
+ // routine writes (a later track change bumps the generation, so a
+ // queued lyric write can never land on the new song), and the
+ // fallback per-line reload below fires only after that publish
+ // lands, so the provider never reads the previous line.
+ BOOL syncImportant=forceDesired || trackChanged || playing!=prevPlaying;
+ BOOL lyricOnlyWrite=!syncImportant && lyricChanged && playing && widgetLyricsOn;
  if(trackChanged) clearNextFields(d); // stale prediction must not pre-schedule the wrong song
- { // publish: important writes stay synchronous on main (reload
-   // ordering); routine elapsed/stamp polls go to the background
-   // serial queue, generation-guarded so a stale routine write can
-   // never land after a track change / state flip.
+ // Fallback reload decision, captured now; executed immediately for
+ // synchronous writes, after the background publish for lyric-only.
+ BOOL lyricReloadDue=lyricChanged && playing && widgetLyricsOn && !(lyricScheduleReady && [lyricScheduleTitle isEqualToString:trueTitle?:@""]);
+ NSString *lyricLineCap=[currentLyric copy]?:@""; double lyricElCap=el;
+ void (^doLyricReload)(void)=^{
+   double nowT=[NSDate date].timeIntervalSince1970;
+   if(nowT-lastLyricReload>=1.2){
+     lastLyricReload=nowT;
+     blog([NSString stringWithFormat:@"lyric-reload line=%@ elapsed=%.2f app=%@",lyricLineCap,lyricElCap,appStateStr()]);
+     reloadWNow(@"lyric-line",YES,YES);
+   } else {
+     blog([NSString stringWithFormat:@"lyric-reload coalesced line=%@ sinceLast=%.2f",lyricLineCap,nowT-lastLyricReload]);
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.25*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+       NSUserDefaults *dd=[[NSUserDefaults alloc] initWithSuiteName:WG()];
+       if([dd boolForKey:@"playing"] && [dd boolForKey:@"widgetLyricsEnabled"] &&
+          [NSDate date].timeIntervalSince1970-lastLyricReload>=1.2){
+         lastLyricReload=[NSDate date].timeIntervalSince1970;
+         blog([NSString stringWithFormat:@"lyric-reload deferred line=%@",[dd stringForKey:@"lyricLine"]?:@""]);
+         reloadWNow(@"lyric-line-deferred",YES,YES);
+       }
+     });
+   }
+ };
+ { // publish: sync-important writes stay synchronous on main (reload
+   // ordering); lyric-only and routine writes go to the background
+   // serial queue in arrival order, generation-guarded so a stale
+   // queued write can never land after a track change / state flip.
    CFAbsoluteTime _defT0=CFAbsoluteTimeGetCurrent();
    NSString *pTitle=[title copy]?:@"", *pArtist=[trueArtist copy]?:@"", *pAlbum=[trueAlbum copy]?:@"", *pLyric=[currentLyric copy]?:@"";
    double pStamp=[NSDate date].timeIntervalSince1970;
@@ -233,8 +268,10 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
      [dd setBool:playing forKey:@"playing"]; if(playing) [dd setBool:NO forKey:@"tapLink"]; [dd setDouble:pStamp forKey:@"stamp"];
      [dd setObject:pLyric forKey:@"lyricLine"]; if(lyricChanged) [dd setDouble:pStamp forKey:@"lyricStamp"];
    };
-   if(importantEarly){ publishGen++; publish(d); }
-   else { int gen=publishGen; dispatch_async(coverQ(),^{ if(gen!=publishGen) return; CFAbsoluteTime _bt0=CFAbsoluteTimeGetCurrent(); NSUserDefaults *dd=[[NSUserDefaults alloc] initWithSuiteName:WG()]; publish(dd); [dd synchronize]; CodaTweakPerfRecord("bridgeDefaultsBg",(CFAbsoluteTimeGetCurrent()-_bt0)*1000.0); }); }
+   if(syncImportant){ publishGen++; publish(d); }
+   else { int gen=lyricOnlyWrite?++publishGen:publishGen; BOOL fireReload=lyricOnlyWrite && lyricReloadDue;
+     dispatch_async(coverQ(),^{ if(gen!=publishGen) return; CFAbsoluteTime _bt0=CFAbsoluteTimeGetCurrent(); NSUserDefaults *dd=[[NSUserDefaults alloc] initWithSuiteName:WG()]; publish(dd); [dd synchronize]; CodaTweakPerfRecord("bridgeDefaultsBg",(CFAbsoluteTimeGetCurrent()-_bt0)*1000.0);
+       if(fireReload) dispatch_async(dispatch_get_main_queue(),^{ if(gen==publishGen) doLyricReload(); }); }); }
    lastPubPlaying=playing; havePubPlaying=YES;
    CodaTweakPerfRecord("bridgeDefaults",(CFAbsoluteTimeGetCurrent()-_defT0)*1000.0);
  }
@@ -294,7 +331,7 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
    });
  }
  BOOL coverChanged=NO; // async now; completion above reloads on change
- BOOL importantWrite=importantEarly;
+ BOOL importantWrite=syncImportant; // lyric-only already synchronized on bg queue
  CFAbsoluteTime _tailT0=CFAbsoluteTimeGetCurrent();
  if(importantWrite){ CFAbsoluteTime _st0=CFAbsoluteTimeGetCurrent(); [d synchronize]; CodaTweakPerfRecord("bridgeSync",(CFAbsoluteTimeGetCurrent()-_st0)*1000.0); }
  if(forceDesired || trackChanged || fabs(rate-lastLoggedRate)>0.01 || ![key isEqualToString:lastLoggedKey]){ blog([NSString stringWithFormat:@"writeInfo force=%d trackChanged=%d rate=%.2f playing=%d desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ elapsed=%.2f dur=%.0f %@",forceDesired,trackChanged,rate,playing,desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,appStateStr(),title,el,dur,sharedStateStr()]); lastLoggedRate=rate; lastLoggedKey=[key copy]; }
@@ -310,29 +347,12 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
    blog([NSString stringWithFormat:@"state-change prevPlaying=%d newPlaying=%d songChanged=%d coverChanged=%d force=%d rate=%.2f app=%@ title=%@",prevPlaying,playing,songChanged,coverChanged,forceDesired,rate,appStateStr(),title]);
    lastReloadSongKey=[songKey copy];
    reloadW(playing!=prevPlaying?@"state-flip":@"song-change",prevPlaying,playing);
- } else if(lyricChanged && playing && widgetLyricsOn && !(lyricScheduleReady && [lyricScheduleTitle isEqualToString:trueTitle?:@""])){
+ } else if(lyricReloadDue && !lyricOnlyWrite){
    // v2.2 test: one reload per lyric line, ONLY while the lyrics
    // switch is on (off = zero extra reloads, formal behaviour).
-   // Lines land every few seconds; coalesce bursts (seek/rapid
-   // lines) to at most one reload per 1.2s, latest line wins via
-   // the shared lyricLine the provider reads at wake.
-   double nowT=[NSDate date].timeIntervalSince1970;
-   if(nowT-lastLyricReload>=1.2){
-     lastLyricReload=nowT;
-     blog([NSString stringWithFormat:@"lyric-reload line=%@ elapsed=%.2f app=%@",currentLyric,el,appStateStr()]);
-     reloadWNow(@"lyric-line",playing,playing);
-   } else {
-     blog([NSString stringWithFormat:@"lyric-reload coalesced line=%@ sinceLast=%.2f",currentLyric,nowT-lastLyricReload]);
-     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.25*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-       NSUserDefaults *dd=[[NSUserDefaults alloc] initWithSuiteName:WG()];
-       if([dd boolForKey:@"playing"] && [dd boolForKey:@"widgetLyricsEnabled"] &&
-          [NSDate date].timeIntervalSince1970-lastLyricReload>=1.2){
-         lastLyricReload=[NSDate date].timeIntervalSince1970;
-         blog([NSString stringWithFormat:@"lyric-reload deferred line=%@",[dd stringForKey:@"lyricLine"]?:@""]);
-         reloadWNow(@"lyric-line-deferred",YES,YES);
-       }
-     });
-   }
+   // Lyric-only writes fire this after their background publish
+   // lands (above); synchronous writes reach here already published.
+   doLyricReload();
  }
  if(trackChanged){ lyricScheduleReady=NO; scheduleQueueRefresh(@"track-change"); scheduleLyricRefresh(@"track-change"); }
  else if(playing!=prevPlaying){ scheduleQueueRefresh(@"state-flip"); if(playing) scheduleLyricRefresh(@"state-flip"); }
