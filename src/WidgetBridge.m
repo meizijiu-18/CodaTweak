@@ -82,6 +82,7 @@ static BOOL prevHasArtwork=NO; // v2.2 perf: cover encode gate (below)
 static double coverRecheck1=0, coverRecheck2=0; // post-track-change cover rechecks
 static CGSize lastArtworkBounds={0,0};
 static double lastCoverEncodeAt=0; static int coverGen=0; // v2.2 perf: bg cover encode
+static int publishGen=0; static BOOL lastPubPlaying=NO; static BOOL havePubPlaying=NO; // v2.2 perf round3
 static dispatch_queue_t coverQ(void){ static dispatch_queue_t q=nil; static dispatch_once_t o; dispatch_once(&o,^{ q=dispatch_queue_create("coda.widget.cover",DISPATCH_QUEUE_SERIAL); }); return q; }
 extern void CodaTweakPerfRecord(const char *name, double ms); // CodaTweak.m PERF
 static NSString *lastLyricLogged=nil; static double prevElapsed=-1; static double prevDur=0;
@@ -151,14 +152,29 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
  // the same song), album change, or track-start write (elapsed ~0,
  // no artwork yet, title/artist moved). Same duration+album with
  // moved title/artist = lyric line, suppressed.
- MPMediaItemArtwork *art0=info[MPMediaItemPropertyArtwork];
+ // v2.2 perf round3 (PERF 15:39): bridgeWrite still ~50ms x2/s,
+ // bridgeSync~0 and no bridgeCoverBg -- so neither synchronize nor
+ // cover encode is the main-thread cost. Remaining per-write work:
+ // fetching the artwork object / reading its bounds, and the ~8
+ // suite setObject calls (each may flush synchronously, which is
+ // why synchronize itself measures ~0). Fix both: fetch artwork
+ // only when it can matter (track start / none seen yet / cover
+ // recheck due), bounds only inside the encode branch, and move
+ // routine defaults publishing to the background queue (below).
+ // Sub-timings bridgeArt/bridgeDefaults/bridgeDefaultsBg/
+ // bridgeTail in PERF prove which step it was.
+ CFAbsoluteTime _artT0=CFAbsoluteTimeGetCurrent();
+ BOOL recheckWindow=(coverRecheck1>0 && _artT0>=coverRecheck1) || (coverRecheck2>0 && _artT0>=coverRecheck2);
+ BOOL fetchArtwork=(el<=2.0 || !prevHasArtwork || recheckWindow);
+ MPMediaItemArtwork *art0=fetchArtwork?info[MPMediaItemPropertyArtwork]:nil;
  // v2.2 perf (scroll hitch): do NOT render+JPEG-encode the 600px
  // cover on every Now Playing write (lyric lines / elapsed polls,
  // ~2/s on the main thread). Encode is gated below to track
  // change / artwork appearing / no cover stored yet -- once per
  // song, not per write. Identity never used the hash, so lyric
  // suppression and true-song caching are unchanged.
- BOOL hasArtwork = art0 != nil;
+ BOOL hasArtwork = fetchArtwork ? (art0 != nil) : prevHasArtwork;
+ CodaTweakPerfRecord("bridgeArt",(CFAbsoluteTimeGetCurrent()-_artT0)*1000.0);
  BOOL titleMoved = ![rawTitle isEqualToString:lastRawTitle?:@""];
  BOOL artistMoved = ![artist isEqualToString:lastRawArtist?:@""];
  NSString *reason=nil;
@@ -200,12 +216,28 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
  if(!forceDesired && !trackChanged && CFAbsoluteTimeGetCurrent()-lastCommand<1.5){ blog([NSString stringWithFormat:@"writeInfo SUPPRESSED stale force=%d rate=%.2f playing=%d desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ elapsed=%.2f %@",forceDesired,rate,playing,desiredPlaying,handledStamp,CFAbsoluteTimeGetCurrent()-lastCommand,appStateStr(),title,el,sharedStateStr()]); return; } // stale pre-toggle write
  lastKey=[key copy];
  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
- BOOL prevPlaying=[d boolForKey:@"playing"];
- [d setObject:title?:@"" forKey:@"title"]; [d setObject:trueArtist?:@"" forKey:@"artist"]; [d setObject:trueAlbum?:@"" forKey:@"album"];
- [d setDouble:el forKey:@"elapsed"]; [d setDouble:dur forKey:@"duration"];
- [d setBool:playing forKey:@"playing"]; if(playing) [d setBool:NO forKey:@"tapLink"]; [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"stamp"];
- [d setObject:currentLyric?:@"" forKey:@"lyricLine"]; if(lyricChanged) [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"lyricStamp"];
+ BOOL prevPlaying=havePubPlaying?lastPubPlaying:[d boolForKey:@"playing"];
+ BOOL widgetLyricsOn=[d boolForKey:@"widgetLyricsEnabled"];
+ BOOL importantEarly=forceDesired || trackChanged || playing!=prevPlaying || (lyricChanged && playing && widgetLyricsOn);
  if(trackChanged) clearNextFields(d); // stale prediction must not pre-schedule the wrong song
+ { // publish: important writes stay synchronous on main (reload
+   // ordering); routine elapsed/stamp polls go to the background
+   // serial queue, generation-guarded so a stale routine write can
+   // never land after a track change / state flip.
+   CFAbsoluteTime _defT0=CFAbsoluteTimeGetCurrent();
+   NSString *pTitle=[title copy]?:@"", *pArtist=[trueArtist copy]?:@"", *pAlbum=[trueAlbum copy]?:@"", *pLyric=[currentLyric copy]?:@"";
+   double pStamp=[NSDate date].timeIntervalSince1970;
+   void (^publish)(NSUserDefaults*)=^(NSUserDefaults *dd){
+     [dd setObject:pTitle forKey:@"title"]; [dd setObject:pArtist forKey:@"artist"]; [dd setObject:pAlbum forKey:@"album"];
+     [dd setDouble:el forKey:@"elapsed"]; [dd setDouble:dur forKey:@"duration"];
+     [dd setBool:playing forKey:@"playing"]; if(playing) [dd setBool:NO forKey:@"tapLink"]; [dd setDouble:pStamp forKey:@"stamp"];
+     [dd setObject:pLyric forKey:@"lyricLine"]; if(lyricChanged) [dd setDouble:pStamp forKey:@"lyricStamp"];
+   };
+   if(importantEarly){ publishGen++; publish(d); }
+   else { int gen=publishGen; dispatch_async(coverQ(),^{ if(gen!=publishGen) return; CFAbsoluteTime _bt0=CFAbsoluteTimeGetCurrent(); NSUserDefaults *dd=[[NSUserDefaults alloc] initWithSuiteName:WG()]; publish(dd); [dd synchronize]; CodaTweakPerfRecord("bridgeDefaultsBg",(CFAbsoluteTimeGetCurrent()-_bt0)*1000.0); }); }
+   lastPubPlaying=playing; havePubPlaying=YES;
+   CodaTweakPerfRecord("bridgeDefaults",(CFAbsoluteTimeGetCurrent()-_defT0)*1000.0);
+ }
  // A track-change write can still carry the OLD artwork (the new
  // cover lands ~0.9s later, bridge11 log), so re-encode once at
  // +1.0s and once at +2.5s after a track change to catch the swap
@@ -214,7 +246,8 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
  double _nowCover=CFAbsoluteTimeGetCurrent();
  if(trackChanged){ coverRecheck1=_nowCover+1.0; coverRecheck2=_nowCover+2.5; }
  BOOL recheckDue=(coverRecheck1>0 && _nowCover>=coverRecheck1) || (coverRecheck2>0 && _nowCover>=coverRecheck2);
- BOOL boundsMoved=hasArtwork && (fabs(art0.bounds.size.width-lastArtworkBounds.width)>0.5 || fabs(art0.bounds.size.height-lastArtworkBounds.height)>0.5);
+ BOOL boundsMoved=fetchArtwork && hasArtwork && (fabs(art0.bounds.size.width-lastArtworkBounds.width)>0.5 || fabs(art0.bounds.size.height-lastArtworkBounds.height)>0.5);
+ NSString *coverNameNow=fetchArtwork?[d stringForKey:@"coverName"]:nil;
  // v2.2 perf round 2 (PERF 2026-12-20 15:27): bridgeWrite still
  // ~50ms x2/s after gating encode to track-change -- so a gate
  // condition (boundsMoved / coverName-empty / artwork toggling)
@@ -227,7 +260,7 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
  // writes synchronize on the background queue, state-flip/song
  // writes still synchronize synchronously before reload. Sub-
  // timings bridgeCoverBg/bridgeSync in PERF prove which it was.
- BOOL coverDue=hasArtwork && (trackChanged || !prevHasArtwork || recheckDue || boundsMoved || ![d stringForKey:@"coverName"].length);
+ BOOL coverDue=fetchArtwork && hasArtwork && (trackChanged || !prevHasArtwork || recheckDue || boundsMoved || !coverNameNow.length);
  BOOL throttled=!trackChanged && !recheckDue && lastCoverEncodeAt>0 && (_nowCover-lastCoverEncodeAt)<3.0;
  BOOL needCover=coverDue && !throttled;
  if(needCover){
@@ -261,11 +294,9 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
    });
  }
  BOOL coverChanged=NO; // async now; completion above reloads on change
- BOOL importantWrite=forceDesired || trackChanged || playing!=prevPlaying || (lyricChanged && playing && [d boolForKey:@"widgetLyricsEnabled"]);
- { CFAbsoluteTime _st0=CFAbsoluteTimeGetCurrent();
-   if(importantWrite){ [d synchronize]; CodaTweakPerfRecord("bridgeSync",(CFAbsoluteTimeGetCurrent()-_st0)*1000.0); }
-   else dispatch_async(coverQ(),^{ CFAbsoluteTime _bt0=CFAbsoluteTimeGetCurrent(); [[[NSUserDefaults alloc] initWithSuiteName:WG()] synchronize]; CodaTweakPerfRecord("bridgeSyncBg",(CFAbsoluteTimeGetCurrent()-_bt0)*1000.0); });
- }
+ BOOL importantWrite=importantEarly;
+ CFAbsoluteTime _tailT0=CFAbsoluteTimeGetCurrent();
+ if(importantWrite){ CFAbsoluteTime _st0=CFAbsoluteTimeGetCurrent(); [d synchronize]; CodaTweakPerfRecord("bridgeSync",(CFAbsoluteTimeGetCurrent()-_st0)*1000.0); }
  if(forceDesired || trackChanged || fabs(rate-lastLoggedRate)>0.01 || ![key isEqualToString:lastLoggedKey]){ blog([NSString stringWithFormat:@"writeInfo force=%d trackChanged=%d rate=%.2f playing=%d desired=%d handled=%.3f lastCmdAge=%.2f app=%@ title=%@ elapsed=%.2f dur=%.0f %@",forceDesired,trackChanged,rate,playing,desiredPlaying,handledStamp,lastCommand?CFAbsoluteTimeGetCurrent()-lastCommand:-1,appStateStr(),title,el,dur,sharedStateStr()]); lastLoggedRate=rate; lastLoggedKey=[key copy]; }
  // Reload ONLY on a real playing-state flip or a real song change
  // (artist|duration|cover; lyric title lines change every few seconds).
@@ -279,7 +310,7 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
    blog([NSString stringWithFormat:@"state-change prevPlaying=%d newPlaying=%d songChanged=%d coverChanged=%d force=%d rate=%.2f app=%@ title=%@",prevPlaying,playing,songChanged,coverChanged,forceDesired,rate,appStateStr(),title]);
    lastReloadSongKey=[songKey copy];
    reloadW(playing!=prevPlaying?@"state-flip":@"song-change",prevPlaying,playing);
- } else if(lyricChanged && playing && [d boolForKey:@"widgetLyricsEnabled"] && !(lyricScheduleReady && [lyricScheduleTitle isEqualToString:trueTitle?:@""])){
+ } else if(lyricChanged && playing && widgetLyricsOn && !(lyricScheduleReady && [lyricScheduleTitle isEqualToString:trueTitle?:@""])){
    // v2.2 test: one reload per lyric line, ONLY while the lyrics
    // switch is on (off = zero extra reloads, formal behaviour).
    // Lines land every few seconds; coalesce bursts (seek/rapid
@@ -310,7 +341,8 @@ static void writeInfoInner(NSDictionary *info, BOOL forceDesired){
  // actually encoded (or there is none); a failed encode retries on
  // the next write, as the old every-write encode did. The stale-
  // suppressed early return above deliberately does not consume it.
- if(!hasArtwork || needCover || [d stringForKey:@"coverName"].length) prevHasArtwork=hasArtwork;
+ if(fetchArtwork && (!hasArtwork || needCover || coverNameNow.length)) prevHasArtwork=hasArtwork;
+ CodaTweakPerfRecord("bridgeTail",(CFAbsoluteTimeGetCurrent()-_tailT0)*1000.0);
 }
 // v2.2 PERF: time the bridge half of every Now Playing write too
 // (previously unmeasured; only noteNowPlayingInfoWrite was timed).
