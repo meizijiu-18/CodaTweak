@@ -804,11 +804,12 @@ struct WidgetView:View{
       // state is untouched); everywhere else play/pause; the ＜ ＞
       // 44x44 frames keep priority. This Link sits above the
       // content but its rect never overlaps the skip frames: small
-      // it ends at h-62 (title top; skip boxes start ~h-41), medium
+      // it is the top 45% of the height (owner red-box spec; text/
+      // time area below toggles, skip boxes start ~h-41), medium
       // it ends at the cover's right edge 14+coverW (prev skip box
       // starts 3pt further right). Paused is unchanged: full-area
       // direct play, or Link open?play=1 when the host is gone.
-      Link(destination:URL(string:"coda-widget://open")!){Color.clear.frame(width:medium ? 14+mediumCover : w,height:medium ? h : max(0,h-62))}.frame(width:w,height:h,alignment:medium ? .leading : .top)
+      Link(destination:URL(string:"coda-widget://open")!){Color.clear.frame(width:medium ? 14+mediumCover : w,height:medium ? h : h*0.45)}.frame(width:w,height:h,alignment:medium ? .leading : .top)
      }
     }
    }.frame(width:w,height:h).clipped()
