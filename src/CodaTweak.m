@@ -3047,7 +3047,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.3 测试版";
+    self.title = @"CodaTweak v2.3";
     return self;
 }
 
