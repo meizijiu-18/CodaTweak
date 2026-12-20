@@ -916,6 +916,9 @@
 #import <objc/runtime.h>
 #import <string.h>
 #import <mach/mach.h>
+#import <dlfcn.h>
+#import <pthread.h>
+#import <unistd.h>
 
 // NOTE: setTabBarHidden:animated: / isTabBarHidden are iOS 26 APIs, so they
 // must NOT be referenced at compile time (this dylib is built against an
@@ -1005,6 +1008,96 @@ static double CodaPerfMainThreadCpuMs(void) {
                     (thread_info_t)&info, &count) != KERN_SUCCESS) return -1;
     return (info.user_time.seconds + info.system_time.seconds) * 1000.0
          + (info.user_time.microseconds + info.system_time.microseconds) / 1000.0;
+}
+
+// v2.2 perf round7 (diagnostic ON only, log-only, owner-approved):
+// PERF proved plugin tasks, origNowPlaying, hitTest and layout all
+// ~0, yet the main runloop is busy ~50ms twice a second while
+// playing. Sample WHERE: a watchdog thread watches the main-thread
+// heartbeat (stamped every display frame); when it stalls >30ms it
+// suspends the main thread, copies PC/LR + frame-pointer chain,
+// resumes it, then symbolicates with dladdr off the main thread.
+// The sample is handed to the next perfFrameTick for diagLog.
+// Nothing here changes behaviour; when the log switch is off the
+// watchdog generation is bumped and the thread exits.
+static volatile double gCodaPerfMainHeartbeat = 0; // CACurrentMediaTime
+static mach_port_t gCodaPerfMainThread = MACH_PORT_NULL;
+static volatile long gCodaPerfWatchdogGen = 0;
+static pthread_mutex_t gCodaPerfSampleLock = PTHREAD_MUTEX_INITIALIZER;
+static char gCodaPerfPendingSample[8192] = "";
+static void CodaPerfSampleMainThread(double busyMs) {
+#if defined(__arm64__)
+    mach_port_t mainThread = gCodaPerfMainThread;
+    if (mainThread == MACH_PORT_NULL) return;
+    uintptr_t frames[24];
+    int n = 0;
+    if (thread_suspend(mainThread) != KERN_SUCCESS) return;
+    arm_thread_state64_t state;
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(mainThread, ARM_THREAD_STATE64,
+                         (thread_state_t)&state, &count) == KERN_SUCCESS) {
+        const uintptr_t mask = 0x0000FFFFFFFFFFFFULL;
+        frames[n++] = (uintptr_t)state.__pc & mask;
+        frames[n++] = (uintptr_t)state.__lr & mask;
+        uintptr_t fp = (uintptr_t)state.__fp & mask;
+        while (n < 24 && fp && (fp & 0x7) == 0) {
+            uintptr_t pair[2] = {0, 0};
+            mach_vm_size_t outSize = 0;
+            if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)fp,
+                                       sizeof(pair), (mach_vm_address_t)pair,
+                                       &outSize) != KERN_SUCCESS ||
+                outSize != sizeof(pair)) break;
+            uintptr_t prev = pair[0] & mask;
+            uintptr_t lr = pair[1] & mask;
+            if (!lr) break;
+            frames[n++] = lr;
+            if (prev <= fp) break;
+            fp = prev;
+        }
+    }
+    thread_resume(mainThread);
+    if (n == 0) return;
+    // Symbolicate only after resuming: dladdr may take dyld locks
+    // the suspended main thread could be holding.
+    char buf[8192];
+    int off = snprintf(buf, sizeof(buf), "busyMs=%.0f stack:", busyMs);
+    for (int i = 0; i < n && off < (int)sizeof(buf) - 160; i++) {
+        Dl_info info;
+        const char *img = "?", *sym = "?";
+        long delta = 0;
+        if (dladdr((void *)frames[i], &info)) {
+            if (info.dli_fname) {
+                const char *slash = strrchr(info.dli_fname, '/');
+                img = slash ? slash + 1 : info.dli_fname;
+            }
+            if (info.dli_sname) sym = info.dli_sname;
+            delta = (long)(frames[i] - (uintptr_t)info.dli_saddr);
+        }
+        off += snprintf(buf + off, sizeof(buf) - off, " %s:%s+%ld >",
+                        img, sym, delta);
+    }
+    pthread_mutex_lock(&gCodaPerfSampleLock);
+    if (gCodaPerfPendingSample[0] == '\0')
+        strncpy(gCodaPerfPendingSample, buf, sizeof(gCodaPerfPendingSample) - 1);
+    pthread_mutex_unlock(&gCodaPerfSampleLock);
+#endif
+}
+static void CodaPerfWatchdog(long gen) {
+    double lastSampleAt = 0;
+    while (gCodaPerfEnabled && gen == gCodaPerfWatchdogGen) {
+        usleep(5000);
+        double now = CACurrentMediaTime();
+        double heartbeat = gCodaPerfMainHeartbeat;
+        if (heartbeat <= 0) continue;
+        double ageMs = (now - heartbeat) * 1000.0;
+        // >30ms stall, still plausibly the same busy pass (<500ms;
+        // longer means backgrounded/paused display link), at most
+        // one sample per 250ms so a long stall cannot flood the log.
+        if (ageMs > 30 && ageMs < 500 && now - lastSampleAt > 0.25) {
+            lastSampleAt = now;
+            CodaPerfSampleMainThread(ageMs);
+        }
+    }
 }
 // v1.33 test (lyrics toggle): Coda 0.1.8 lock-screen lyrics write
 // the current lyric line into MPNowPlayingInfoCenter (title /
@@ -6921,6 +7014,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                              gCodaPerfRunLoopObserver,
                              kCFRunLoopCommonModes);
     }
+    gCodaPerfMainThread = mach_thread_self();
+    gCodaPerfMainHeartbeat = CACurrentMediaTime();
+    long watchdogGen = ++gCodaPerfWatchdogGen;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        CodaPerfWatchdog(watchdogGen);
+    });
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(perfFrameTick:)];
     [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     self.perfDisplayLink = link;
@@ -6928,6 +7027,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 - (void)perfStop {
     gCodaPerfEnabled = NO;
+    gCodaPerfWatchdogGen++;
     if (gCodaPerfRunLoopObserver) {
         CFRunLoopRemoveObserver(CFRunLoopGetMain(),
                                 gCodaPerfRunLoopObserver,
@@ -6952,6 +7052,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 - (void)perfFrameTick:(CADisplayLink *)link {
     if (!gCodaPerfEnabled) return;
+    gCodaPerfMainHeartbeat = CACurrentMediaTime();
+    {
+        char sample[8192] = "";
+        pthread_mutex_lock(&gCodaPerfSampleLock);
+        if (gCodaPerfPendingSample[0]) {
+            strncpy(sample, gCodaPerfPendingSample, sizeof(sample) - 1);
+            gCodaPerfPendingSample[0] = '\0';
+        }
+        pthread_mutex_unlock(&gCodaPerfSampleLock);
+        if (sample[0]) [self diagLog:@"PERF sample %s", sample];
+    }
     CFAbsoluteTime now = link.timestamp;
     if (self.perfLastFrameTime > 0) {
         double ms = (now - self.perfLastFrameTime) * 1000.0;
