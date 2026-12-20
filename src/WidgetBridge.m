@@ -77,6 +77,10 @@ static NSString *lastReloadSongKey=nil;
 static NSString *trueTitle=nil; static NSString *trueArtist=nil; static NSString *trueAlbum=nil; static double trueDur=0;
 static NSString *lastRawTitle=nil; static NSString *lastRawArtist=nil;
 static NSString *lastLyricLogged=nil; static double prevElapsed=-1; static double prevDur=0;
+// v2.2 test: current lock-screen lyric line (Now Playing title while
+// Coda rewrites it), published separately so true-song identity and
+// title never depend on it. Empty when no lyric is being shown.
+static NSString *currentLyric=nil; static double lastLyricReload=0;
 static NSString *fnvHash(NSData *data){ unsigned long long h=1469598103934665603ULL; const unsigned char *b=data.bytes; for(NSUInteger i=0;i<data.length;i++){h^=b[i]; h*=1099511628211ULL;} return [NSString stringWithFormat:@"%llx",h]; }
 extern void CWBReloadWidgetTimelines(void);
 extern void CWBLogWidgetConfigs(void);
@@ -172,6 +176,13 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
      blog([NSString stringWithFormat:@"lyric-suppressed trueTitle=%@ lyricLine=%@ rawArtist=%@ trueArtist=%@ trueAlbum=%@ dur=%.3f el=%.2f app=%@",trueTitle,rawTitle,artist,trueArtist,trueAlbum,dur,el,appStateStr()]);
    }
  }
+ // v2.2 test: lyric line = raw title only when it differs from the
+ // true song title (lock-screen lyric rewrite). Raw title back to
+ // the true title (track start, instrumental, pause revert) clears
+ // it, so the widget falls back to the true song name.
+ NSString *newLyric=(!trackChanged && rawTitle.length && ![rawTitle isEqualToString:trueTitle]) ? rawTitle : @"";
+ BOOL lyricChanged=![newLyric isEqualToString:currentLyric?:@""];
+ if(lyricChanged) currentLyric=[newLyric copy];
  lastRawTitle=[rawTitle copy]; lastRawArtist=[artist copy];
  NSString *title=trueTitle;
  prevElapsed=el; prevDur=dur;
@@ -182,6 +193,7 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
  [d setObject:title?:@"" forKey:@"title"]; [d setObject:trueArtist?:@"" forKey:@"artist"]; [d setObject:trueAlbum?:@"" forKey:@"album"];
  [d setDouble:el forKey:@"elapsed"]; [d setDouble:dur forKey:@"duration"];
  [d setBool:playing forKey:@"playing"]; if(playing) [d setBool:NO forKey:@"tapLink"]; [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"stamp"];
+ [d setObject:currentLyric?:@"" forKey:@"lyricLine"]; if(lyricChanged) [d setDouble:[NSDate date].timeIntervalSince1970 forKey:@"lyricStamp"];
  if(trackChanged) clearNextFields(d); // stale prediction must not pre-schedule the wrong song
  BOOL coverChanged=NO;
  if(jpeg0){
@@ -204,6 +216,29 @@ static void writeInfo(NSDictionary *info, BOOL forceDesired){
    blog([NSString stringWithFormat:@"state-change prevPlaying=%d newPlaying=%d songChanged=%d coverChanged=%d force=%d rate=%.2f app=%@ title=%@",prevPlaying,playing,songChanged,coverChanged,forceDesired,rate,appStateStr(),title]);
    lastReloadSongKey=[songKey copy];
    reloadW(playing!=prevPlaying?@"state-flip":@"song-change",prevPlaying,playing);
+ } else if(lyricChanged && playing && [d boolForKey:@"widgetLyricsEnabled"]){
+   // v2.2 test: one reload per lyric line, ONLY while the lyrics
+   // switch is on (off = zero extra reloads, formal behaviour).
+   // Lines land every few seconds; coalesce bursts (seek/rapid
+   // lines) to at most one reload per 1.2s, latest line wins via
+   // the shared lyricLine the provider reads at wake.
+   double nowT=[NSDate date].timeIntervalSince1970;
+   if(nowT-lastLyricReload>=1.2){
+     lastLyricReload=nowT;
+     blog([NSString stringWithFormat:@"lyric-reload line=%@ elapsed=%.2f app=%@",currentLyric,el,appStateStr()]);
+     reloadWNow(@"lyric-line",playing,playing);
+   } else {
+     blog([NSString stringWithFormat:@"lyric-reload coalesced line=%@ sinceLast=%.2f",currentLyric,nowT-lastLyricReload]);
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.25*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+       NSUserDefaults *dd=[[NSUserDefaults alloc] initWithSuiteName:WG()];
+       if([dd boolForKey:@"playing"] && [dd boolForKey:@"widgetLyricsEnabled"] &&
+          [NSDate date].timeIntervalSince1970-lastLyricReload>=1.2){
+         lastLyricReload=[NSDate date].timeIntervalSince1970;
+         blog([NSString stringWithFormat:@"lyric-reload deferred line=%@",[dd stringForKey:@"lyricLine"]?:@""]);
+         reloadWNow(@"lyric-line-deferred",YES,YES);
+       }
+     });
+   }
  }
  if(trackChanged) scheduleQueueRefresh(@"track-change");
  else if(playing!=prevPlaying) scheduleQueueRefresh(@"state-flip");
