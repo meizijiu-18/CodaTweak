@@ -954,7 +954,7 @@ __attribute__((constructor)) static void initBridge(void){
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ blog([NSString stringWithFormat:@"bridge18 bundle=%@ app=%@",[NSBundle mainBundle].bundleIdentifier?:@"?",appStateStr()]); CWBLogWidgetConfigs(); writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,NO); scheduleQueueRefresh(@"launch"); });
  // Background next-track: hook may not fire / reload may be coalesced; poll real NowPlaying state.
  [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
-   { NSURL *hu=groupURL(@"heartbeat.txt"); if(hu) [[NSString stringWithFormat:@"%.3f %@ %d",[NSDate date].timeIntervalSince1970,appStateStr(),realPlaying()] writeToURL:hu atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+   { NSURL *hu=groupURL(@"heartbeat.txt"); if(hu){ NSString *hb=[NSString stringWithFormat:@"%.3f %@ %d",[NSDate date].timeIntervalSince1970,appStateStr(),realPlaying()]; static dispatch_queue_t hbQ=nil; static dispatch_once_t hbOnce; dispatch_once(&hbOnce,^{ hbQ=dispatch_queue_create("coda.widget.heartbeat",DISPATCH_QUEUE_SERIAL); }); dispatch_async(hbQ,^{ [hb writeToURL:hu atomically:YES encoding:NSUTF8StringEncoding error:nil]; }); } } // perf: atomic file write off main thread
    // v2.1 kill fix: the widget pre-schedules a paused expiry entry
    // 45s out while playing (so a killed host flips it back to the
    // paused full-cover). While this process lives and plays in the

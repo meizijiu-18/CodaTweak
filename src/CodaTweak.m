@@ -2265,6 +2265,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
 @property (nonatomic, strong) NSTimer *settingsEntryTimer; // polls for the Settings page
+@property (nonatomic, weak) UIViewController *cachedSettingsVC; // perf: avoid 5000-node rescan every 1s
+@property (nonatomic, assign) CFAbsoluteTime lastSettingsSearchTime;
 // TRACE BUILD (v1.27 trace): the showNowPlaying sampler. 0.25s
 // timer, started only while the diagnostic log is ON (see
 // setDiagLogEnabled:), stopped when it is turned off. The tick
@@ -2767,6 +2769,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
     logged:(NSInteger *)logged walked:(NSInteger *)walked;
 - (void)diagLogAccessorySearchAcrossWindows;
 - (void)diagLogScrollHeartbeat;
+- (BOOL)modalCoveringBar; // perf: presented sheet covers bar; skip sweeps
 - (void)installForegroundObserver;
 - (UIScrollView *)mainScrollViewForSelectedTab;
 - (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
@@ -5138,6 +5141,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// moved >100pt since the last dump or the tab changed). This
 /// method only READS state — the collapse itself is still the
 /// native minimise, exactly as in v1.25.
+- (BOOL)modalCoveringBar {
+    UIViewController *presented = self.tabBarController.presentedViewController;
+    return presented != nil && !presented.isBeingDismissed;
+}
+
 - (void)diagLogScrollHeartbeat {
     if (![NSThread isMainThread]) return;
     if (!self.enabled) return;
@@ -5235,6 +5243,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if ([self modalCoveringBar]) return; // perf: sheet covers bar
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
     // v1.30 fully drawn: heartbeat maintenance for the drawn
@@ -5549,6 +5558,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL drawn = self.drawnActive &&
         [[self readStyle] isEqualToString:kStyleScrollCollapse];
     if (!drawn && ![[self readStyle] isEqualToString:kStyleSafari]) return;
+    if ([self modalCoveringBar]) return; // perf: no full-tree sweeps under a sheet; viewDidAppear+heartbeat resume on exit
     UITabBarController *tabs = self.tabBarController;
     // v11: hide the tab bar UNCONDITIONALLY here. The old code only
     // set it when CodaIsTabBarHidden said NO, but that getter can
@@ -6746,6 +6756,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // v23: keep the two-finger long-press entry attached to
         // the current key window (recovers a window change).
         [strongSelf ensureTwoFingerLongPress];
+        // perf: while a sheet (Settings / Now Playing / plugin
+        // settings) covers the bar, the 1s full-tree maintenance
+        // only steals main-thread time from scrolling that sheet.
+        // Orientation still runs; the rest resumes on dismissal
+        // (viewDidAppear + next heartbeat).
+        if ([strongSelf modalCoveringBar]) {
+            [strongSelf handleOrientationIfChanged];
+            return;
+        }
         // v8 heartbeat: keep .onScrollDown in force while the style
         // is scrollCollapse (the app's re-render can reset it).
         [strongSelf maintainScrollCollapse];
@@ -7212,7 +7231,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (!self.enabled) return;
 
-    UIViewController *settingsVC = [self findSettingsViewController];
+    // perf: findSettingsViewController content-scans up to 5000
+    // views (incl. accessibilityLabel) per VC, overlapping
+    // subtrees, and this ran every 1s + every viewDidAppear —
+    // the settings-scroll stutter. Reuse the found controller
+    // while it is in a window; throttle negative searches.
+    UIViewController *settingsVC = self.cachedSettingsVC;
+    if (!settingsVC || !settingsVC.view.window) {
+        self.cachedSettingsVC = nil;
+        CFAbsoluteTime nowS = CFAbsoluteTimeGetCurrent();
+        if (nowS - self.lastSettingsSearchTime < 2.0 && ![self modalCoveringBar]) return; // sheet just opened: search now
+        self.lastSettingsSearchTime = nowS;
+        settingsVC = [self findSettingsViewController];
+        self.cachedSettingsVC = settingsVC;
+    }
     if (settingsVC) {
         UINavigationItem *navItem = settingsVC.navigationItem;
         BOOL hasButton = NO;
@@ -10975,9 +11007,11 @@ static void collectAccessibleElementsInView(UIView *view,
                               elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
                          titleChanged:trackChanged
                              identity:identity];
-    [self safariUpdateAppearance];
-    [self refreshTabButtons];
-    [self refreshBarVisibility];
+    if (![self modalCoveringBar]) { // perf: covered bar needs no per-second appearance work
+        [self safariUpdateAppearance];
+        [self refreshTabButtons];
+        [self refreshBarVisibility];
+    }
 }
 
 - (NSString *)subtitleForArtist:(NSString *)artist album:(NSString *)album {
