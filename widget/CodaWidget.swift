@@ -734,7 +734,12 @@ struct WidgetView:View{
      // bridge auto-plays on the URL callback. Layer sits below the
      // content so the time-row ＜ ＞ buttons (in the content) win
      // their own frames; content views are allowsHitTesting(false)
-     // so every other point still reaches this layer.
+     // so every other point still reaches this layer. That includes
+     // the small widget's Spacer: it fills the whole upper half and
+     // hit-tests by default, so without allowsHitTesting(false) it
+     // swallowed upper-half taps and the system opened Coda instead
+     // of toggling play/pause (owner report, v2.3 test). Formal had
+     // this layer on top, which is why the Spacer never mattered.
      if playing || !entry.tapLink{
       Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
      }else{
@@ -772,7 +777,7 @@ struct WidgetView:View{
        .position(x:w/2,y:-w*0.16).allowsHitTesting(false)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-      VStack(spacing:3){Spacer();ScrollTitle(entry:entry,size:13,weight:.medium,color:fg,avail:w-20,centered:true).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:w-20,alignment:.center).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.frame(width:w-20).padding(.bottom,12).padding(.horizontal,10)
+      VStack(spacing:3){Spacer().allowsHitTesting(false);ScrollTitle(entry:entry,size:13,weight:.medium,color:fg,avail:w-20,centered:true).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:w-20,alignment:.center).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.frame(width:w-20).padding(.bottom,12).padding(.horizontal,10)
        .blur(radius:playing ? 0 : 8)
        .offset(y:playing ? 0 : 6)
        .opacity(playing ? 1 : 0)
