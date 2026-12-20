@@ -740,6 +740,10 @@ struct WidgetView:View{
      // swallowed upper-half taps and the system opened Coda instead
      // of toggling play/pause (owner report, v2.3 test). Formal had
      // this layer on top, which is why the Spacer never mattered.
+     // Owner then kept that behaviour by design (see cover Link
+     // layer below): cover area opens Coda, everywhere else toggles,
+     // ＜ ＞ keep priority. Spacer stays non-hit-testing so the
+     // regions are exactly the ones drawn, not layout accidents.
      if playing || !entry.tapLink{
       Button(intent:TogglePlayIntent()){Color.clear.frame(width:w,height:h)}.buttonStyle(.plain)
      }else{
@@ -791,6 +795,20 @@ struct WidgetView:View{
       HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1).allowsHitTesting(false);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:13,color:timeColor,playing:playing,leadingGlyph:true,rowWidth:max(80,w-14-h*0.92-14-14))}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)}.padding(.horizontal,14).frame(width:w,height:h)
      }else{
       VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray).allowsHitTesting(false);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.padding(.horizontal,10).frame(width:w,height:h)
+     }
+    }
+    if playing && entry.cover != nil{
+     if #available(iOS 17.0,*){
+      // v2.3 owner design: while playing, tapping the cover area
+      // opens Coda (plain coda-widget://open, no play=1, so playback
+      // state is untouched); everywhere else play/pause; the ＜ ＞
+      // 44x44 frames keep priority. This Link sits above the
+      // content but its rect never overlaps the skip frames: small
+      // it ends at h-62 (title top; skip boxes start ~h-41), medium
+      // it ends at the cover's right edge 14+coverW (prev skip box
+      // starts 3pt further right). Paused is unchanged: full-area
+      // direct play, or Link open?play=1 when the host is gone.
+      Link(destination:URL(string:"coda-widget://open")!){Color.clear.frame(width:medium ? 14+mediumCover : w,height:medium ? h : max(0,h-62))}.frame(width:w,height:h,alignment:medium ? .leading : .top)
      }
     }
    }.frame(width:w,height:h).clipped()
