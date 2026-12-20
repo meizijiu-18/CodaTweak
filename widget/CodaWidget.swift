@@ -168,18 +168,48 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // Buttons sit ABOVE the full-area play/pause button in the ZStack, so
 // their 26pt frames win the tap and the rest still toggles play/pause.
 func performSkip(next:Bool)async{
+ // Optimistic skip (owner direction): show the predicted track at
+ // once -- next* for ＞, prev* for ＜, both pre-written by the
+ // bridge queue refresh and trusted only for the song now shown
+ // (ForTitle/ForDuration match, same guard as loadNext). Manual
+ // next under repeat-one is NOT next* (that is the natural-end
+ // repeat of the current song), so it is never shown optimistically.
+ // No ack wait: the form only changes after perform() returns, so
+ // waiting was the visible lag. The bridge writes the real state
+ // when the host switches, and reverts if the skip never lands.
  let stamp=Date().timeIntervalSince1970
  let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)
- wlog("intent skip begin dir=\(next ? "next" : "prev") stamp=\(stamp)")
+ let d=UserDefaults(suiteName:groupID)
+ let prefix=next ? "next" : "prev"
+ let curTitle=d?.string(forKey:"title") ?? ""
+ let curDur=d?.double(forKey:"duration") ?? 0
+ let pTitle=d?.string(forKey:prefix+"Title") ?? ""
+ let forTitle=d?.string(forKey:prefix+"ForTitle") ?? ""
+ let forDur=d?.double(forKey:prefix+"ForDuration") ?? 0
+ let repeatMode=d?.integer(forKey:"repeatMode") ?? 0
+ let trusted=!pTitle.isEmpty && (forTitle.isEmpty || forTitle==curTitle)
+  && !(forDur>0 && curDur>0 && abs(forDur-curDur)>2)
+  && !(next && repeatMode==2)
+ wlog("intent skip begin dir=\(next ? "next" : "prev") stamp=\(stamp) optimistic=\(trusted) cur=\(curTitle) pred=\(pTitle) for=\(forTitle) repeat=\(repeatMode)")
+ if trusted{
+  if let dir=dir{ try? "\(stamp) 1".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8)
+   // bridge reads this file, not shared defaults (cross-process
+   // defaults cache can still show the old title there)
+   try? "\(stamp)\n\(pTitle)".write(to:dir.appendingPathComponent("skip-state.txt"),atomically:true,encoding:.utf8) }
+  d?.set(pTitle,forKey:"title")
+  d?.set(d?.string(forKey:prefix+"Artist") ?? "",forKey:"artist")
+  d?.set(d?.string(forKey:prefix+"Album") ?? "",forKey:"album")
+  d?.set(d?.double(forKey:prefix+"Duration") ?? 0,forKey:"duration")
+  if let cov=d?.string(forKey:prefix+"CoverName"),!cov.isEmpty{ d?.set(cov,forKey:"coverName") }
+  d?.set(0.0,forKey:"elapsed"); d?.set(stamp,forKey:"stamp"); d?.set(stamp,forKey:"commandStamp")
+  d?.set(true,forKey:"playing"); d?.set(true,forKey:"desiredPlaying"); d?.set(false,forKey:"tapLink")
+  d?.set("",forKey:"lyricLine")
+  d?.synchronize()
+ }
  if let dir=dir{ try? "\(stamp) \(next ? "next" : "prev")".write(to:dir.appendingPathComponent("command.txt"),atomically:true,encoding:.utf8) }
  CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName("coda.widget.toggle" as CFString),nil,nil,true)
- let ackURL=dir?.appendingPathComponent("ack.txt"); var acked=false
- for _ in 0..<14{
-  if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
-  try? await Task.sleep(nanoseconds:50_000_000)
- }
- wlog("intent skip ack-wait acked=\(acked) dir=\(next ? "next" : "prev") stamp=\(stamp)")
  WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
+ wlog("intent skip reload-sent optimistic=\(trusted) dir=\(next ? "next" : "prev") stamp=\(stamp)")
 }
 struct PrevTrackIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="上一曲"
@@ -500,25 +530,30 @@ struct TimeView:View{var entry:Entry;var size:CGFloat;var color:Color
   DigitText(text:fmt(entry.duration))
  }.font(.system(size:size)).foregroundColor(color)}}
 
-// v2.3 test fix: ＜ ＞ flank the time in its own row. Colour is the
-// background-following text colour (slightly faded), never fixed
-// light gray (invisible on a light 融色 background). Buttons sit
-// above the full-area toggle layer; only their 24x20 frames skip,
-// everywhere else still play/pause.
+// v2.3 test fix: ＜ ＞ flank the time in its own row. Colour is
+// gray that follows the background verdict (dark bg light gray,
+// light bg dark gray, owner direction), never fixed light gray.
+// Buttons sit above the full-area toggle layer; only their frames
+// skip, everywhere else still play/pause.
 struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing:Bool
- var body:some View{HStack(spacing:4){
+ // Layout height is the original time-text height (size+2), NOT the
+ // 20pt button height: the taller row pushed the small widget's
+ // title/subtitle up from their formal position (owner report).
+ // Buttons keep a 22x20 tap frame centred on the row, overflowing
+ // it vertically without moving any text; only their frames skip.
+ var body:some View{HStack(spacing:2){
   if playing{
    if #available(iOS 17.0,*){
-    Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:24,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
-   }else{Color.clear.frame(width:24,height:20).allowsHitTesting(false)}
-  }else{Color.clear.frame(width:24,height:20).allowsHitTesting(false)}
+    Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
+   }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
+  }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
   TimeView(entry:entry,size:size,color:color).allowsHitTesting(false)
   if playing{
    if #available(iOS 17.0,*){
-    Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:24,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
-   }else{Color.clear.frame(width:24,height:20).allowsHitTesting(false)}
-  }else{Color.clear.frame(width:24,height:20).allowsHitTesting(false)}
- }}}
+    Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
+   }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
+  }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
+ }.frame(height:size+2)}}
 // v2.1 融色: saturation-weighted average of a 24x24 downsample.
 func blendDominant(_ img:UIImage?)->(Double,Double,Double){
  guard let cg=img?.cgImage else{return (0.85,0.55,0.55)}
@@ -638,9 +673,9 @@ struct WidgetView:View{
    let outerRadius:CGFloat=ProcessInfo.processInfo.operatingSystemVersion.majorVersion>=26 ? 28 : 22
    let squareRadius:CGFloat=max(0,outerRadius-coverInset)
    let textAvail=max(80,w-coverInset-mediumCover-14-coverInset)
-   // Time/buttons: same light/dark verdict as title (fg), slightly
-   // faded but readable on light and dark backgrounds alike.
-   let timeColor=fg.opacity(0.8)
+   // Time/buttons gray follows the same dark/light verdict as the
+   // title: dark background light gray, light background dark gray.
+   let timeColor=darkBG ? Color(white:0.72) : Color(white:0.38)
    // Paused-layer geometry in the playing state = disc geometry.
    // Small: disc diameter 1.5w centred at y=-0.16w. Medium: disc
    // diameter 0.92h at left, centre x=14+0.46h. The full-cover
