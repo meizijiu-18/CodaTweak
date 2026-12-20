@@ -542,12 +542,23 @@ struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing
  // centred on the slot (overlay, glyph drawn in the original
  // 22x20 box inside it). Outside the two 44x44 boxes every tap
  // still reaches the full-area play/pause layer below.
+ // Medium only (leadingGlyph, owner screenshot): the ＜ glyph is
+ // leading-aligned in its slot so the row's left edge matches the
+ // title/artist column, but the full-width glyph is ~12pt wide,
+ // so a 22pt slot left a 22-12+2=12pt gap to the time against
+ // 2+(22-12)/2=7pt on the centred ＞ side. The medium left slot
+ // is 17pt instead: gap 17-12+2=7pt, equal both sides. The glyph
+ // itself does not move (still at the column's left edge, same
+ // size); the time and ＞ shift 5pt left. The 44x44 hit frame is
+ // offset +2.5pt so it stays exactly where it was, centred on
+ // the old 22pt slot. Small widget layout is untouched.
+ var leadW:CGFloat{leadingGlyph ? 17 : 22}
  var body:some View{HStack(spacing:2){
   if playing{
    if #available(iOS 17.0,*){
-    Color.clear.frame(width:22,height:20).overlay{Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20,alignment:leadingGlyph ? .leading : .center).frame(width:44,height:44).contentShape(Rectangle())}.buttonStyle(.plain)}
-   }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
-  }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
+    Color.clear.frame(width:leadW,height:20).overlay{Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20,alignment:leadingGlyph ? .leading : .center).frame(width:44,height:44).contentShape(Rectangle())}.buttonStyle(.plain).offset(x:leadingGlyph ? 2.5 : 0)}
+   }else{Color.clear.frame(width:leadW,height:20).allowsHitTesting(false)}
+  }else{Color.clear.frame(width:leadW,height:20).allowsHitTesting(false)}
   TimeView(entry:entry,size:size,color:color).allowsHitTesting(false)
   if playing{
    if #available(iOS 17.0,*){
