@@ -246,7 +246,7 @@ struct Provider:TimelineProvider{
    if td{ playing=true; el=base+max(0,date.timeIntervalSince1970-tapStamp) }
    else{ playing=false; el=base+max(0,tapStamp-stamp) }
   }
-  let tapLyricSkip=tapFresh && (tapApplied || tapAge<1.0)
+  let tapLyricSkip=tapFresh && tapAge<1.5 // optimistic morph first; full 44s lyric timeline rebuilt after (policy 1.8s + bridge tap-lyric-rebuild 3s)
   wlog("TAPLOG provider-load now=\(date.timeIntervalSince1970) sharedPlaying=\(sharedPlaying) playing=\(playing) stamp=\(stamp) stampAge=\(date.timeIntervalSince1970-stamp) base=\(base) elapsed=\(el) tapStamp=\(tapStamp) tapAge=\(tapAge) tapDesired=\(tapDesired.map{String($0)} ?? "nil") tapFresh=\(tapFresh) tapApplied=\(tapApplied) tapLyricSkip=\(tapLyricSkip) bridgeNewer=\(bridgeNewer) hbAge=\(hbAge0) title=\(d?.string(forKey:"title") ?? "")")
   if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
@@ -278,13 +278,15 @@ struct Provider:TimelineProvider{
  // advance with no background wake (unchanged bundle ID included);
  // policy/heartbeat renewals roll the window forward. Long lines
  // get stepped offset entries so the tail scrolls into view like
- // the lock screen. Entry count capped at 8 in a 16s window (was
- // 28/44s): every entry archives the cover, and TAPLOG showed
- // 18-25-entry timelines queueing ahead of a tap reload, delaying
- // the pause morph ~1.3s. Policy renews at 8s and the bridge
- // heartbeat reload at 10s while lyrics are on, so the window is
- // rebuilt well before it runs out; a deferred renewal still has
- // ~8s of entries in hand, then catches up to the current line.
+ // the lock screen. Window restored to the formal 44s / cap 28:
+ // the 16s shrink broke unchanged-ID lyric follow (owner device
+ // verdict: a few lines then no refresh). Tap delay is handled
+ // instead by the optimistic tap timeline (tapLyricSkip: current
+ // line only, morph first) plus a background rebuild of the full
+ // 44s timeline after the morph (policy 1.8s, bridge reload at
+ // tap+3s), and by trimming far long-line step entries below.
+ // Policy renews at 22.5s (formal), leaving ~21s of entries in
+ // hand if a renewal is deferred.
  func lyricEntries(now:Date,e:Entry,family:WidgetFamily,window:Double)->[Entry]{
   guard e.playing,e.showLyrics,e.duration>0,window>0 else{return []}
   let d=UserDefaults(suiteName:groupID)
@@ -324,7 +326,7 @@ struct Provider:TimelineProvider{
    // long line: step the offset early so the hidden tail is fully
    // revealed by ~55% of the line (owner: tail was sung before the
    // old 35/60/85% steps reached it). Same 3 steps, earlier.
-   if estWidth(txt)>avail && lineDur>2{
+   if estWidth(txt)>avail && lineDur>2 && startIn<=20{ // far lines: head only now, steps added by the 22.5s renewal rebuild as the line nears; deferred renewal still shows the line
     let steps:[(Double,Double)]=[(0.45,0.18),(0.8,0.38),(1.0,0.55)]
     if startIn<=0.05{
      // line already playing when timeline is built: jump straight
@@ -343,9 +345,9 @@ struct Provider:TimelineProvider{
      out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac))
     }
    }
-   if out.count>=8{break}
+   if out.count>=28{break}
   }
-  if out.count>8{out=Array(out.prefix(8))}
+  if out.count>28{out=Array(out.prefix(28))}
   if !out.isEmpty{wlog("provider lyric-entries count=\(out.count) window=\(window) elapsed=\(e.elapsed) title=\(e.title) family=\(family)")}
   return out
  }
@@ -395,17 +397,19 @@ struct Provider:TimelineProvider{
   // normal background playback never reaches it. The predicted
   // next-track entry is kept in every timeline (bridge18).
   let expiryIn=45.0
-  // Tap morph first: a timeline built for a fresh tap (or the
-  // bridge reload <1s after it) carries no future lyric entries,
-  // only the current line; short policy rebuilds with entries
-  // once the morph is done. Normal lyric window 16s / cap 8.
-  let lyricWindow=e.tapLyricSkip ? 0.0 : 16.0
+  // Tap morph first (owner direction): a timeline built within
+  // 1.5s of a tap carries no future lyric entries, only the
+  // current line, so the optimistic play/pause morph renders at
+  // once; the full 44s lyric timeline is then rebuilt in the
+  // background (policy 1.8s below + bridge tap-lyric-rebuild
+  // reload at tap+3s). Normal lyric window 44s / cap 28, formal.
+  let lyricWindow=e.tapLyricSkip ? 0.0 : 44.0
   func pausedEntry(_ src:Entry,at date:Date,elapsed:Double)->Entry{
    Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode,lyric:"",showLyrics:src.showLyrics)
   }
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
-   let renewIn=min(endIn+2,e.tapLyricSkip&&e.showLyrics ? 1.5 : (e.showLyrics ? 8.0 : 22.5))
+   let renewIn=min(endIn+2,e.tapLyricSkip&&e.showLyrics ? 1.8 : 22.5)
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    if endIn>0,let next=loadNext(now.addingTimeInterval(endIn),current:e){
     if endIn>expiryIn{

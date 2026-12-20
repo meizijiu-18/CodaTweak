@@ -476,6 +476,20 @@ static void onToggle(CFNotificationCenterRef c,void*o,CFStringRef n,const void*o
    { NSURL *au=groupURL(@"ack.txt"); if(au) [[NSString stringWithFormat:@"%.3f",cmdStamp] writeToURL:au atomically:YES encoding:NSUTF8StringEncoding error:nil]; blog([NSString stringWithFormat:@"cmd ack stamp=%.3f ackAge=%.3f",cmdStamp,[NSDate date].timeIntervalSince1970-cmdStamp]); }
    if(realPlaying()!=desiredPlaying) doToggle(@"cmd");
    else blog(@"cmd already-desired no-toggle");
+   // Owner direction: optimistic state/morph first (intent reload +
+   // tap-state), then rebuild the full 44s lyric timeline in the
+   // background once the morph is done. One delayed reload, only
+   // for a play tap with lyrics on and no newer tap since; the
+   // provider's tapLyricSkip window (1.5s) has passed by then, so
+   // this timeline carries the complete 44s of lyric entries.
+   if(desiredPlaying && [[[NSUserDefaults alloc] initWithSuiteName:WG()] boolForKey:@"widgetLyricsEnabled"]){
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(3.0*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+     if(cmdStamp!=handledStamp){ blog([NSString stringWithFormat:@"TAPLOG tap-lyric-rebuild skipped newer-tap stamp=%.3f handled=%.3f",cmdStamp,handledStamp]); return; }
+     if(!realPlaying()){ blog([NSString stringWithFormat:@"TAPLOG tap-lyric-rebuild skipped not-playing stamp=%.3f app=%@",cmdStamp,appStateStr()]); return; }
+     blog([NSString stringWithFormat:@"TAPLOG tap-lyric-rebuild stamp=%.3f age=%.2f app=%@ %@",cmdStamp,[NSDate date].timeIntervalSince1970-cmdStamp,appStateStr(),sharedStateStr()]);
+     reloadWNow(@"tap-lyric-rebuild",YES,YES);
+    });
+   }
    writeInfo([MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo,YES);
    // bridge22: ack only means command received. The intent waits for
    // result.txt with the FINAL verdict: desired vs real rate AND, for
@@ -1156,7 +1170,7 @@ __attribute__((constructor)) static void initBridge(void){
    // forward; two missed reloads still cannot reach it. Foreground
    // needs none (resign-active force-refresh covers leaving), and
    // paused needs none (no expiry entry is scheduled then).
-   double renewInterval=[[[NSUserDefaults alloc] initWithSuiteName:WG()] boolForKey:@"widgetLyricsEnabled"]?10:15;
+   double renewInterval=15; // formal; 10s lyrics-on reloads burned refresh budget and unchanged-ID follow stalled
    if(realPlaying() && [UIApplication sharedApplication].applicationState!=UIApplicationStateActive
       && [NSDate date].timeIntervalSince1970-lastReloadFire>=renewInterval){
      blog([NSString stringWithFormat:@"heartbeat-expiry-renew app=%@ sinceLastReload=%.1f %@",appStateStr(),[NSDate date].timeIntervalSince1970-lastReloadFire,sharedStateStr()]);
