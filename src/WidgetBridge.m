@@ -725,6 +725,8 @@ static void lRefresh(NSString *reason,int attempt){
   if(!svc){ blog(@"lyric-schedule fail svc-nil"); return; }
   NSString *forTitle=[trueTitle copy]; double forDur=trueDur;
   void *buf=calloc(1,lParsedSize+16);
+  if(!buf){ blog(@"lyric-schedule fail buf-nil"); return; }
+  blog([NSString stringWithFormat:@"lyric-schedule read begin reason=%@ attempt=%d title=%@ parsedSize=%llu lineStride=%llu",reason,attempt,forTitle,lParsedSize,lLineStride]);
   CWBSwiftCallSret(lSymLyrics,(__bridge id)svc,buf);
   uintptr_t linesBuf=*(uintptr_t*)((unsigned char*)buf+lParsedOff[0]);
   NSMutableArray *out=[NSMutableArray array];
@@ -736,7 +738,8 @@ static void lRefresh(NSString *reason,int attempt){
      double t=*(const double*)(elem+lLineOff[1]);
      uintptr_t tw0=*(const uintptr_t*)(elem+lLineOff[2]);
      uintptr_t tw1=*(const uintptr_t*)(elem+lLineOff[2]+8);
-     NSString *text=tw1?qBridgeString(tw0,tw1,NO):nil;
+     BOOL twOK=tw1&&(qPtrLike(tw1)||(tw1>>60)>=8);
+     NSString *text=twOK?qBridgeString(tw0,tw1,NO):nil;
      text=[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
      if(text.length&&t>=0&&t<36000){
       if(text.length>200) text=[text substringToIndex:200];
@@ -748,9 +751,17 @@ static void lRefresh(NSString *reason,int attempt){
   // destroy the +1 optional copy (VWT destroy at meta-8, first fn);
   // nil optional = lines buffer nil (extra inhabitant), nothing owned.
   if(linesBuf){
+   // VWT destroy signature is destroy(value, metadata). The first
+   // build called it with value only, so the host destroy read a
+   // nil metadata register and crashed on open (2026-12-20 .ips:
+   // EXC_BAD_ACCESS at 0, lRefresh -> host wCP). Pass meta, and
+   // only call through pointers that look like real code/data.
    void *meta=((void*(*)(long))lSymParsedMeta)(0);
-   const void *vwt=meta?*(const void**)((const unsigned char*)meta-8):NULL;
-   if(vwt) ((void(*)(void*))(*(void**)vwt))(buf);
+   const void *vwt=(meta&&qPtrLike((uintptr_t)meta))?*(const void**)((const unsigned char*)meta-8):NULL;
+   void *destroyFn=(vwt&&qPtrLike((uintptr_t)vwt))?*(void**)vwt:NULL;
+   blog([NSString stringWithFormat:@"lyric-schedule destroy meta=%p vwt=%p fn=%p linesBuf=%p",meta,vwt,destroyFn,(void*)linesBuf]);
+   if(destroyFn&&qPtrLike((uintptr_t)destroyFn)) ((void(*)(void*,void*))destroyFn)(buf,meta);
+   else blog(@"lyric-schedule destroy SKIPPED bad-pointer (leak one copy, no crash)");
   }
   free(buf);
   if(![forTitle isEqualToString:trueTitle?:@""]){ blog([NSString stringWithFormat:@"lyric-schedule stale for=%@ cur=%@",forTitle,trueTitle]); return; }
@@ -778,25 +789,11 @@ static void lRefresh(NSString *reason,int attempt){
  } @catch(id e){ blog([NSString stringWithFormat:@"lyric-schedule fail exception=%@ reason=%@",e,reason]); }
 }
 static void scheduleLyricRefresh(NSString *reason){
- // v2.2 crash rollback (2026-12-20): owner reports crash on open
- // with the lyric-schedule pre-read build. The only new host-memory
- // read on the launch path is lRefresh (PlayerService.lyrics sret
- // call + element walk + optional destroy); until a crash log
- // proves which step faults, do not run it. Lyrics switch and
- // per-line reload fallback stay; stale schedule is cleared once
- // so the widget cannot use entries from the crashing build.
- static BOOL cleared=NO;
- lyricScheduleReady=NO;
- if(!cleared){
-  cleared=YES;
-  NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()];
-  [d removeObjectForKey:@"lyricSchedule"];
-  [d removeObjectForKey:@"lyricScheduleForTitle"];
-  [d removeObjectForKey:@"lyricScheduleForDuration"];
-  [d removeObjectForKey:@"lyricScheduleStamp"];
-  [d synchronize];
-  blog([NSString stringWithFormat:@"lyric-schedule DISABLED crash-rollback reason=%@",reason]);
- }
+ int gen=++lSchedGen;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.9*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+  if(gen!=lSchedGen) return;
+  lRefresh(reason,0);
+ });
 }
 
 // Copy-log entry inside plugin settings, added by the bridge only.
