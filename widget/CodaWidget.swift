@@ -187,9 +187,7 @@ func performSkip(next:Bool)async{
  let forTitle=d?.string(forKey:prefix+"ForTitle") ?? ""
  let forDur=d?.double(forKey:prefix+"ForDuration") ?? 0
  let repeatMode=d?.integer(forKey:"repeatMode") ?? 0
- let trusted=!pTitle.isEmpty && (forTitle.isEmpty || forTitle==curTitle)
-  && !(forDur>0 && curDur>0 && abs(forDur-curDur)>2)
-  && !(next && repeatMode==2)
+ let trusted=!pTitle.isEmpty && (forTitle.isEmpty || forTitle==curTitle) && !(forDur>0 && curDur>0 && abs(forDur-curDur)>2) && !(next && repeatMode==2)
  wlog("intent skip begin dir=\(next ? "next" : "prev") stamp=\(stamp) optimistic=\(trusted) cur=\(curTitle) pred=\(pTitle) for=\(forTitle) repeat=\(repeatMode)")
  if trusted{
   if let dir=dir{ try? "\(stamp) 1".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8)
@@ -535,7 +533,7 @@ struct TimeView:View{var entry:Entry;var size:CGFloat;var color:Color
 // light bg dark gray, owner direction), never fixed light gray.
 // Buttons sit above the full-area toggle layer; only their frames
 // skip, everywhere else still play/pause.
-struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing:Bool
+struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing:Bool;var leadingGlyph:Bool=false;var rowWidth:CGFloat=0
  // Layout height is the original time-text height (size+2), NOT the
  // 20pt button height: the taller row pushed the small widget's
  // title/subtitle up from their formal position (owner report).
@@ -544,7 +542,7 @@ struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing
  var body:some View{HStack(spacing:2){
   if playing{
    if #available(iOS 17.0,*){
-    Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
+    Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20,alignment:leadingGlyph ? .leading : .center).contentShape(Rectangle())}.buttonStyle(.plain)
    }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
   }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
   TimeView(entry:entry,size:size,color:color).allowsHitTesting(false)
@@ -553,7 +551,7 @@ struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing
     Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20).contentShape(Rectangle())}.buttonStyle(.plain)
    }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
   }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
- }.frame(height:size+2)}}
+ }.frame(height:size+2).frame(width:rowWidth>0 ? rowWidth : nil,alignment:.leading)}}
 // v2.1 融色: saturation-weighted average of a 24x24 downsample.
 func blendDominant(_ img:UIImage?)->(Double,Double,Double){
  guard let cg=img?.cgImage else{return (0.85,0.55,0.55)}
@@ -736,7 +734,7 @@ struct WidgetView:View{
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
         .layoutPriority(1).allowsHitTesting(false)
-       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:textAvail,centered:false).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:textAvail,alignment:.leading).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:13,color:timeColor,playing:playing)}.frame(width:textAvail,alignment:.leading)
+       VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:textAvail,centered:false).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:textAvail,alignment:.leading).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:13,color:timeColor,playing:playing,leadingGlyph:true,rowWidth:textAvail)}.frame(width:textAvail,alignment:.leading)
         .blur(radius:playing ? 0 : 6)
         .offset(x:playing ? 0 : -8)
         .opacity(playing ? 1 : 0)
@@ -771,7 +769,7 @@ struct WidgetView:View{
      // song text/time. Bare note hid the title entirely (iOS 26
      // report: white widget, note only, tap opens Coda).
      if medium{
-      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1).allowsHitTesting(false);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:13,color:timeColor,playing:playing)}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)}.padding(.horizontal,14).frame(width:w,height:h)
+      HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1).allowsHitTesting(false);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:13,color:timeColor,playing:playing,leadingGlyph:true,rowWidth:max(80,w-14-h*0.92-14-14))}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)}.padding(.horizontal,14).frame(width:w,height:h)
      }else{
       VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray).allowsHitTesting(false);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.padding(.horizontal,10).frame(width:w,height:h)
      }
