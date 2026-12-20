@@ -2908,12 +2908,12 @@ static NSString *CWBResolvedGroupID(NSString *fallback){
 }
 static NSString *CodaWidgetGroupID(void){ return CWBResolvedGroupID(kWidgetGroupID); }
 __attribute__((unused)) static NSString *CodaWidgetGroupSource(void){ (void)CodaWidgetGroupID(); return cwbGroupSource; }
-static NSUserDefaults *CodaWidgetDefaults(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; [d registerDefaults:@{@"widgetSpinMode":@1,@"widgetBackgroundMode":@3,@"widgetLyricsEnabled":@NO}]; return d; } // v2.1 defaults: 播放转动常规, 小组件背景融色; v2.2 test: 小组件歌词默认关; saved choices win over registered defaults
+static NSUserDefaults *CodaWidgetDefaults(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; [d registerDefaults:@{@"widgetSpinMode":@2,@"widgetBackgroundMode":@3,@"widgetLyricsEnabled":@NO}]; return d; } // v2.2 test defaults: 播放转动常规(原慢速速度), 小组件背景融色; v2.2 test: 小组件歌词默认关; saved choices win over registered defaults
 static BOOL CodaWidgetLyricsEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLyricsEnabled"]; return v ? [v boolValue] : NO; } // v2.2 test default OFF
 static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
 static NSInteger CodaWidgetBackgroundMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetBackgroundMode"]; if(!v) return 3; return MIN(MAX([v integerValue],0),3); } // default 融色模式
-// v2.1 test: 播放转动 0=关闭 1=常规(默认,现转速) 2=慢速(约一倍周期).
-static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetSpinMode"]; if(!v) return 1; return MIN(MAX([v integerValue],0),2); }
+// v2.2 test rename only, speeds/stored values unchanged: 0=关闭 2=常规(默认,原慢速 48/58s) 1=稍快(原常规 24/29s). Display order 关闭-常规-稍快 maps rows 0,1,2 -> stored 0,2,1 so saved choices keep their speed.
+static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetSpinMode"]; if(!v) return 2; return MIN(MAX([v integerValue],0),2); }
 
 @interface CodaWidgetBackgroundViewController : UITableViewController
 @end
@@ -2944,15 +2944,17 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
 - (void)viewDidLoad { [super viewDidLoad]; [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetSpinOptionCell"]; self.tableView.rowHeight=54; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 1; }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return 3; }
+- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)sec { return @"小组件帧率限制可能看起来有掉帧感"; }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
-    cell.textLabel.text=@[@"关闭",@"常规",@"慢速"][(NSUInteger)ip.row];
-    cell.accessoryType=(CodaWidgetSpinMode()==ip.row)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+    cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)ip.row];
+    NSInteger stored=@[@0,@2,@1][(NSUInteger)ip.row].integerValue;
+    cell.accessoryType=(CodaWidgetSpinMode()==stored)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
     return cell;
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [t deselectRowAtIndexPath:ip animated:YES];
-    NSUserDefaults *d=CodaWidgetDefaults(); [d setInteger:ip.row forKey:@"widgetSpinMode"]; [d synchronize];
+    NSUserDefaults *d=CodaWidgetDefaults(); [d setInteger:@[@0,@2,@1][(NSUInteger)ip.row].integerValue forKey:@"widgetSpinMode"]; [d synchronize];
     CWBReloadWidgetTimelines();
     [t reloadData];
     [self.navigationController popViewControllerAnimated:YES];
@@ -3184,7 +3186,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.textLabel.textColor = [UIColor labelColor];
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
             NSInteger mode = CodaWidgetSpinMode();
-            cell.detailTextLabel.text = mode == 0 ? @"关闭" : mode == 2 ? @"慢速" : @"常规";
+            cell.detailTextLabel.text = mode == 0 ? @"关闭" : mode == 2 ? @"常规" : @"稍快";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.accessoryView = nil;
             return cell;
