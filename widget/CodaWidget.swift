@@ -174,7 +174,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0;var tapLyricSkip:Bool=false
+struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0;var tapLyricSkip:Bool=false;var hbAge:Double=-1
  // v2.2 test: lyrics on + playing + a lyric line present -> title
  // line is the lock-screen lyric, subtitle becomes 歌名 · 歌手
  // (same pairing the lock screen shows). Otherwise true song name
@@ -268,7 +268,7 @@ struct Provider:TimelineProvider{
   let hbAge=hbAge0
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
   let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
-  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip)
+  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip,hbAge:hbAge)
  }
 
  // v2.2 test: whole-song lyric schedule written by the bridge
@@ -354,16 +354,22 @@ struct Provider:TimelineProvider{
  // current scheduled lyric for the entry being rendered now
  func scheduledLyric(e:Entry)->String?{
   guard e.playing,e.showLyrics else{return nil}
+  return scheduledLyricAt(title:e.title,elapsed:e.elapsed)
+ }
+ // Scheduled line at an arbitrary elapsed (check entries below):
+ // the whole-song schedule is known at build time, so a future
+ // checkpoint can carry the line that will be current then.
+ func scheduledLyricAt(title:String,elapsed:Double)->String?{
   let d=UserDefaults(suiteName:groupID)
   guard let json=d?.string(forKey:"lyricSchedule"),!json.isEmpty,
         let data=json.data(using:.utf8),
         let raw=(try? JSONSerialization.jsonObject(with:data)) as? [[Any]] else{return nil}
   let forTitle=d?.string(forKey:"lyricScheduleForTitle") ?? ""
-  if !forTitle.isEmpty && forTitle != e.title{return nil}
+  if !forTitle.isEmpty && forTitle != title{return nil}
   var cur:String?=nil
   for pair in raw where pair.count>=2{
    if let t=(pair[0] as? NSNumber)?.doubleValue,let txt=pair[1] as? String{
-    if t<=e.elapsed+0.05{cur=txt}else{break}
+    if t<=elapsed+0.05{cur=txt}else{break}
    }
   }
   return cur
@@ -387,16 +393,39 @@ struct Provider:TimelineProvider{
   var e=load(now)
   if e.playing,e.showLyrics,let sl=scheduledLyric(e:e),!sl.isEmpty{e.lyric=sl}
   let d=UserDefaults(suiteName:groupID)
-  // v2.1 kill fix: while playing, pre-schedule a paused full-cover
-  // entry expiryIn seconds out. If the host is killed, its 1s
-  // heartbeat stops and nothing reloads the timeline, so this entry
-  // is what flips the widget back to paused. While the host lives,
-  // the bridge reloads the timeline every 15s during background
-  // playback (heartbeat-expiry-renew) and the policy below renews
-  // at 22.5s, pushing the expiry forward long before it can fire, so
-  // normal background playback never reaches it. The predicted
-  // next-track entry is kept in every timeline (bridge18).
-  let expiryIn=45.0
+  // v2.2 test false-pause root fix (owner device report:
+  // unchanged bundle ID, lyrics off, background playback >40s ->
+  // widget flipped to paused full-cover while audio kept playing;
+  // changed ID fine). Cause: the old timeline pre-baked a PAUSED
+  // verdict 45s ahead (kill-Coda expiry entry) and relied on a
+  // bridge reload / policy wake landing before it fired to push
+  // it forward. Unchanged-ID reloads and wakes are deferred by
+  // the system, but archived entries fire on time, so the stale
+  // verdict displayed. Reading the heartbeat in the view body
+  // cannot fix that: WidgetKit archives (pre-renders) every
+  // entry when the timeline is built -- TAPLOG view-render
+  // already shows future entries evaluated at build time
+  // (entryIn>3 skipped) -- so a body-side heartbeat read would
+  // still be the build-time value, never the display-time value.
+  // The verdict must therefore never be pre-baked. Archived
+  // entries now stay PLAYING through the song (check entries
+  // every 45s re-anchor elapsed and, lyrics on, jump to the
+  // then-current scheduled line), through the predicted next
+  // track, and turn paused only at a genuine song end. The
+  // pause verdict is made only by the provider at a wake
+  // (policy checkpoint below, bridge reload, tap, foreground),
+  // where load() reads the heartbeat at that moment: fresh =
+  // playing, stale>15s = killed/suspended = paused full-cover
+  // with Link tap. Tradeoff stated plainly: if the host is
+  // killed AND every wake is deferred, no archived entry can
+  // tell that apart from alive-but-deferred, so the widget then
+  // stays playing until the song/next-song end entry or a tap
+  // (intent no-ack reverts to paused+Link). A pre-baked 45s
+  // verdict cannot have both no-false-pause and guaranteed
+  // 45s kill fallback when wakes are deferred; this chooses
+  // never false-pausing, with kill fallback at the first wake
+  // that lands (policy checkpoint 45s lyrics-off / 22.5s on).
+  let checkIn=45.0
   // Tap morph first (owner direction): a timeline built within
   // 1.5s of a tap carries no future lyric entries, only the
   // current line, so the optimistic play/pause morph renders at
@@ -407,41 +436,57 @@ struct Provider:TimelineProvider{
   func pausedEntry(_ src:Entry,at date:Date,elapsed:Double)->Entry{
    Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode,lyric:"",showLyrics:src.showLyrics)
   }
+  // Playing check entries: archived snapshots, so they carry no
+  // verdict; they only re-anchor elapsed/timer and (lyrics on)
+  // the scheduled line at each 45s checkpoint if no wake landed.
+  // Skipped on the optimistic tap timeline (tapLyricSkip) so the
+  // morph archive stays light; the background rebuild adds them.
+  // Cap 24: past the last check the playing entry simply stays
+  // current (timer text keeps counting to duration), so the cap
+  // can never reintroduce a false pause.
+  func checkEntries(_ src:Entry,from offset:Double,until horizon:Double,elapsed0:Double)->[Entry]{
+   if e.tapLyricSkip{return []}
+   var out:[Entry]=[]; var at=offset+checkIn
+   while at<horizon-0.5 && out.count<24{
+    let el=elapsed0+(at-offset)
+    var lyric=""
+    if src.showLyrics,let sl=scheduledLyricAt(title:src.title,elapsed:el){lyric=sl}
+    out.append(Entry(date:now.addingTimeInterval(at),title:src.title,artist:src.artist,album:src.album,elapsed:el,duration:src.duration,playing:true,cover:src.cover,tapLink:false,bgMode:src.bgMode,spinMode:src.spinMode,lyric:lyric,showLyrics:src.showLyrics))
+    at+=checkIn
+   }
+   return out
+  }
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
-   let renewIn=min(endIn+2,e.tapLyricSkip&&e.showLyrics ? 1.8 : 22.5)
+   let renewIn=min(endIn+2,e.tapLyricSkip&&e.showLyrics ? 1.8 : (e.showLyrics ? 22.5 : checkIn)) // lyrics on: 22.5s rolls the 44s window; off: 45s checkpoint wake decides via heartbeat
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
    if endIn>0,let next=loadNext(now.addingTimeInterval(endIn),current:e){
-    if endIn>expiryIn{
-     let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
-     let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
-     wlog("provider timeline entries=4 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:lyricWindow)+[expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
-    }else{
-     let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
-     wlog("provider timeline entries=3 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+[next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
-    }
+    let checks=checkEntries(e,from:0,until:endIn,elapsed0:e.elapsed)
+    let nextEndIn=endIn+(next.duration>0 ? next.duration : checkIn)
+    let nextChecks=next.duration>0 ? checkEntries(next,from:endIn,until:nextEndIn,elapsed0:0) : []
+    // Paused only at the genuine end of the predicted next song
+    // (queue exhausted, or host dead with every wake deferred);
+    // tap then opens Coda. No paused entry exists before that.
+    let endPaused=pausedEntry(next,at:now.addingTimeInterval(nextEndIn),elapsed:next.duration>0 ? next.duration : checkIn)
+    wlog("provider timeline playing=true title=\(e.title) elapsed=\(e.elapsed) policy=checkpoint renewIn=\(renewIn) endIn=\(endIn) checks=\(checks.count)+\(nextChecks.count) falsePauseEntry=none hbAge=\(e.hbAge) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
+    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+checks+[next]+nextChecks+[endPaused],policy:.after(now.addingTimeInterval(renewIn))))
     return
    }
-   if endIn>expiryIn{
-    let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
-    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) next=none family=\(context.family)")
-    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:lyricWindow)+[expiry],policy:.after(now.addingTimeInterval(renewIn))))
-   }else{
-    // Song ends before the expiry point: paused-at-end entry as
-    // before (tapLink=false; policy wake at end+2 re-renders with
-    // the real state, stale-heartbeat load() covers a killed host).
-    let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics)
-    wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
-    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
-   }
+   // No predicted next: playing checks through the song, paused
+   // only at its genuine end (tapLink=false as before; policy
+   // wake at end+2 re-renders the real state, and a tap before
+   // that is judged by the intent's heartbeat/no-ack path).
+   let checks=checkEntries(e,from:0,until:endIn,elapsed0:e.elapsed)
+   let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics)
+   wlog("provider timeline playing=true title=\(e.title) elapsed=\(e.elapsed) policy=checkpoint renewIn=\(renewIn) endIn=\(endIn) checks=\(checks.count) falsePauseEntry=none hbAge=\(e.hbAge) next=none family=\(context.family)")
+   done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+checks+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
   }else if e.playing{
-   let renewIn=22.5
+   // Duration unknown: no genuine end to pre-schedule, so no
+   // paused entry at all; the checkpoint wake decides.
+   let renewIn=e.showLyrics ? 22.5 : checkIn
    d?.set(now.timeIntervalSince1970+renewIn,forKey:"nextPolicyStamp"); d?.synchronize()
-   let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:e.elapsed+expiryIn)
-   wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) expiryIn=\(expiryIn) dur=0 family=\(context.family)")
-   done(Timeline(entries:[e,expiry],policy:.after(now.addingTimeInterval(renewIn))))
+   wlog("provider timeline entries=1 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=checkpoint renewIn=\(renewIn) falsePauseEntry=none hbAge=\(e.hbAge) dur=0 family=\(context.family)")
+   done(Timeline(entries:[e],policy:.after(now.addingTimeInterval(renewIn))))
   }else if !e.tapLink{
    // App may suspend seconds after pausing; pre-schedule the Link
    // form so a later tap opens Coda without needing a provider wake.
