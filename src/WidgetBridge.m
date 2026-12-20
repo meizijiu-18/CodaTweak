@@ -101,7 +101,9 @@ static int reloadGen=0; static NSString *pendingReloadReason=nil; static double 
 // reloadW drop only the redundant post-tap reloads (data unchanged);
 // anything that actually changed still reloads as before.
 static double lastTapAt=0; static NSString *tapNextSnapshot=nil;
-static NSString *nextSnapshotStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()]; return [NSString stringWithFormat:@"%@|%@",[d stringForKey:@"nextTitle"]?:@"",[d objectForKey:@"nextId"]?:@0]; // cover name churns (cleared then restored) on every queue refresh, so identity is title|id only }
+// Cover name churns (cleared then restored) on every queue
+// refresh, so next-track identity here is title|id only.
+static NSString *nextSnapshotStr(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:WG()]; return [NSString stringWithFormat:@"%@|%@",[d stringForKey:@"nextTitle"]?:@"",[d objectForKey:@"nextId"]?:@0]; }
 static BOOL inTapWindow(void){ return lastTapAt>0 && CFAbsoluteTimeGetCurrent()-lastTapAt<3.0; }
 static void reloadWNow(NSString *reason, BOOL prevPlaying, BOOL newPlaying){
  // Public WidgetCenter first (bridge already links WidgetKit); private
