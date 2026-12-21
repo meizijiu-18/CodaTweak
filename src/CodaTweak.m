@@ -2165,6 +2165,211 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 
 @end
 
+#pragma mark - Segmented lens control (v2.4 segmented test)
+
+/// v2.4 分段透镜测试版: 3-segment UISegmentedControl as the
+/// scroll-collapse expanded tab bar's lens layer. iOS 26's
+/// interactive liquid-glass lens is only offered to the system
+/// tab bar and UISegmentedControl (mechanism adapted from
+/// ryanashcraft/FabBar, MIT — mechanism only, no library code):
+/// native segment titles are hidden, the plugin's own
+/// icon+label overlay sits above, touch-down moves the system
+/// indicator to the finger's segment at once (the default
+/// control only lenses when dragging from the selected
+/// segment), dragging updates it segment by segment, and the
+/// selection is committed on touch-up through the exact same
+/// drawnTabButtonTapped: path as before. Cancel restores the
+/// original segment. Nothing outside the drawn expanded tab
+/// area uses this control.
+@interface CodaSegmentedLensControl : UISegmentedControl
+@property (nonatomic, assign) NSInteger codaOriginalIndex;
+@property (nonatomic, assign) BOOL codaTouching;
+@property (nonatomic, assign) BOOL codaSuppressValueChanged;
+@property (nonatomic, assign) CFTimeInterval codaTouchStart;
+@property (nonatomic, copy) void (^codaOnPreview)(NSInteger index);
+@property (nonatomic, copy) void (^codaOnCommit)(NSInteger index,
+                                                  BOOL reselect,
+                                                  CFTimeInterval duration);
+@property (nonatomic, copy) void (^codaOnCancel)(NSInteger index,
+                                                  CFTimeInterval duration);
+- (CGRect)codaIndicatorRect;
+- (NSInteger)codaSegmentViewCount;
+- (BOOL)codaLensViewFound;
+@end
+
+@implementation CodaSegmentedLensControl {
+    __weak UIView *_codaCachedLensView;
+}
+
+- (instancetype)initWithItems:(NSArray *)items {
+    self = [super initWithItems:items];
+    if (self) {
+        _codaOriginalIndex = -1;
+        self.apportionsSegmentWidthsByContent = NO;
+        self.backgroundColor = [UIColor clearColor];
+        self.layer.shadowOpacity = 0.0;
+    }
+    return self;
+}
+
+- (void)codaHideNativeContentInView:(UIView *)view {
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UILabel class]]) sub.hidden = YES;
+        [self codaHideNativeContentInView:sub];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    // Native titles hidden (plugin overlay shows icon+label);
+    // direct background/separator image views hidden so only
+    // the system indicator/lens renders over the tab glass.
+    [self codaHideNativeContentInView:self];
+    for (UIView *sub in self.subviews) {
+        if ([sub isKindOfClass:[UIImageView class]]) sub.alpha = 0.0;
+    }
+}
+
+- (void)didAddSubview:(UIView *)subview {
+    [super didAddSubview:subview];
+    [self codaHideNativeContentInView:subview];
+}
+
+- (void)codaCollectSegmentsInView:(UIView *)view
+                             into:(NSMutableArray<UIView *> *)out {
+    for (UIView *sub in view.subviews) {
+        if ([NSStringFromClass([sub class])
+                isEqualToString:@"UISegment"]) {
+            [out addObject:sub];
+        } else {
+            [self codaCollectSegmentsInView:sub into:out];
+        }
+    }
+}
+
+- (NSInteger)codaSegmentViewCount {
+    NSMutableArray<UIView *> *segments = [NSMutableArray array];
+    [self codaCollectSegmentsInView:self into:segments];
+    return (NSInteger)segments.count;
+}
+
+- (UIView *)codaFindLensInView:(UIView *)view {
+    for (UIView *sub in view.subviews) {
+        if ([NSStringFromClass([sub class])
+                isEqualToString:@"_UILiquidLensView"]) return sub;
+        UIView *found = [self codaFindLensInView:sub];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (BOOL)codaLensViewFound {
+    if (!_codaCachedLensView)
+        _codaCachedLensView = [self codaFindLensInView:self];
+    return _codaCachedLensView != nil;
+}
+
+/// System indicator rect in this control's coordinates, via
+/// the lens view's presentation layer; falls back to the
+/// selected segment's equal-width slot when the internal
+/// lens view cannot be found (hierarchy changed).
+- (CGRect)codaIndicatorRect {
+    if (!_codaCachedLensView)
+        _codaCachedLensView = [self codaFindLensInView:self];
+    UIView *lens = _codaCachedLensView;
+    if (lens) {
+        CALayer *pres = lens.layer.presentationLayer ?: lens.layer;
+        CALayer *selfPres = self.layer.presentationLayer ?: self.layer;
+        return [selfPres convertRect:pres.bounds fromLayer:pres];
+    }
+    NSInteger sel = self.selectedSegmentIndex;
+    if (sel < 0 || sel > 2 || self.bounds.size.width <= 0)
+        return CGRectZero;
+    CGFloat w = self.bounds.size.width / 3.0;
+    return CGRectMake(w * (CGFloat)sel, 0, w, self.bounds.size.height);
+}
+
+- (NSInteger)codaSegmentIndexAtPoint:(CGPoint)point {
+    if (self.bounds.size.width <= 0) return 0;
+    CGFloat w = self.bounds.size.width / 3.0;
+    NSInteger idx = (NSInteger)(point.x / w);
+    return MIN(MAX(idx, 0), 2);
+}
+
+- (BOOL)codaMoveIndicatorOnTouchDown {
+    // Accessibility text sizes get the system segment popover;
+    // moving the indicator on touch-down breaks it (FabBar).
+    return !UIContentSizeCategoryIsAccessibilityCategory(
+        self.traitCollection.preferredContentSizeCategory);
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches
+           withEvent:(UIEvent *)event {
+    UITouch *touch = touches.anyObject;
+    if (touch && [self codaMoveIndicatorOnTouchDown]) {
+        self.codaOriginalIndex = self.selectedSegmentIndex;
+        self.codaTouching = YES;
+        self.codaTouchStart = CACurrentMediaTime();
+        NSInteger idx = [self codaSegmentIndexAtPoint:
+            [touch locationInView:self]];
+        self.selectedSegmentIndex = idx;
+        if (self.codaOnPreview) self.codaOnPreview(idx);
+    }
+    [super touchesBegan:touches withEvent:event];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches
+           withEvent:(UIEvent *)event {
+    UITouch *touch = touches.anyObject;
+    if (touch && self.codaTouching) {
+        NSInteger idx = [self codaSegmentIndexAtPoint:
+            [touch locationInView:self]];
+        if (idx != self.selectedSegmentIndex) {
+            self.selectedSegmentIndex = idx;
+            if (self.codaOnPreview) self.codaOnPreview(idx);
+        }
+    }
+    [super touchesMoved:touches withEvent:event];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches
+           withEvent:(UIEvent *)event {
+    if (self.codaTouching) {
+        NSInteger idx = self.selectedSegmentIndex;
+        BOOL reselect = (idx == self.codaOriginalIndex);
+        CFTimeInterval duration =
+            CACurrentMediaTime() - self.codaTouchStart;
+        self.codaTouching = NO;
+        self.codaOriginalIndex = -1;
+        if (self.codaOnCommit)
+            self.codaOnCommit(idx, reselect, duration);
+    }
+    // The commit above is the one selection path; swallow any
+    // valueChanged the superclass would also send for it.
+    self.codaSuppressValueChanged = YES;
+    [super touchesEnded:touches withEvent:event];
+    self.codaSuppressValueChanged = NO;
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches
+               withEvent:(UIEvent *)event {
+    if (self.codaTouching) {
+        NSInteger original = self.codaOriginalIndex;
+        CFTimeInterval duration =
+            CACurrentMediaTime() - self.codaTouchStart;
+        self.codaTouching = NO;
+        self.codaOriginalIndex = -1;
+        if (original >= 0) self.selectedSegmentIndex = original;
+        if (self.codaOnCancel)
+            self.codaOnCancel(original, duration);
+    }
+    self.codaSuppressValueChanged = YES;
+    [super touchesCancelled:touches withEvent:event];
+    self.codaSuppressValueChanged = NO;
+}
+
+@end
+
 #pragma mark - CodaTweakManager
 
 @interface CodaTweakManager : NSObject <UIGestureRecognizerDelegate>
@@ -2634,6 +2839,14 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *drawnTabButtons;
 @property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnTabIcons;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *drawnTabLabels;
+// v2.4 segmented test: system-lens segmented control inside
+// the drawn expanded tab glass (iOS 26+ only; nil below, the
+// private highlight/pan path then runs exactly as v2.3).
+@property (nonatomic, strong) CodaSegmentedLensControl *drawnSegmentedLens;
+@property (nonatomic, strong) CADisplayLink *drawnSegmentedMagLink;
+@property (nonatomic, assign) CGRect drawnSegmentedLastIndicator;
+@property (nonatomic, assign) NSInteger drawnSegmentedStableFrames;
+@property (nonatomic, assign) BOOL drawnSegmentedHierarchyLogged;
 @property (nonatomic, strong) UIVisualEffectView *drawnCapsule;
 @property (nonatomic, weak) UIButton *drawnCapsuleButton;
 @property (nonatomic, weak) UIImageView *drawnCapsuleIcon;
@@ -2699,6 +2912,16 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // (defined below their callers).
 - (void)diagLog:(NSString *)format, ...;
 - (NSString *)diagLogText;
+// v2.4 segmented test (defined with the drawn tab actions).
+- (void)drawnSegmentedPreview:(NSInteger)index;
+- (void)drawnSegmentedCommit:(NSInteger)index
+                    reselect:(BOOL)reselect
+                    duration:(CFTimeInterval)duration;
+- (void)drawnSegmentedCancel:(NSInteger)index
+                    duration:(CFTimeInterval)duration;
+- (void)drawnSegmentedValueChanged:(CodaSegmentedLensControl *)sender;
+- (void)drawnSegmentedMagStart;
+- (void)drawnSegmentedMagStop;
 // v1.26 (thirteenth pass): full log for the clipboard copy, the
 // persisted log switch, and the foreground auto-tap (plus its
 // button collector and the portrait check it uses).
@@ -3047,7 +3270,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.3";
+    self.title = @"CodaTweak v2.4 分段透镜测试版";
     return self;
 }
 
@@ -5535,6 +5758,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     self.drawnActive = NO;
     [self drawnStopDisplayLink];
+    [self drawnSegmentedMagStop];
     [self removePluginBar];
     // Recursive sweep of EVERY window: the previous pass only
     // checked window top-level CodaBarHostView, so a drawn host
@@ -12024,6 +12248,52 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     [tabGlass.contentView addSubview:highlight];
     self.drawnTabHighlight = highlight;
+    // v2.4 segmented test (scroll-collapse expanded tab area
+    // ONLY): on iOS 26+ the selected-tab capsule is the
+    // system segmented-control lens instead of the private
+    // highlight pill above, which stays built but hidden so
+    // every morph/appearance frame write keeps its exact
+    // v2.3 shape. Segment centres land on the native item
+    // centres via the frame in drawnLayoutElements
+    // (x=9, width=tabW*3-18, y=4, height=tabH-8: segment
+    // width tabW-6, centres tabW/2+6, 3tabW/2, 5tabW/2-6).
+    // Below iOS 26 nothing is created and the v2.3 private
+    // highlight + pan path runs unchanged.
+    if (@available(iOS 26.0, *)) {
+        highlight.hidden = YES;
+        CodaSegmentedLensControl *segmented =
+            [[CodaSegmentedLensControl alloc]
+                initWithItems:@[@"推荐", @"探索", @"音乐库"]];
+        NSInteger sel = self.tabBarController ?
+            self.tabBarController.selectedIndex : 0;
+        segmented.selectedSegmentIndex =
+            (sel >= 0 && sel <= 2) ? sel : 0;
+        __weak typeof(self) weakSelf = self;
+        segmented.codaOnPreview = ^(NSInteger index) {
+            [weakSelf drawnSegmentedPreview:index];
+        };
+        segmented.codaOnCommit = ^(NSInteger index, BOOL reselect,
+                                   CFTimeInterval duration) {
+            [weakSelf drawnSegmentedCommit:index
+                                  reselect:reselect
+                                  duration:duration];
+        };
+        segmented.codaOnCancel = ^(NSInteger index,
+                                   CFTimeInterval duration) {
+            [weakSelf drawnSegmentedCancel:index
+                                  duration:duration];
+        };
+        [segmented addTarget:self
+                      action:@selector(drawnSegmentedValueChanged:)
+            forControlEvents:UIControlEventValueChanged];
+        [tabGlass.contentView addSubview:segmented];
+        self.drawnSegmentedLens = segmented;
+        [self diagLog:@"FG DRAWN segmented build os26=1 sel=%ld",
+            (long)segmented.selectedSegmentIndex];
+    } else {
+        [self diagLog:@"FG DRAWN segmented build os26=0 "
+            "fallback=private-highlight"];
+    }
     self.drawnTabButtons = [NSMutableArray array];
     self.drawnTabIcons = [NSMutableArray array];
     self.drawnTabLabels = [NSMutableArray array];
@@ -12040,6 +12310,10 @@ static void collectAccessibleElementsInView(UIView *view,
         // events identical.
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
         button.adjustsImageWhenHighlighted = NO;
+        // v2.4 segmented test: icon/label overlay only — the
+        // segmented lens underneath must receive the touch.
+        if (self.drawnSegmentedLens)
+            button.userInteractionEnabled = NO;
         button.tag = 2000 + i;
         [button addTarget:self action:@selector(drawnTabButtonTapped:)
             forControlEvents:UIControlEventTouchUpInside];
@@ -12083,11 +12357,15 @@ static void collectAccessibleElementsInView(UIView *view,
     // begins, so TouchUpInside never double-fires — release
     // selection is handled in drawnTabDragPan:. Quick taps
     // never begin the pan and keep the exact v1.30 behaviour.
-    UIPanGestureRecognizer *tabDrag = [[UIPanGestureRecognizer alloc]
-        initWithTarget:self action:@selector(drawnTabDragPan:)];
-    tabDrag.maximumNumberOfTouches = 1;
-    [tabGlass addGestureRecognizer:tabDrag];
-    self.drawnTabDragPan = tabDrag;
+    if (!self.drawnSegmentedLens) {
+        UIPanGestureRecognizer *tabDrag =
+            [[UIPanGestureRecognizer alloc]
+                initWithTarget:self
+                        action:@selector(drawnTabDragPan:)];
+        tabDrag.maximumNumberOfTouches = 1;
+        [tabGlass addGestureRecognizer:tabDrag];
+        self.drawnTabDragPan = tabDrag;
+    }
 
     // Collapsed capsule (left) + compact pill (right).
     UIVisualEffectView *capsule = [self drawnGlassWithCornerRadius:24.0];
@@ -12182,6 +12460,12 @@ static void collectAccessibleElementsInView(UIView *view,
             CGRectMake(selCenterX - (tabW - 2.0) / 2.0, 4.0,
                        tabW - 2.0, tabH - 8.0);
         self.drawnTabHighlight.layer.cornerRadius = 27.0;
+    }
+    if (self.drawnSegmentedLens) {
+        self.drawnSegmentedLens.frame = CGRectMake(
+            9.0, 4.0,
+            MAX(1.0, self.drawnTabFrame.size.width - 18.0),
+            MAX(1.0, tabH - 8.0));
     }
     self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
     CGFloat capW = self.drawnCapsuleFrame.size.width;
@@ -12321,6 +12605,12 @@ static void collectAccessibleElementsInView(UIView *view,
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || !self.drawnHost) return;
     NSInteger selected = tabs.selectedIndex;
+    if (self.drawnSegmentedLens &&
+        !self.drawnSegmentedLens.codaTouching &&
+        selected >= 0 && selected <= 2 &&
+        self.drawnSegmentedLens.selectedSegmentIndex != selected) {
+        self.drawnSegmentedLens.selectedSegmentIndex = selected;
+    }
     UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
                                        blue:0.286 alpha:1.0];
     // Unselected follows native: label colour — black/dark in
@@ -12667,6 +12957,14 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
             1.0 - CodaDrawnSmoothStep(0.50, 0.72, pc);
     }
 
+    if (self.drawnSegmentedLens) {
+        self.drawnSegmentedLens.frame = CGRectMake(
+            9.0, 4.0,
+            MAX(1.0, glassBounds.size.width - 18.0),
+            MAX(1.0, glassBounds.size.height - 8.0));
+        self.drawnSegmentedLens.alpha =
+            1.0 - CodaDrawnSmoothStep(0.50, 0.72, pc);
+    }
     CGFloat capW = self.drawnCapsuleFrame.size.width;
     CGFloat capH = self.drawnCapsuleFrame.size.height;
     self.drawnCapsuleButton.frame = self.drawnCapsule.bounds;
@@ -13429,6 +13727,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     BOOL wasActive = self.drawnActive;
     self.drawnActive = NO;
     [self drawnStopDisplayLink];
+    [self drawnSegmentedMagStop];
     self.drawnHost.overrideUserInterfaceStyle =
         UIUserInterfaceStyleUnspecified;
     [self.drawnHost removeFromSuperview];
@@ -14282,6 +14581,169 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         }
         default:
             break;
+    }
+}
+
+/// v2.4 segmented test: touch-down / drag preview. The
+/// system lens is already moving (the control moved its
+/// indicator); here we only mirror the live red tint and
+/// start tracking the indicator for icon magnification.
+- (void)drawnSegmentedPreview:(NSInteger)index {
+    if (!self.drawnSegmentedLens) return;
+    if (!self.drawnSegmentedHierarchyLogged) {
+        self.drawnSegmentedHierarchyLogged = YES;
+        [self diagLog:@"FG DRAWN segmented hierarchy "
+            "segments=%ld lens=%d frame=%.0fx%.0f sel=%ld",
+            (long)[self.drawnSegmentedLens codaSegmentViewCount],
+            (int)[self.drawnSegmentedLens codaLensViewFound],
+            self.drawnSegmentedLens.frame.size.width,
+            self.drawnSegmentedLens.frame.size.height,
+            (long)self.tabBarController.selectedIndex];
+    }
+    self.drawnTabDragging = YES;
+    self.drawnTabDragNearest = index;
+    [self drawnTabDragApplyTintForNearest:index];
+    [self diagLog:@"FG DRAWN segmented preview idx=%ld sel=%ld",
+        (long)index,
+        (long)self.tabBarController.selectedIndex];
+    [self drawnSegmentedMagStart];
+}
+
+/// v2.4 segmented test: touch-up commits through the exact
+/// v2.3 tap path (switch, or reselect pop-to-root/top), so
+/// selection timing is touch-up, never touch-down.
+- (void)drawnSegmentedCommit:(NSInteger)index
+                    reselect:(BOOL)reselect
+                    duration:(CFTimeInterval)duration {
+    self.drawnTabDragging = NO;
+    CGRect indicator = self.drawnSegmentedLens ?
+        [self.drawnSegmentedLens codaIndicatorRect] : CGRectZero;
+    [self diagLog:@"FG DRAWN segmented commit idx=%ld "
+        "reselect=%d dur=%.2f sel=%ld indicator=%.0f,%.0f,%.0fx%.0f "
+        "lens=%d",
+        (long)index, (int)reselect, duration,
+        (long)self.tabBarController.selectedIndex,
+        indicator.origin.x, indicator.origin.y,
+        indicator.size.width, indicator.size.height,
+        (int)[self.drawnSegmentedLens codaLensViewFound]];
+    if (index < 0 || index > 2 ||
+        index >= (NSInteger)self.drawnTabButtons.count ||
+        ![self drawnActionsAllowed]) {
+        NSInteger sel = self.tabBarController ?
+            self.tabBarController.selectedIndex : 0;
+        if (self.drawnSegmentedLens && sel >= 0 && sel <= 2)
+            self.drawnSegmentedLens.selectedSegmentIndex = sel;
+        [self drawnRefreshTabSelection];
+        return;
+    }
+    [self drawnTabButtonTapped:
+        self.drawnTabButtons[(NSUInteger)index]];
+    [self drawnRefreshTabSelection];
+}
+
+/// v2.4 segmented test: cancel restores the original tab;
+/// no selection change, tint back to the real selection.
+- (void)drawnSegmentedCancel:(NSInteger)index
+                    duration:(CFTimeInterval)duration {
+    self.drawnTabDragging = NO;
+    [self diagLog:@"FG DRAWN segmented cancel idx=%ld dur=%.2f "
+        "sel=%ld",
+        (long)index, duration,
+        (long)self.tabBarController.selectedIndex];
+    [self drawnRefreshTabSelection];
+}
+
+/// Accessibility-popover path only: the control did not move
+/// its indicator on touch-down, so the system's own
+/// valueChanged is the commit. Normal touches suppress it.
+- (void)drawnSegmentedValueChanged:(CodaSegmentedLensControl *)sender {
+    if (sender.codaSuppressValueChanged || sender.codaTouching)
+        return;
+    NSInteger index = sender.selectedSegmentIndex;
+    BOOL reselect = self.tabBarController &&
+        index == self.tabBarController.selectedIndex;
+    [self diagLog:@"FG DRAWN segmented valueChanged idx=%ld "
+        "reselect=%d", (long)index, (int)reselect];
+    [self drawnSegmentedCommit:index reselect:reselect duration:0];
+}
+
+/// Indicator tracking while touching/settling: icon+label
+/// under the system lens scale to 1.08 by proximity (same
+/// magnification the private jelly pill applied), live tint
+/// follows the indicator centre, and everything restores
+/// once the indicator is stable after touch-up. Runs only
+/// during a tab touch — never while scrolling.
+- (void)drawnSegmentedMagStart {
+    if (self.drawnSegmentedMagLink || !self.drawnSegmentedLens)
+        return;
+    self.drawnSegmentedStableFrames = 0;
+    self.drawnSegmentedLastIndicator = CGRectNull;
+    CADisplayLink *link = [CADisplayLink
+        displayLinkWithTarget:self
+                     selector:@selector(drawnSegmentedMagTick:)];
+    [link addToRunLoop:[NSRunLoop mainRunLoop]
+               forMode:NSRunLoopCommonModes];
+    self.drawnSegmentedMagLink = link;
+}
+
+- (void)drawnSegmentedMagStop {
+    [self.drawnSegmentedMagLink invalidate];
+    self.drawnSegmentedMagLink = nil;
+    for (NSInteger i = 0;
+         i < (NSInteger)self.drawnTabIcons.count; i++) {
+        self.drawnTabIcons[(NSUInteger)i].transform =
+            CGAffineTransformIdentity;
+    }
+    for (NSInteger i = 0;
+         i < (NSInteger)self.drawnTabLabels.count; i++) {
+        self.drawnTabLabels[(NSUInteger)i].transform =
+            CGAffineTransformIdentity;
+    }
+}
+
+- (void)drawnSegmentedMagTick:(CADisplayLink *)link {
+    CodaSegmentedLensControl *segmented = self.drawnSegmentedLens;
+    if (!segmented || !self.drawnHost) {
+        [self drawnSegmentedMagStop];
+        return;
+    }
+    CGRect indicator = [segmented codaIndicatorRect];
+    BOOL touching = segmented.codaTouching;
+    if (!touching &&
+        CGRectEqualToRect(indicator,
+                          self.drawnSegmentedLastIndicator)) {
+        if (++self.drawnSegmentedStableFrames >= 3) {
+            [self drawnSegmentedMagStop];
+            [self drawnRefreshTabSelection];
+            return;
+        }
+    } else {
+        self.drawnSegmentedStableFrames = 0;
+    }
+    self.drawnSegmentedLastIndicator = indicator;
+    if (CGRectIsEmpty(indicator) || self.drawnCollapsed ||
+        self.drawnMorphProgress > 0.01) return;
+    // Indicator centre in tab-glass coordinates.
+    CGFloat centerX = CGRectGetMinX(segmented.frame) +
+        CGRectGetMidX(indicator);
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    if (tabW <= 0) return;
+    NSInteger nearest = [self drawnTabDragNearestForCenterX:
+        CGRectGetMinX(self.drawnTabFrame) + centerX];
+    if (touching && nearest != self.drawnTabDragNearest) {
+        self.drawnTabDragNearest = nearest;
+        [self drawnTabDragApplyTintForNearest:nearest];
+    }
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabIcons.count; i++) {
+        CGFloat cx = [self drawnTabCenterXForIndex:i tabW:tabW];
+        CGFloat d = fabs(centerX - cx);
+        CGFloat prox = MAX(0.0, 1.0 - d / tabW);
+        CGFloat scale = 1.0 + 0.08 * prox;
+        CGAffineTransform t =
+            CGAffineTransformMakeScale(scale, scale);
+        self.drawnTabIcons[(NSUInteger)i].transform = t;
+        self.drawnTabLabels[(NSUInteger)i].transform = t;
     }
 }
 
