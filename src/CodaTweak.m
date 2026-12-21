@@ -14257,9 +14257,10 @@ static BOOL CodaLensIsIntType(char t) {
             [weakSelf diagLog:@"FG LENS setLifted=%d done src=%@",
                 (int)lifted, source];
         };
-        ((void (*)(id, SEL, BOOL, BOOL, id, id))imp)(
+        ((void (*)(id, SEL, BOOL, BOOL,
+                   void (^)(void), void (^)(void)))imp)(
             self.drawnLensView, sel, lifted, animated,
-            nil, (__bridge id)completion);
+            nil, completion);
         [self diagLog:@"FG LENS setLifted=%d animated=%d src=%@ "
             "frame=%.0f,%.0f,%.0fx%.0f",
             (int)lifted, (int)animated, source,
