@@ -3067,7 +3067,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.4";
+    self.title = @"CodaTweak v2.4 播放按钮小图案测试版";
     return self;
 }
 
@@ -6530,7 +6530,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
     UIButton *playPause = [UIButton buttonWithType:UIButtonTypeSystem];
     playPause.translatesAutoresizingMaskIntoConstraints = NO;
-    [playPause setImage:[UIImage systemImageNamed:@"play.fill"] forState:UIControlStateNormal];
+    UIImageSymbolConfiguration *playPauseConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:14.0
+                                                        weight:UIImageSymbolWeightRegular];
+    [playPause setImage:[[UIImage systemImageNamed:@"play.fill"]
+                            imageByApplyingSymbolConfiguration:playPauseConfig]
+               forState:UIControlStateNormal];
     playPause.tintColor = [UIColor labelColor];
     [playPause addTarget:self action:@selector(playPauseTapped:) forControlEvents:UIControlEventTouchUpInside];
     [playPause setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -8196,13 +8201,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             NSString *symbol = self.playPauseShowsPlaying
                 ? @"pause.fill" : @"play.fill";
             UIImage *image = [UIImage systemImageNamed:symbol];
-            if (drawn) {
-                UIImageSymbolConfiguration *config =
-                    [UIImageSymbolConfiguration
-                        configurationWithPointSize:20.0
-                                            weight:UIImageSymbolWeightRegular];
-                image = [image imageByApplyingSymbolConfiguration:config];
-            }
+            // Smaller glyph only; every button frame (tap area)
+            // stays exactly as before.
+            UIImageSymbolConfiguration *config =
+                [UIImageSymbolConfiguration
+                    configurationWithPointSize:(drawn ? 16.0 : 14.0)
+                                        weight:UIImageSymbolWeightRegular];
+            image = [image imageByApplyingSymbolConfiguration:config];
             [button setImage:image forState:UIControlStateNormal];
         }
     }
@@ -11504,9 +11509,10 @@ static void collectAccessibleElementsInView(UIView *view,
     // — Coda's own controlIconSize 20 at REGULAR weight
     // (GlassTabBar.swift). Our semibold 17/19pt rendered
     // 30.2x17 / 15.3x20.3pt, visibly bigger and bolder. All
-    // three use 20pt regular; 36pt frames stay as tap targets.
+    // prev/next stay 20pt regular; play glyph is 16pt.
+    // 36pt frames stay as tap targets.
     UIImageSymbolConfiguration *playConfig =
-        [UIImageSymbolConfiguration configurationWithPointSize:20.0
+        [UIImageSymbolConfiguration configurationWithPointSize:16.0
                                                         weight:UIImageSymbolWeightRegular];
     [play setImage:[[UIImage systemImageNamed:@"play.fill"]
                         imageByApplyingSymbolConfiguration:playConfig]
