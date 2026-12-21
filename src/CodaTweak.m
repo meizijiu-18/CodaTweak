@@ -2535,6 +2535,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, copy) NSString *lastDrawnCoverIdentity;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastTheseusAuditTime;
+// v2.5 test5: bounded host-discovery retries after an early
+// diag-on audit (bar not built yet) + recursion guard for the
+// recovery path (audit -> install -> apply -> audit).
+@property (nonatomic, assign) NSInteger theseusAuditRetryCount;
+@property (nonatomic, assign) BOOL theseusHostRecoveryInProgress;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
 @property (nonatomic, assign) NSInteger lastDiagSelectedIndex;
@@ -3041,6 +3046,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)setDiagLogEnabled:(BOOL)enabled;
 // v2.5 test3: Theseus audit/self-heal entry (defined below).
 - (void)theseusAuditWithReason:(NSString *)reason forceLog:(BOOL)forceLog;
+- (UITabBarController *)discoverTabBarController;
+- (UIView *)recoverTheseusRootForStyle:(NSString *)style;
 - (void)setBarLyricsEnabled:(BOOL)enabled;
 - (void)setAutoPlayMode:(NSInteger)mode;
 - (void)setExploreTopSearchEnabled:(BOOL)enabled;
@@ -3350,7 +3357,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.5 测试版4";
+    self.title = @"CodaTweak v2.5 测试版5";
     return self;
 }
 
@@ -4310,6 +4317,66 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UITabBarController *tabs = [self tabBarControllerIn:child];
         if (tabs) return tabs;
     }
+    // v2.5 test5: SwiftUI can present/contain the tab interface
+    // outside childViewControllers on low systems; the presented
+    // chain is part of host discovery too.
+    if (controller.presentedViewController &&
+        controller.presentedViewController != controller) {
+        return [self tabBarControllerIn:controller.presentedViewController];
+    }
+    return nil;
+}
+
+/// v2.5 test5 host discovery: find a UITabBar in a view tree and
+/// walk its responder chain to the owning tab bar controller.
+/// Bounded; only used when controller-tree search fails.
+- (UITabBarController *)tabBarControllerFromTabBarInView:(UIView *)view
+                                                  budget:(NSInteger *)budget {
+    if (!view || *budget <= 0) return nil;
+    (*budget)--;
+    if ([view isKindOfClass:[UITabBar class]]) {
+        UIResponder *r = view.nextResponder;
+        while (r) {
+            if ([r isKindOfClass:[UITabBarController class]])
+                return (UITabBarController *)r;
+            r = r.nextResponder;
+        }
+    }
+    for (UIView *sub in [view.subviews copy]) {
+        UITabBarController *tabs =
+            [self tabBarControllerFromTabBarInView:sub budget:budget];
+        if (tabs) return tabs;
+        if (*budget <= 0) return nil;
+    }
+    return nil;
+}
+
+/// v2.5 test5 host discovery: search EVERY window (key first),
+/// not only the key window — at cold start the key window can be
+/// a splash/alert window while Coda's tab interface lives in
+/// another window, which left tabBarController (and therefore
+/// barHost/barRow) nil and the Theseus audit at root=nil.
+- (UITabBarController *)discoverTabBarController {
+    if (self.tabBarController && self.tabBarController.view.window)
+        return self.tabBarController;
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    UIWindow *key = [self keyWindow];
+    if (key) [windows addObject:key];
+    for (UIWindow *w in [UIApplication sharedApplication].windows)
+        if (![windows containsObject:w]) [windows addObject:w];
+    for (UIWindow *w in windows) {
+        if (w.rootViewController) {
+            UITabBarController *tabs =
+                [[self class] tabBarControllerIn:w.rootViewController];
+            if (tabs) return tabs;
+        }
+    }
+    for (UIWindow *w in windows) {
+        NSInteger budget = 8000;
+        UITabBarController *tabs =
+            [self tabBarControllerFromTabBarInView:w budget:&budget];
+        if (tabs) return tabs;
+    }
     return nil;
 }
 
@@ -4357,11 +4424,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.enabled) return;
 
     // (Re-)find the tab bar controller; it may appear after launch.
-    UITabBarController *tabs = nil;
-    UIWindow *key = [self keyWindow];
-    if (key.rootViewController) {
-        tabs = [[self class] tabBarControllerIn:key.rootViewController];
-    }
+    // v2.5 test5: all windows + presented chain + UITabBar
+    // responder fallback (see discoverTabBarController).
+    UITabBarController *tabs = [self discoverTabBarController];
     if (!tabs) return; // not ready yet; the retry timer / next activation retries
     self.tabBarController = tabs;
 
@@ -4785,6 +4850,87 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// and the refresh probe throttle had already been consumed.
 /// iOS 26+ only logs the gate (when forced) and never touches
 /// the v2.4 private-lens / UIGlassEffect paths.
+/// v2.5 test5 host discovery: locate an already-built plugin
+/// host in any window and adopt it when the cached pointer is
+/// nil (early audit, window change, or a host that outlived a
+/// teardown). Safari host is CodaBarHostView/tag 77027 and
+/// carries its barRow; drawn host is tag 77028. Only called for
+/// the matching style in portrait, so a leaked host from the
+/// other style is never resurrected.
+- (UIView *)findTheseusHostInView:(UIView *)view
+                            style:(NSString *)style
+                           budget:(NSInteger *)budget {
+    if (!view || *budget <= 0) return nil;
+    (*budget)--;
+    BOOL safari = [style isEqualToString:kStyleSafari];
+    if (safari && ([view isKindOfClass:[CodaBarHostView class]] ||
+                   view.tag == 77027))
+        return view;
+    if (!safari && view.tag == 77028) return view;
+    for (UIView *sub in [view.subviews copy]) {
+        UIView *found = [self findTheseusHostInView:sub
+                                              style:style
+                                             budget:budget];
+        if (found) return found;
+        if (*budget <= 0) return nil;
+    }
+    return nil;
+}
+
+- (UIView *)recoverTheseusRootForStyle:(NSString *)style {
+    BOOL safari = [style isEqualToString:kStyleSafari];
+    UIView *root = safari ? (self.barRow ?: (UIView *)self.barHost)
+                          : (UIView *)self.drawnHost;
+    if (root) return root;
+    // 1) Adopt an existing host from the window hierarchy.
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        NSInteger budget = 8000;
+        UIView *host = [self findTheseusHostInView:w
+                                             style:style
+                                            budget:&budget];
+        if (!host) continue;
+        if (safari) {
+            CodaBarHostView *barHost = (CodaBarHostView *)host;
+            self.barHost = barHost;
+            if (barHost.barRow) self.barRow = barHost.barRow;
+            if (barHost.barRowBottomConstraint)
+                self.barRowBottomConstraint =
+                    barHost.barRowBottomConstraint;
+            [self diagLog:@"FG THESEUS host-adopted style=%@ "
+                @"host=%@ row=%d win=%d", style,
+                NSStringFromClass([host class]),
+                (int)(self.barRow != nil), (int)(host.window != nil)];
+            return self.barRow ?: host;
+        }
+        self.drawnHost = (CodaPassthroughView *)host;
+        [self diagLog:@"FG THESEUS host-adopted style=%@ host=%@ "
+            @"win=%d", style, NSStringFromClass([host class]),
+            (int)(host.window != nil)];
+        return host;
+    }
+    // 2) No host anywhere: (re)run install, which now discovers
+    //    the tab controller across all windows and builds the
+    //    bar through the normal apply path. Guarded against
+    //    audit -> install -> apply -> audit recursion; the inner
+    //    style-apply audit refreshes the freshly built root.
+    if (self.enabled && !self.theseusHostRecoveryInProgress) {
+        self.theseusHostRecoveryInProgress = YES;
+        [self installIfNeeded];
+        self.theseusHostRecoveryInProgress = NO;
+        root = safari ? (self.barRow ?: (UIView *)self.barHost)
+                      : (UIView *)self.drawnHost;
+        if (root) {
+            [self diagLog:@"FG THESEUS host-recovered style=%@ "
+                @"tabs=%d barHost=%d drawnHost=%d", style,
+                (int)(self.tabBarController != nil),
+                (int)(self.barHost != nil),
+                (int)(self.drawnHost != nil)];
+            return root;
+        }
+    }
+    return nil;
+}
+
 - (void)theseusAuditWithReason:(NSString *)reason forceLog:(BOOL)forceLog {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -4797,23 +4943,68 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL portrait = [self isPortraitInterface];
     BOOL dark = (self.sharedAppearanceStyle ==
                  UIUserInterfaceStyleDark);
+    BOOL safari = [style isEqualToString:kStyleSafari];
+    BOOL scroll = [style isEqualToString:kStyleScrollCollapse];
+    UIView *root = nil;
+    if (CodaUseTheseusGlass() && portrait && (safari || scroll) &&
+        ![reason isEqualToString:@"style-apply"]) {
+        // v2.5 test5: the diag-on audit can fire before the bar
+        // is built (persisted log switch -> traceStart during
+        // singleton init / before installIfNeeded), which used
+        // to end at root=nil with nothing re-running the audit
+        // against the real host. Recover/discover first.
+        root = [self recoverTheseusRootForStyle:style];
+    } else if (safari) {
+        root = self.barRow ?: (UIView *)self.barHost;
+    } else if (scroll) {
+        root = (UIView *)self.drawnHost;
+    }
     if (forceLog) {
         [self diagLog:@"FG THESEUS audit reason=%@ os=%@ use=%d "
             @"style=%@ portrait=%d dark=%d barHost=%d barRow=%d "
-            @"drawnHost=%d drawnActive=%d diag=%d",
+            @"drawnHost=%d drawnActive=%d diag=%d tabs=%d "
+            @"windows=%lu root=%@ retry=%ld",
             reason ?: @"-", [[UIDevice currentDevice] systemVersion],
             (int)CodaUseTheseusGlass(), style, (int)portrait, (int)dark,
             (int)(self.barHost != nil), (int)(self.barRow != nil),
             (int)(self.drawnHost != nil), (int)self.drawnActive,
-            (int)self.diagLogEnabled];
+            (int)self.diagLogEnabled,
+            (int)(self.tabBarController != nil),
+            (unsigned long)[UIApplication sharedApplication].windows.count,
+            root ? NSStringFromClass([root class]) : @"nil",
+            (long)self.theseusAuditRetryCount];
     }
     if (!CodaUseTheseusGlass() || !portrait) return;
-    if ([style isEqualToString:kStyleSafari]) {
-        CodaTheseusRefreshInView(self.barRow, dark, forceLog,
-                                 reason ?: @"audit");
-    } else if ([style isEqualToString:kStyleScrollCollapse]) {
-        CodaTheseusRefreshInView(self.drawnHost, dark, forceLog,
-                                 reason ?: @"audit");
+    if (safari || scroll) {
+        if (root) {
+            self.theseusAuditRetryCount = 0;
+            CodaTheseusRefreshInView(root, dark, forceLog,
+                                     reason ?: @"audit");
+        } else {
+            // Host genuinely not built yet: bounded deferred
+            // retry so a forced diag-on audit still lands on the
+            // real root once install finishes, instead of the
+            // tester having to toggle styles to provoke one.
+            if (forceLog)
+                CodaTheseusRefreshInView(nil, dark, forceLog,
+                                         reason ?: @"audit");
+            if (self.theseusAuditRetryCount < 8) {
+                self.theseusAuditRetryCount++;
+                NSInteger attempt = self.theseusAuditRetryCount;
+                NSTimeInterval delay = MIN(0.5 * attempt, 3.0);
+                __weak typeof(self) weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(delay * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (strongSelf)
+                        [strongSelf theseusAuditWithReason:
+                            [NSString stringWithFormat:@"%@-retry%ld",
+                                reason ?: @"audit", (long)attempt]
+                            forceLog:forceLog];
+                });
+            }
+        }
     } else if (forceLog) {
         [self diagLog:@"FG THESEUS audit no-active-bar reason=%@ style=%@",
             reason ?: @"-", style];
@@ -5329,11 +5520,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// Called ONLY from the diagnostic heartbeat below — never from
 /// the style/maintenance paths, so it cannot change behaviour.
 - (BOOL)refreshTabBarController {
-    UIWindow *key = [self keyWindow];
-    UITabBarController *tabs = nil;
-    if (key.rootViewController) {
-        tabs = [[self class] tabBarControllerIn:key.rootViewController];
-    }
+    UITabBarController *tabs = [self discoverTabBarController];
     if (tabs && tabs.view.window) {
         self.tabBarController = tabs;
         return YES;
@@ -6631,6 +6818,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!window) return;
     if (!self.barHost) {
         CodaBarHostView *host = [[CodaBarHostView alloc] init];
+        host.tag = 77027; // v2.5 test5 host-discovery marker
         host.translatesAutoresizingMaskIntoConstraints = NO;
         self.barHost = host;
         // v1.27 fix #16 (passthrough): the host's hitTest asks this
@@ -12192,6 +12380,7 @@ static void collectAccessibleElementsInView(UIView *view,
     if (self.drawnHost) return;
 
     CodaPassthroughView *host = [[CodaPassthroughView alloc] init];
+    host.tag = 77028; // v2.5 test5 host-discovery marker
     host.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                             UIViewAutoresizingFlexibleHeight;
     self.drawnHost = host;
@@ -15749,9 +15938,12 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             // TRACE BUILD: start the trace now if the diagnostic
             // log was already ON (it persists across launches);
             // otherwise traceStart runs when the switch is flipped.
-            if (manager.diagLogEnabled) { [manager traceStart]; }
             [manager startInstallRetryTimer];
             [manager installIfNeeded];
+            // v2.5 test5: traceStart forces a Theseus audit;
+            // run it after the first install attempt so the
+            // audit sees the built host instead of root=nil.
+            if (manager.diagLogEnabled) { [manager traceStart]; }
             // Test (autoplay mode): launch entry auto-play
             // for 首次进入 / 每次打开, once per launch.
             [manager scheduleAutoPlayForEntry:@"launch"];
