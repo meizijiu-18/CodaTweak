@@ -6531,7 +6531,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UIButton *playPause = [UIButton buttonWithType:UIButtonTypeSystem];
     playPause.translatesAutoresizingMaskIntoConstraints = NO;
     UIImageSymbolConfiguration *playPauseConfig =
-        [UIImageSymbolConfiguration configurationWithPointSize:13.5
+        [UIImageSymbolConfiguration configurationWithPointSize:14.0
                                                         weight:UIImageSymbolWeightRegular];
     [playPause setImage:[[UIImage systemImageNamed:@"play.fill"]
                             imageByApplyingSymbolConfiguration:playPauseConfig]
@@ -8205,7 +8205,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             // stays exactly as before.
             UIImageSymbolConfiguration *config =
                 [UIImageSymbolConfiguration
-                    configurationWithPointSize:(drawn ? 15.5 : 13.5)
+                    configurationWithPointSize:(drawn ? 15.5 : 14.0)
                                         weight:UIImageSymbolWeightRegular];
             image = [image imageByApplyingSymbolConfiguration:config];
             [button setImage:image forState:UIControlStateNormal];
