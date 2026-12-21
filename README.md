@@ -2,7 +2,7 @@
 
 给官方 Coda 用的增强插件，早已不只是底栏：三种底栏样式（原始版本 / 滚动收缩 / Safari 风格）、播放器小组件（小号/中号，播放黑胶转动、暂停全屏封面、背景四档）、自动播放、底栏歌词显示、探索按钮搜索。不用越狱，签名安装时注入 dylib；小组件需连同扩展一起签名（见 v2.3 发布页四个文件的用法）。
 
-已在官方 Coda 0.1.6-beta1 / beta3 / beta4、0.1.8-beta1 上验证；dylib 最低 iOS 16.0，底栏样式在 iOS 26+ 上生效（iOS 16–25 官方用旧版自定义底栏，没有 UITabBarController 可替换）。插件只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号——改包名、换新版 Coda 都能继续用。
+已在官方 Coda 0.1.6-beta1 / beta3 / beta4、0.1.8-beta1 / 0.1.8-beta2 上验证；dylib 最低 iOS 16.0，底栏样式在 iOS 26+ 上生效（iOS 16–25 官方用旧版自定义底栏，没有 UITabBarController 可替换）。插件只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号——改包名、换新版 Coda 都能继续用。
 
 **不要注入 yinfu**：yinfu 的主程序也叫 `CodaIOS`，注入会出现两套重叠的底栏。
 
