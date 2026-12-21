@@ -6531,7 +6531,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UIButton *playPause = [UIButton buttonWithType:UIButtonTypeSystem];
     playPause.translatesAutoresizingMaskIntoConstraints = NO;
     UIImageSymbolConfiguration *playPauseConfig =
-        [UIImageSymbolConfiguration configurationWithPointSize:16.0
+        [UIImageSymbolConfiguration configurationWithPointSize:13.5
                                                         weight:UIImageSymbolWeightRegular];
     [playPause setImage:[[UIImage systemImageNamed:@"play.fill"]
                             imageByApplyingSymbolConfiguration:playPauseConfig]
@@ -8205,7 +8205,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             // stays exactly as before.
             UIImageSymbolConfiguration *config =
                 [UIImageSymbolConfiguration
-                    configurationWithPointSize:(drawn ? 17.5 : 16.0)
+                    configurationWithPointSize:(drawn ? 15.5 : 13.5)
                                         weight:UIImageSymbolWeightRegular];
             image = [image imageByApplyingSymbolConfiguration:config];
             [button setImage:image forState:UIControlStateNormal];
@@ -11509,10 +11509,10 @@ static void collectAccessibleElementsInView(UIView *view,
     // — Coda's own controlIconSize 20 at REGULAR weight
     // (GlassTabBar.swift). Our semibold 17/19pt rendered
     // 30.2x17 / 15.3x20.3pt, visibly bigger and bolder. All
-    // prev/next stay 20pt regular; play glyph is 17.5pt.
+    // prev/next stay 20pt regular; play glyph is 15.5pt.
     // 36pt frames stay as tap targets.
     UIImageSymbolConfiguration *playConfig =
-        [UIImageSymbolConfiguration configurationWithPointSize:17.5
+        [UIImageSymbolConfiguration configurationWithPointSize:15.5
                                                         weight:UIImageSymbolWeightRegular];
     [play setImage:[[UIImage systemImageNamed:@"play.fill"]
                         imageByApplyingSymbolConfiguration:playConfig]
