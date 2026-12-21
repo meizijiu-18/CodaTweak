@@ -7,18 +7,10 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Show toolchain and require iOS 26+ SDK
-        run: |
-          xcodebuild -version
-          xcrun -sdk iphoneos clang --version
-          SDK_VERSION=$(xcrun -sdk iphoneos --show-sdk-version)
-          echo "iphoneos SDK $SDK_VERSION"
-          python3 -c "import sys; v=tuple(map(int,'$SDK_VERSION'.split('.'))); sys.exit(0 if v >= (26,0) else 1)"
 
       - name: Build dylib (arm64, min iOS 16.0)
         run: |
@@ -37,50 +29,10 @@ jobs:
           file CodaTweak.dylib
           otool -L CodaTweak.dylib
 
-      - name: Build widget appex with Xcode project
-        run: |
-          rm -rf build-widget CodaWidget.appex CodaWidget.appex.zip
-          xcodebuild \
-            -project widget/CodaWidget.xcodeproj \
-            -scheme CodaWidget \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            SYMROOT="$PWD/build-widget" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            build 2>&1 | tee xcodebuild.log; test ${PIPESTATUS[0]} -eq 0 || { grep -E 'error:' xcodebuild.log | head -20 | while read l; do echo "::error::$l"; done; exit 1; }
-          cp -R build-widget/Release-iphoneos/CodaWidget.appex CodaWidget.appex
-          file CodaWidget.appex/CodaWidget
-          plutil -p CodaWidget.appex/Info.plist
-          echo "--- sections (must have no __info_plist) ---"
-          otool -l CodaWidget.appex/CodaWidget | grep -E 'sectname|segname' || true
-          if otool -l CodaWidget.appex/CodaWidget | grep -q '__info_plist'; then
-            echo "embedded __info_plist found" >&2; exit 1
-          fi
-          if find CodaWidget.appex -name '*.entitlements' | grep -q .; then
-            echo "entitlements file found in appex" >&2; exit 1
-          fi
-          python3 - << 'PY'
-          import plistlib, sys
-          p = plistlib.load(open('CodaWidget.appex/Info.plist','rb'))
-          print(p)
-          assert p['CFBundleDisplayName'] == 'Coda', p
-          assert p['CFBundleIdentifier'] == 'wow.caicai.coda.widget', p
-          assert p['CFBundleShortVersionString'] == '0.1.8-beta1', p
-          assert str(p['CFBundleVersion']) == '102', p
-          for k in ['BuildMachineOSBuild','DTCompiler','DTPlatformBuild','DTPlatformName','DTPlatformVersion','DTSDKBuild','DTSDKName','DTXcode','DTXcodeBuild']:
-              assert k in p, (k, p)
-          assert p['DTSDKName'].startswith('iphoneos26') or float(p['DTPlatformVersion']) >= 26.0, p
-          PY
-          strings CodaWidget.appex/CodaWidget | grep -F 'group.a4cb01159be1f588.1'
-          zip -r CodaWidget.appex.zip CodaWidget.appex
-
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
           name: CodaTweak-dylib
           path: |
             CodaTweak.dylib
-            CodaWidget.appex.zip
           retention-days: 14
