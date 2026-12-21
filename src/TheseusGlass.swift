@@ -6,12 +6,33 @@ import UIKit
 /// UIGlassEffect paths run exactly as in v2.4. Function, geometry,
 /// gestures and hit areas stay with the existing bar code; this only
 /// supplies the glass material layer underneath the existing content.
+///
+/// v2.5 test2 (iOS 18 TrollStore report: bars stayed plain grey
+/// frost, log had no FG THESEUS line): the only FG THESEUS log was
+/// on drag-lens lift, so a rest-state failure was invisible. This
+/// build (a) forces true refraction + high quality so Low Power
+/// Mode / thermal state cannot silently downgrade the material to
+/// cheap approximation (the report screenshot showed a yellow
+/// battery), and (b) exposes a probe string the ObjC side logs at
+/// install and on refresh: bridge hit, frame, window, source,
+/// rendering state, fallback/policy/environment values.
 @objc(CodaTheseusGlass)
 public final class CodaTheseusGlass: NSObject {
+
+    private static var configured = false
+
+    private static func configureOnce() {
+        guard !configured else { return }
+        configured = true
+        let settings = TheseusSettings.shared
+        settings.refractionPolicyOverride = .trueRefraction
+        settings.refractionQualityOverride = .high
+    }
 
     /// Regular bar glass (Safari capsule/buttons, scroll-collapse
     /// player/tab/capsule/pill), or the clear drag lens when `lens`.
     @objc public static func makeGlass(cornerRadius: CGFloat, lens: Bool) -> UIView {
+        configureOnce()
         var config = lens ? TheseusConfiguration.lens : TheseusConfiguration.regular
         config.shape.cornerRadius = cornerRadius
         config.shape.padding = CGPoint(x: 18, y: 18)
@@ -31,8 +52,11 @@ public final class CodaTheseusGlass: NSObject {
         return view
     }
 
-    @objc public static func attach(_ glass: UIView, source: UIView?) {
+    @objc public static func attach(_ glass: UIView, source: UIView?, excluded: UIView?) {
         guard let theseus = glass as? TheseusView else { return }
+        if let excluded = excluded {
+            theseus.setCaptureExcludedViews([excluded])
+        }
         if theseus.sourceView !== source {
             theseus.sourceView = source
         }
@@ -52,5 +76,34 @@ public final class CodaTheseusGlass: NSObject {
         if theseus.shape.cornerRadius != radius {
             theseus.shape.cornerRadius = radius
         }
+    }
+
+    /// One-line state dump for the diagnostic log (FG THESEUS).
+    @objc public static func probe(_ glass: UIView?) -> String {
+        configureOnce()
+        let settings = TheseusSettings.shared
+        let env = "metal=\(TheseusCapability.isMetalAvailable ? 1 : 0) "
+            + "supported=\(TheseusCapability.isDeviceSupported ? 1 : 0) "
+            + "tier=\(settings.effectiveTier.rawValue) "
+            + "policy=\(settings.effectiveRefractionPolicy.rawValue) "
+            + "quality=\(settings.effectiveRefractionQuality.rawValue) "
+            + "fallback=\(settings.shouldUseFallback ? 1 : 0) "
+            + "lowPower=\(settings.isLowPowerModeActive ? 1 : 0) "
+            + "reduceTransparency=\(settings.isReduceTransparencyActive ? 1 : 0) "
+            + "thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"
+        guard let theseus = glass as? TheseusView else {
+            return "glass=\(glass.map { String(describing: type(of: $0)) } ?? "nil") \(env)"
+        }
+        let f = theseus.frame
+        let src = theseus.sourceView
+        let srcDesc = src.map {
+            "\(String(describing: type(of: $0))) \(Int($0.bounds.width))x\(Int($0.bounds.height)) win=\($0.window != nil ? 1 : 0)"
+        } ?? "nil"
+        return "frame=\(Int(f.origin.x)),\(Int(f.origin.y)) \(Int(f.width))x\(Int(f.height)) "
+            + "win=\(theseus.window != nil ? 1 : 0) hidden=\(theseus.isHidden ? 1 : 0) "
+            + "alpha=\(String(format: "%.2f", theseus.alpha)) "
+            + "rendering=\(theseus.isRendering ? 1 : 0) "
+            + "capture=\(theseus.configuration.captureMethod) "
+            + "source=[\(srcDesc)] \(env)"
     }
 }

@@ -1275,6 +1275,33 @@ static BOOL CodaUseTheseusGlass(void) {
     return use;
 }
 static const NSInteger kCodaTheseusGlassTag = 77025;
+/// v2.5 test2 probe: rest-state glass had NO log line in test1
+/// (only drag-lens lift logged FG THESEUS), so an iOS 18 report
+/// of plain grey frost + empty FG THESEUS search proved nothing
+/// either way. Log install + refresh (throttled) with bridge
+/// hit, source, frame and the Swift probe dump.
+static void CodaTheseusDiag(NSString *msg) {
+    Class managerClass = NSClassFromString(@"CodaTweakManager");
+    SEL sharedSel = NSSelectorFromString(@"sharedManager");
+    if (!managerClass || ![managerClass respondsToSelector:sharedSel])
+        return;
+    id manager = ((id (*)(id, SEL))objc_msgSend)(managerClass, sharedSel);
+    SEL logSel = NSSelectorFromString(@"diagLog:");
+    if (!manager || ![manager respondsToSelector:logSel]) return;
+    NSString *escaped = [msg stringByReplacingOccurrencesOfString:@"%"
+                                                       withString:@"%%"];
+    ((void (*)(id, SEL, id))objc_msgSend)(manager, logSel, escaped);
+}
+static NSString *CodaTheseusProbe(UIView *glass) {
+    Class bridge = NSClassFromString(@"CodaTheseusGlass");
+    SEL probeSel = NSSelectorFromString(@"probe:");
+    if (!bridge || ![bridge respondsToSelector:probeSel])
+        return [NSString stringWithFormat:@"bridge=%d probeSel=0",
+                (int)(bridge != nil)];
+    NSString *dump = ((id (*)(id, SEL, id))objc_msgSend)(
+        bridge, probeSel, glass);
+    return dump ?: @"probe=nil";
+}
 /// Install a Theseus glass layer as the bottom subview of a
 /// glass container's contentView (existing content stays above
 /// it, crisp). No-op on iOS 26+.
@@ -1286,10 +1313,26 @@ static UIView *CodaInstallTheseusGlass(UIVisualEffectView *glass,
     if (existing) return existing;
     Class bridge = NSClassFromString(@"CodaTheseusGlass");
     SEL makeSel = NSSelectorFromString(@"makeGlassWithCornerRadius:lens:");
-    if (!bridge || ![bridge respondsToSelector:makeSel]) return nil;
+    BOOL bridgeHit = bridge && [bridge respondsToSelector:makeSel];
+    if (!bridgeHit) {
+        CodaTheseusDiag([NSString stringWithFormat:
+            @"FG THESEUS install FAIL os=%@ bridge=%d makeSel=%d "
+            @"radius=%.1f lens=%d effectKept=systemMaterial",
+            [[UIDevice currentDevice] systemVersion],
+            (int)(bridge != nil),
+            (int)(bridge && [bridge respondsToSelector:makeSel]),
+            radius, (int)lens]);
+        return nil;
+    }
     UIView *theseus = ((id (*)(id, SEL, CGFloat, BOOL))objc_msgSend)(
         bridge, makeSel, radius, lens);
-    if (![theseus isKindOfClass:[UIView class]]) return nil;
+    if (![theseus isKindOfClass:[UIView class]]) {
+        CodaTheseusDiag([NSString stringWithFormat:
+            @"FG THESEUS install FAIL makeReturned=%@ radius=%.1f lens=%d",
+            theseus ? NSStringFromClass([theseus class]) : @"nil",
+            radius, (int)lens]);
+        return nil;
+    }
     theseus.tag = kCodaTheseusGlassTag;
     theseus.frame = glass.contentView.bounds;
     theseus.autoresizingMask = UIViewAutoresizingFlexibleWidth |
@@ -1297,6 +1340,10 @@ static UIView *CodaInstallTheseusGlass(UIVisualEffectView *glass,
     theseus.userInteractionEnabled = NO;
     glass.effect = nil;
     [glass.contentView insertSubview:theseus atIndex:0];
+    CodaTheseusDiag([NSString stringWithFormat:
+        @"FG THESEUS install ok os=%@ radius=%.1f lens=%d %@",
+        [[UIDevice currentDevice] systemVersion], radius, (int)lens,
+        CodaTheseusProbe(theseus)]);
     return theseus;
 }
 static UIView *CodaTheseusGlassIn(UIVisualEffectView *glass) {
@@ -1310,23 +1357,45 @@ static UIView *CodaTheseusGlassIn(UIVisualEffectView *glass) {
 static void CodaTheseusRefreshInView(UIView *root, BOOL dark) {
     if (!CodaUseTheseusGlass() || !root) return;
     Class bridge = NSClassFromString(@"CodaTheseusGlass");
-    if (!bridge) return;
+    if (!bridge) {
+        CodaTheseusDiag(@"FG THESEUS refresh FAIL bridge=0");
+        return;
+    }
     UIView *source = root.window.rootViewController.view;
+    if (!source) source = root.window;
+    NSInteger count = 0;
+    UIView *first = nil;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     while (stack.count) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
         if (view.tag == kCodaTheseusGlassTag) {
-            SEL attachSel = NSSelectorFromString(@"attach:source:");
+            count++;
+            if (!first) first = view;
+            SEL attachSel = NSSelectorFromString(@"attach:source:excluded:");
             if ([bridge respondsToSelector:attachSel])
-                ((void (*)(id, SEL, id, id))objc_msgSend)(
-                    bridge, attachSel, view, source);
+                ((void (*)(id, SEL, id, id, id))objc_msgSend)(
+                    bridge, attachSel, view, source, root);
             SEL darkSel = NSSelectorFromString(@"setDark:dark:");
             if ([bridge respondsToSelector:darkSel])
                 ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
                     bridge, darkSel, view, dark);
         }
         [stack addObjectsFromArray:view.subviews];
+    }
+    // Throttled probe: first refresh, then at most every 10s, so
+    // the 120-line diag ring keeps the install lines too.
+    static CFAbsoluteTime lastProbe = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastProbe == 0 || now - lastProbe >= 10.0) {
+        lastProbe = now;
+        CodaTheseusDiag([NSString stringWithFormat:
+            @"FG THESEUS refresh root=%@ dark=%d count=%ld "
+            @"rootWin=%d source=%@ %@",
+            NSStringFromClass([root class]), (int)dark, (long)count,
+            (int)(root.window != nil),
+            source ? NSStringFromClass([source class]) : @"nil",
+            CodaTheseusProbe(first)]);
     }
 }
 
@@ -3142,7 +3211,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.5 测试版";
+    self.title = @"CodaTweak v2.5 测试版2";
     return self;
 }
 
