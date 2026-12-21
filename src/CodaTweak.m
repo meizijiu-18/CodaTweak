@@ -1293,13 +1293,20 @@ static const NSInteger kCodaTheseusLensTag = 77026;
 /// switch on forces an audit summary. That guarantees a copied
 /// log either contains FG THESEUS evidence or names the exact
 /// gate/root that prevented it.
+// v2.5 test4 crash fix (iOS 16.4, 2026-12-22): the diagnostic
+// helpers must NEVER call +sharedManager. A cold launch with the
+// diagnostic switch persisted on reached traceStart ->
+// theseusAudit -> refresh -> CodaTheseusDiag while the
+// sharedManager dispatch_once was still running, and the nested
+// +sharedManager call tripped libdispatch's recursive-lock trap
+// (EXC_BREAKPOINT, "trying to lock recursively") before the app
+// finished launching. The manager registers itself in this weak
+// slot as soon as it exists; before that, diagnostics simply
+// drop the line instead of re-entering the singleton.
+static __weak id CodaTheseusDiagManager = nil;
 static BOOL CodaTheseusDiagEnabled(void) {
-    Class managerClass = NSClassFromString(@"CodaTweakManager");
-    SEL sharedSel = NSSelectorFromString(@"sharedManager");
+    id manager = CodaTheseusDiagManager;
     SEL enabledSel = NSSelectorFromString(@"diagLogEnabled");
-    if (!managerClass || ![managerClass respondsToSelector:sharedSel])
-        return NO;
-    id manager = ((id (*)(id, SEL))objc_msgSend)(managerClass, sharedSel);
     if (!manager || ![manager respondsToSelector:enabledSel]) return NO;
     return ((BOOL (*)(id, SEL))objc_msgSend)(manager, enabledSel);
 }
@@ -1315,11 +1322,9 @@ static BOOL CodaTheseusShouldLogThrottled(CFAbsoluteTime *last,
     return NO;
 }
 static void CodaTheseusDiag(NSString *msg) {
-    Class managerClass = NSClassFromString(@"CodaTweakManager");
-    SEL sharedSel = NSSelectorFromString(@"sharedManager");
-    if (!managerClass || ![managerClass respondsToSelector:sharedSel])
-        return;
-    id manager = ((id (*)(id, SEL))objc_msgSend)(managerClass, sharedSel);
+    // Weak slot only — see CodaTheseusDiagEnabled (test4).
+    id manager = CodaTheseusDiagManager;
+    if (!manager) return;
     SEL logSel = NSSelectorFromString(@"diagLog:");
     if (!manager || ![manager respondsToSelector:logSel]) return;
     NSString *escaped = [msg stringByReplacingOccurrencesOfString:@"%"
@@ -3345,7 +3350,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.5 测试版3";
+    self.title = @"CodaTweak v2.5 测试版4";
     return self;
 }
 
@@ -4231,6 +4236,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         manager = [[CodaTweakManager alloc] init];
+        // Register before anything can log (test4 crash fix).
+        CodaTheseusDiagManager = manager;
         manager.currentStyle = kStyleSafari;
         manager.diagLogLines = [NSMutableArray array];
         // v1.26 (release): log switch, OFF unless the user turned
