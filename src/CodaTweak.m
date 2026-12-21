@@ -1255,6 +1255,81 @@ static UIColor *CodaHighlightWashColor(BOOL dark) {
         ? [UIColor colorWithWhite:1.0 alpha:0.01]
         : [UIColor colorWithWhite:0.0 alpha:0.01];
 }
+
+/// v2.5 test: Theseus liquid glass on iOS < 26 only.
+/// iOS 26+ never enters this path: UIGlassEffect capsules and the
+/// private _UILiquidLensView drag lens stay exactly as v2.4.
+/// Below 26 the existing bars keep every function, geometry,
+/// gesture and hit area; only the material layer under the
+/// existing content changes from system material to Theseus
+/// (valzevul/Theseus, Apache-2.0, vendored in src/theseus).
+static BOOL CodaUseTheseusGlass(void) {
+    static BOOL use = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSInteger major = [[[[UIDevice currentDevice]
+            systemVersion] componentsSeparatedByString:@"."]
+            .firstObject integerValue];
+        use = (major > 0 && major < 26);
+    });
+    return use;
+}
+static const NSInteger kCodaTheseusGlassTag = 77025;
+/// Install a Theseus glass layer as the bottom subview of a
+/// glass container's contentView (existing content stays above
+/// it, crisp). No-op on iOS 26+.
+static UIView *CodaInstallTheseusGlass(UIVisualEffectView *glass,
+                                       CGFloat radius, BOOL lens) {
+    if (!CodaUseTheseusGlass() || !glass) return nil;
+    UIView *existing = [glass.contentView
+        viewWithTag:kCodaTheseusGlassTag];
+    if (existing) return existing;
+    Class bridge = NSClassFromString(@"CodaTheseusGlass");
+    SEL makeSel = NSSelectorFromString(@"makeGlassWithCornerRadius:lens:");
+    if (!bridge || ![bridge respondsToSelector:makeSel]) return nil;
+    UIView *theseus = ((id (*)(id, SEL, CGFloat, BOOL))objc_msgSend)(
+        bridge, makeSel, radius, lens);
+    if (![theseus isKindOfClass:[UIView class]]) return nil;
+    theseus.tag = kCodaTheseusGlassTag;
+    theseus.frame = glass.contentView.bounds;
+    theseus.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                               UIViewAutoresizingFlexibleHeight;
+    theseus.userInteractionEnabled = NO;
+    glass.effect = nil;
+    [glass.contentView insertSubview:theseus atIndex:0];
+    return theseus;
+}
+static UIView *CodaTheseusGlassIn(UIVisualEffectView *glass) {
+    if (!CodaUseTheseusGlass() || !glass) return nil;
+    return [glass.contentView viewWithTag:kCodaTheseusGlassTag];
+}
+/// Point every Theseus layer under `root` at the page content
+/// (window root view) and apply the shared appearance verdict.
+/// Called from the existing appearance paths (heartbeat/page
+/// change), never per scroll frame.
+static void CodaTheseusRefreshInView(UIView *root, BOOL dark) {
+    if (!CodaUseTheseusGlass() || !root) return;
+    Class bridge = NSClassFromString(@"CodaTheseusGlass");
+    if (!bridge) return;
+    UIView *source = root.window.rootViewController.view;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if (view.tag == kCodaTheseusGlassTag) {
+            SEL attachSel = NSSelectorFromString(@"attach:source:");
+            if ([bridge respondsToSelector:attachSel])
+                ((void (*)(id, SEL, id, id))objc_msgSend)(
+                    bridge, attachSel, view, source);
+            SEL darkSel = NSSelectorFromString(@"setDark:dark:");
+            if ([bridge respondsToSelector:darkSel])
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
+                    bridge, darkSel, view, dark);
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+}
+
 /// Drag body presence (liquidglass8): rim-only read 太
 /// 透明了没有液态玻璃的边缘效果 vs native lens in the
 /// comparison video. Slight body fill, still transparent,
@@ -3067,7 +3142,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.4";
+    self.title = @"CodaTweak v2.5 测试版";
     return self;
 }
 
@@ -6429,6 +6504,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     glass.layer.borderWidth = 0.5;
     glass.layer.borderColor = [UIColor separatorColor].CGColor;
     glass.userInteractionEnabled = NO;
+    CodaInstallTheseusGlass(glass, kSideButtonDiameter / 2.0, NO);
     [container addSubview:glass];
     [NSLayoutConstraint activateConstraints:@[
         [glass.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
@@ -6474,6 +6550,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     capsule.layer.masksToBounds = YES;
     capsule.layer.borderWidth = 0.5;
     capsule.layer.borderColor = [UIColor separatorColor].CGColor;
+    CodaInstallTheseusGlass(capsule, kBarHeight / 2.0, NO);
     self.middleCapsule = capsule;
 
     UIView *content = [[UIView alloc] init];
@@ -10744,7 +10821,8 @@ static void collectAccessibleElementsInView(UIView *view,
 /// flip, so the material re-resolves atomically with the
 /// explicit foregrounds in both directions.
 - (void)safariRefreshGlassEffectsInView:(UIView *)view {
-    if ([view isKindOfClass:[UIVisualEffectView class]] &&
+    if (!CodaUseTheseusGlass() &&
+        [view isKindOfClass:[UIVisualEffectView class]] &&
         ((UIVisualEffectView *)view).effect != nil) {
         ((UIVisualEffectView *)view).effect = CodaFreshGlassEffect();
     }
@@ -10822,6 +10900,7 @@ static void collectAccessibleElementsInView(UIView *view,
         resolvedColorWithTraitCollection:traits].CGColor;
     [self safariRefreshGlassBordersInView:self.barRow border:border];
     if (changed) [self safariRefreshGlassEffectsInView:self.barRow];
+    CodaTheseusRefreshInView(self.barRow, dark);
     [self refreshTabButtons];
     if (changed)
         [self diagLog:@"FG SAFARI appearance %@ %@",
@@ -11425,6 +11504,7 @@ static void collectAccessibleElementsInView(UIView *view,
     glass.layer.masksToBounds = YES;
     glass.layer.borderWidth = 0.5;
     glass.layer.borderColor = [UIColor separatorColor].CGColor;
+    CodaInstallTheseusGlass(glass, radius, NO);
     return glass;
 }
 
@@ -11904,6 +11984,15 @@ static void collectAccessibleElementsInView(UIView *view,
     // frost alpha 0, no tint/wash/gloss haze, rim only, so
     // icons/text/colours beneath show sharp.
     highlight.effect = nil;
+    if (CodaUseTheseusGlass()) {
+        // Rest keeps the existing frost; the Theseus lens only
+        // shows while press-dragging (lift), like the private
+        // lens on iOS 26+.
+        [CodaTheseusGlassIn(highlight) removeFromSuperview];
+        UIView *lensGlass =
+            CodaInstallTheseusGlass(highlight, 27.0, YES);
+        lensGlass.hidden = YES;
+    }
     UIVisualEffectView *frost = [[UIVisualEffectView alloc]
         initWithEffect:CodaHighlightGlassEffect(NO)];
     frost.frame = highlight.bounds;
@@ -12282,7 +12371,8 @@ static void collectAccessibleElementsInView(UIView *view,
         [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
     CGColorRef border = [[UIColor separatorColor]
         resolvedColorWithTraitCollection:traits].CGColor;
-    if (changed) {
+    CodaTheseusRefreshInView(self.drawnHost, dark);
+    if (changed && !CodaUseTheseusGlass()) {
         // Fresh material instances so glass flips atomically
         // with foregrounds dark->light as well as light->dark.
         self.drawnExpandedPlayer.effect = CodaFreshGlassEffect();
@@ -13839,6 +13929,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [CATransaction setDisableActions:YES];
     CGRect b = self.drawnTabHighlight.bounds;
     CGFloat lift = MIN(MAX(self.drawnTabJellyLift, 0.0), 1.0);
+    // v2.5: Theseus lens draws its own rim/refraction below
+    // iOS 26; hand-drawn edge layers stay off there.
+    if (CodaUseTheseusGlass()) lift = 0;
     self.drawnTabHighlightGloss.frame = b;
     self.drawnTabHighlightGloss.opacity = 0.7 * lift;
     self.drawnTabHighlightBottomShade.frame = b;
@@ -14464,7 +14557,22 @@ static BOOL CodaLensIsIntType(char t) {
         self.drawnTabHighlight.frame.size.height];
     // v2.4 privatelens: private lens replaces the hand-drawn
     // pill only while lifted; failure keeps v2.3 exactly.
-    BOOL lensOn = [self drawnLensActivateWithSource:source];
+    // v2.5: below iOS 26 the Theseus lens inside the pill
+    // shows instead; gestures/jelly/settle are unchanged.
+    BOOL lensOn = NO;
+    if (CodaUseTheseusGlass()) {
+        UIView *lensGlass = CodaTheseusGlassIn(self.drawnTabHighlight);
+        lensGlass.hidden = NO;
+        self.drawnTabHighlight.contentView.backgroundColor =
+            [UIColor clearColor];
+        self.drawnTabHighlight.layer.borderColor =
+            [UIColor clearColor].CGColor;
+        CodaTheseusRefreshInView(self.drawnHost, dark);
+        [self diagLog:@"FG THESEUS lens lift src=%@ dark=%d",
+            source, (int)dark];
+    } else {
+        lensOn = [self drawnLensActivateWithSource:source];
+    }
     self.drawnTabHighlight.hidden = lensOn;
     [self diagLog:@"FG LENS lift-result lens=%d src=%@",
         (int)lensOn, source];
@@ -14622,6 +14730,7 @@ static BOOL CodaLensIsIntType(char t) {
         CGAffineTransformIdentity;
     self.drawnTabHighlight.alpha = 1.0;
     self.drawnTabHighlight.effect = nil;
+    CodaTheseusGlassIn(self.drawnTabHighlight).hidden = YES;
     self.drawnTabHighlightFrost.hidden = NO;
     self.drawnTabHighlightFrost.alpha =
         kCodaHighlightRestFrostAlpha;

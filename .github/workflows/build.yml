@@ -25,11 +25,15 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/CodaTweak.m -o CodaTweak.o
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/WidgetBridge.m -o WidgetBridge.o
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -O -emit-library \
-            -o CodaTweak.dylib src/WidgetReload.swift CodaTweak.o WidgetBridge.o \
+            -o CodaTweak.dylib src/WidgetReload.swift src/TheseusGlass.swift \
+            $(find src/theseus -name '*.swift' | sort) \
+            CodaTweak.o WidgetBridge.o \
             -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaTweak.dylib \
             -framework UIKit -framework Foundation \
             -framework CoreGraphics -framework QuartzCore \
-            -framework MediaPlayer -framework AVFoundation -framework WidgetKit
+            -framework MediaPlayer -framework AVFoundation -framework WidgetKit \
+            -framework Metal -framework MetalKit -framework IOSurface \
+            -framework Accelerate -framework CoreVideo
           file CodaTweak.dylib
           otool -L CodaTweak.dylib
 
