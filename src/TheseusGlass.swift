@@ -16,23 +16,34 @@ import UIKit
 /// battery), and (b) exposes a probe string the ObjC side logs at
 /// install and on refresh: bridge hit, frame, window, source,
 /// rendering state, fallback/policy/environment values.
+///
+/// v2.5 test3 self-heal: configuration is re-asserted on every
+/// make/attach/probe (not just once), attach always rebinds the
+/// source (even when the view identity is unchanged, so a stale
+/// renderer source is replaced), restores continuous update and
+/// resumes rendering. Reduce Transparency is still respected:
+/// if it forces the fallback material, the probe says so
+/// (fallback=1 reduceTransparency=1) instead of hiding it.
 @objc(CodaTheseusGlass)
 public final class CodaTheseusGlass: NSObject {
 
-    private static var configured = false
-
-    private static func configureOnce() {
-        guard !configured else { return }
-        configured = true
+    private static func ensureConfigured() {
         let settings = TheseusSettings.shared
-        settings.refractionPolicyOverride = .trueRefraction
-        settings.refractionQualityOverride = .high
+        if settings.refractionPolicyOverride != .trueRefraction {
+            settings.refractionPolicyOverride = .trueRefraction
+        }
+        if settings.refractionQualityOverride != .high {
+            settings.refractionQualityOverride = .high
+        }
+        if settings.forceFallback {
+            settings.forceFallback = false
+        }
     }
 
     /// Regular bar glass (Safari capsule/buttons, scroll-collapse
     /// player/tab/capsule/pill), or the clear drag lens when `lens`.
     @objc public static func makeGlass(cornerRadius: CGFloat, lens: Bool) -> UIView {
-        configureOnce()
+        ensureConfigured()
         var config = lens ? TheseusConfiguration.lens : TheseusConfiguration.regular
         config.shape.cornerRadius = cornerRadius
         config.shape.padding = CGPoint(x: 18, y: 18)
@@ -53,13 +64,24 @@ public final class CodaTheseusGlass: NSObject {
     }
 
     @objc public static func attach(_ glass: UIView, source: UIView?, excluded: UIView?) {
+        ensureConfigured()
         guard let theseus = glass as? TheseusView else { return }
         if let excluded = excluded {
             theseus.setCaptureExcludedViews([excluded])
         }
-        if theseus.sourceView !== source {
+        // Always rebind, even for the same source view: didSet
+        // pushes the source into the renderer, healing a stale
+        // renderer source after window/host rebuilds. A nil
+        // source is never assigned here (the ObjC audit skips
+        // attach while off-window), so the last good source is
+        // preserved instead of being detached.
+        if let source = source {
             theseus.sourceView = source
         }
+        if !theseus.continuousUpdate {
+            theseus.continuousUpdate = true
+        }
+        theseus.resumeRendering()
         theseus.invalidateBackground()
     }
 
@@ -80,7 +102,7 @@ public final class CodaTheseusGlass: NSObject {
 
     /// One-line state dump for the diagnostic log (FG THESEUS).
     @objc public static func probe(_ glass: UIView?) -> String {
-        configureOnce()
+        ensureConfigured()
         let settings = TheseusSettings.shared
         let env = "metal=\(TheseusCapability.isMetalAvailable ? 1 : 0) "
             + "supported=\(TheseusCapability.isDeviceSupported ? 1 : 0) "
@@ -103,6 +125,7 @@ public final class CodaTheseusGlass: NSObject {
             + "win=\(theseus.window != nil ? 1 : 0) hidden=\(theseus.isHidden ? 1 : 0) "
             + "alpha=\(String(format: "%.2f", theseus.alpha)) "
             + "rendering=\(theseus.isRendering ? 1 : 0) "
+            + "continuous=\(theseus.continuousUpdate ? 1 : 0) "
             + "capture=\(theseus.configuration.captureMethod) "
             + "source=[\(srcDesc)] \(env)"
     }

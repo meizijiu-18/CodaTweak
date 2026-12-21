@@ -1275,11 +1275,45 @@ static BOOL CodaUseTheseusGlass(void) {
     return use;
 }
 static const NSInteger kCodaTheseusGlassTag = 77025;
+static const NSInteger kCodaTheseusLensTag = 77026;
 /// v2.5 test2 probe: rest-state glass had NO log line in test1
 /// (only drag-lens lift logged FG THESEUS), so an iOS 18 report
 /// of plain grey frost + empty FG THESEUS search proved nothing
 /// either way. Log install + refresh (throttled) with bridge
 /// hit, source, frame and the Swift probe dump.
+///
+/// v2.5 test3 self-heal: test2 could still return a log with no
+/// FG THESEUS line at all. The bars are normally built before the
+/// tester turns the diagnostic switch on, so install lines were
+/// dropped; refresh then consumed its 10s throttle while the
+/// switch was still off. Refresh is now also an audit/repair
+/// pass (missing/wrong/zero-frame/hidden regular layers are
+/// reinstalled or repaired and re-attached), throttles only
+/// advance while diagnostics are actually on, and turning the
+/// switch on forces an audit summary. That guarantees a copied
+/// log either contains FG THESEUS evidence or names the exact
+/// gate/root that prevented it.
+static BOOL CodaTheseusDiagEnabled(void) {
+    Class managerClass = NSClassFromString(@"CodaTweakManager");
+    SEL sharedSel = NSSelectorFromString(@"sharedManager");
+    SEL enabledSel = NSSelectorFromString(@"diagLogEnabled");
+    if (!managerClass || ![managerClass respondsToSelector:sharedSel])
+        return NO;
+    id manager = ((id (*)(id, SEL))objc_msgSend)(managerClass, sharedSel);
+    if (!manager || ![manager respondsToSelector:enabledSel]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(manager, enabledSel);
+}
+static BOOL CodaTheseusShouldLogThrottled(CFAbsoluteTime *last,
+                                          NSTimeInterval interval,
+                                          BOOL force) {
+    if (!CodaTheseusDiagEnabled()) return NO;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (force || *last == 0 || now - *last >= interval) {
+        *last = now;
+        return YES;
+    }
+    return NO;
+}
 static void CodaTheseusDiag(NSString *msg) {
     Class managerClass = NSClassFromString(@"CodaTweakManager");
     SEL sharedSel = NSSelectorFromString(@"sharedManager");
@@ -1308,35 +1342,59 @@ static NSString *CodaTheseusProbe(UIView *glass) {
 static UIView *CodaInstallTheseusGlass(UIVisualEffectView *glass,
                                        CGFloat radius, BOOL lens) {
     if (!CodaUseTheseusGlass() || !glass) return nil;
-    UIView *existing = [glass.contentView
-        viewWithTag:kCodaTheseusGlassTag];
-    if (existing) return existing;
+    NSInteger wantedTag = lens ? kCodaTheseusLensTag
+                               : kCodaTheseusGlassTag;
+    UIView *existing = nil;
+    for (UIView *sub in [glass.contentView.subviews copy]) {
+        if (sub.tag == wantedTag) {
+            existing = sub;
+        } else if (sub.tag == kCodaTheseusGlassTag ||
+                   sub.tag == kCodaTheseusLensTag) {
+            // Wrong material kind (regular vs drag lens): remove
+            // it so the audit below installs the right one.
+            [sub removeFromSuperview];
+        }
+    }
+    if (existing) {
+        existing.frame = glass.contentView.bounds;
+        existing.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                    UIViewAutoresizingFlexibleHeight;
+        existing.alpha = 1.0;
+        existing.userInteractionEnabled = NO;
+        glass.effect = nil;
+        [glass.contentView insertSubview:existing atIndex:0];
+        return existing;
+    }
     Class bridge = NSClassFromString(@"CodaTheseusGlass");
     SEL makeSel = NSSelectorFromString(@"makeGlassWithCornerRadius:lens:");
     BOOL bridgeHit = bridge && [bridge respondsToSelector:makeSel];
+    static CFAbsoluteTime lastInstallFailLog = 0;
     if (!bridgeHit) {
-        CodaTheseusDiag([NSString stringWithFormat:
-            @"FG THESEUS install FAIL os=%@ bridge=%d makeSel=%d "
-            @"radius=%.1f lens=%d effectKept=systemMaterial",
-            [[UIDevice currentDevice] systemVersion],
-            (int)(bridge != nil),
-            (int)(bridge && [bridge respondsToSelector:makeSel]),
-            radius, (int)lens]);
+        if (CodaTheseusShouldLogThrottled(&lastInstallFailLog, 10.0, NO))
+            CodaTheseusDiag([NSString stringWithFormat:
+                @"FG THESEUS install FAIL os=%@ bridge=%d makeSel=%d "
+                @"radius=%.1f lens=%d effectKept=systemMaterial",
+                [[UIDevice currentDevice] systemVersion],
+                (int)(bridge != nil),
+                (int)(bridge && [bridge respondsToSelector:makeSel]),
+                radius, (int)lens]);
         return nil;
     }
     UIView *theseus = ((id (*)(id, SEL, CGFloat, BOOL))objc_msgSend)(
         bridge, makeSel, radius, lens);
     if (![theseus isKindOfClass:[UIView class]]) {
-        CodaTheseusDiag([NSString stringWithFormat:
-            @"FG THESEUS install FAIL makeReturned=%@ radius=%.1f lens=%d",
-            theseus ? NSStringFromClass([theseus class]) : @"nil",
-            radius, (int)lens]);
+        if (CodaTheseusShouldLogThrottled(&lastInstallFailLog, 10.0, NO))
+            CodaTheseusDiag([NSString stringWithFormat:
+                @"FG THESEUS install FAIL makeReturned=%@ radius=%.1f lens=%d",
+                theseus ? NSStringFromClass([theseus class]) : @"nil",
+                radius, (int)lens]);
         return nil;
     }
-    theseus.tag = kCodaTheseusGlassTag;
+    theseus.tag = wantedTag;
     theseus.frame = glass.contentView.bounds;
     theseus.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                UIViewAutoresizingFlexibleHeight;
+    theseus.alpha = 1.0;
     theseus.userInteractionEnabled = NO;
     glass.effect = nil;
     [glass.contentView insertSubview:theseus atIndex:0];
@@ -1348,52 +1406,125 @@ static UIView *CodaInstallTheseusGlass(UIVisualEffectView *glass,
 }
 static UIView *CodaTheseusGlassIn(UIVisualEffectView *glass) {
     if (!CodaUseTheseusGlass() || !glass) return nil;
-    return [glass.contentView viewWithTag:kCodaTheseusGlassTag];
+    for (UIView *sub in glass.contentView.subviews) {
+        if (sub.tag == kCodaTheseusGlassTag ||
+            sub.tag == kCodaTheseusLensTag)
+            return sub;
+    }
+    return nil;
 }
-/// Point every Theseus layer under `root` at the page content
-/// (window root view) and apply the shared appearance verdict.
-/// Called from the existing appearance paths (heartbeat/page
-/// change), never per scroll frame.
-static void CodaTheseusRefreshInView(UIView *root, BOOL dark) {
-    if (!CodaUseTheseusGlass() || !root) return;
-    Class bridge = NSClassFromString(@"CodaTheseusGlass");
-    if (!bridge) {
-        CodaTheseusDiag(@"FG THESEUS refresh FAIL bridge=0");
+/// Audit/repair every Theseus layer under `root`, point it at
+/// the page content (window root view) and apply the shared
+/// appearance verdict. Called from the existing appearance
+/// paths (heartbeat/page change), never per scroll frame.
+///
+/// Self-heal rules (test3): a plugin glass container is a
+/// UIVisualEffectView with corner radius >= 20 under one of our
+/// two bar roots (the highlight frost is radius 0 and excluded).
+/// The drag-highlight container is the one whose contentView
+/// holds that radius-0 frost; every other container is regular
+/// glass. Missing, wrong-kind, zero/mismatched-frame, faded,
+/// hidden-regular or effect-covered layers are repaired in
+/// place, then source/theme/radius are re-asserted. A nil
+/// source (root temporarily off-window) preserves the previous
+/// source instead of detaching the renderer.
+static void CodaTheseusRefreshInView(UIView *root, BOOL dark,
+                                     BOOL forceLog, NSString *reason) {
+    if (!CodaUseTheseusGlass()) return;
+    if (!root) {
+        if (forceLog)
+            CodaTheseusDiag([NSString stringWithFormat:
+                @"FG THESEUS refresh FAIL root=nil reason=%@ os=%@",
+                reason ?: @"-", [[UIDevice currentDevice] systemVersion]]);
         return;
     }
+    Class bridge = NSClassFromString(@"CodaTheseusGlass");
+    SEL attachSel = NSSelectorFromString(@"attach:source:excluded:");
+    SEL darkSel = NSSelectorFromString(@"setDark:dark:");
+    SEL radiusSel = NSSelectorFromString(@"setCornerRadius:radius:");
     UIView *source = root.window.rootViewController.view;
     if (!source) source = root.window;
-    NSInteger count = 0;
-    UIView *first = nil;
+
+    NSMutableArray<UIVisualEffectView *> *containers =
+        [NSMutableArray array];
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     while (stack.count) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
-        if (view.tag == kCodaTheseusGlassTag) {
-            count++;
-            if (!first) first = view;
-            SEL attachSel = NSSelectorFromString(@"attach:source:excluded:");
-            if ([bridge respondsToSelector:attachSel])
-                ((void (*)(id, SEL, id, id, id))objc_msgSend)(
-                    bridge, attachSel, view, source, root);
-            SEL darkSel = NSSelectorFromString(@"setDark:dark:");
-            if ([bridge respondsToSelector:darkSel])
-                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
-                    bridge, darkSel, view, dark);
-        }
+        if ([view isKindOfClass:[UIVisualEffectView class]] &&
+            view.layer.cornerRadius >= 20.0)
+            [containers addObject:(UIVisualEffectView *)view];
         [stack addObjectsFromArray:view.subviews];
     }
-    // Throttled probe: first refresh, then at most every 10s, so
-    // the 120-line diag ring keeps the install lines too.
+
+    NSInteger count = 0, regular = 0, lensCount = 0;
+    NSInteger repaired = 0, missing = 0;
+    UIView *first = nil;
+    for (UIVisualEffectView *container in containers) {
+        UIView *frost = nil;
+        for (UIView *sub in container.contentView.subviews) {
+            if ([sub isKindOfClass:[UIVisualEffectView class]] &&
+                sub.layer.cornerRadius < 1.0) {
+                frost = sub;
+                break;
+            }
+        }
+        BOOL lens = (frost != nil);
+        NSInteger wantedTag = lens ? kCodaTheseusLensTag
+                                   : kCodaTheseusGlassTag;
+        UIView *before = nil;
+        BOOL wrongKind = NO;
+        for (UIView *sub in container.contentView.subviews) {
+            if (sub.tag == wantedTag) before = sub;
+            else if (sub.tag == kCodaTheseusGlassTag ||
+                     sub.tag == kCodaTheseusLensTag) wrongKind = YES;
+        }
+        BOOL needsRepair = !before || wrongKind ||
+            !CGRectEqualToRect(before.frame, container.contentView.bounds) ||
+            before.alpha < 0.99 || container.effect != nil ||
+            (!lens && before.hidden);
+        CGFloat radius = container.layer.cornerRadius;
+        if (radius <= 0) radius = container.bounds.size.height / 2.0;
+        UIView *layer = CodaInstallTheseusGlass(container, radius, lens);
+        if (!layer) {
+            missing++;
+            continue;
+        }
+        if (needsRepair) repaired++;
+        if (!lens && layer.hidden) layer.hidden = NO;
+        if (lens && !before && frost && !frost.hidden && frost.alpha > 0.01)
+            layer.hidden = YES; // rest state: frost shows, lens waits
+        if (source && bridge && [bridge respondsToSelector:attachSel])
+            ((void (*)(id, SEL, id, id, id))objc_msgSend)(
+                bridge, attachSel, layer, source, root);
+        if (bridge && [bridge respondsToSelector:darkSel])
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(
+                bridge, darkSel, layer, dark);
+        if (bridge && [bridge respondsToSelector:radiusSel])
+            ((void (*)(id, SEL, id, CGFloat))objc_msgSend)(
+                bridge, radiusSel, layer, radius);
+        count++;
+        if (lens) lensCount++; else regular++;
+        if (!first || (!lens && !layer.hidden &&
+                       first.tag == kCodaTheseusLensTag))
+            first = layer;
+    }
+
+    // Throttled probe: first refresh *while diagnostics are on*,
+    // then at most every 10s, so the 120-line diag ring keeps
+    // the install lines too. forceLog (diagnostic switch turned
+    // on) always emits one summary.
     static CFAbsoluteTime lastProbe = 0;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (lastProbe == 0 || now - lastProbe >= 10.0) {
-        lastProbe = now;
+    if (CodaTheseusShouldLogThrottled(&lastProbe, 10.0, forceLog)) {
         CodaTheseusDiag([NSString stringWithFormat:
-            @"FG THESEUS refresh root=%@ dark=%d count=%ld "
-            @"rootWin=%d source=%@ %@",
-            NSStringFromClass([root class]), (int)dark, (long)count,
-            (int)(root.window != nil),
+            @"FG THESEUS refresh reason=%@ root=%@ dark=%d "
+            @"containers=%ld count=%ld regular=%ld lens=%ld "
+            @"repaired=%ld missing=%ld bridge=%d rootWin=%d "
+            @"source=%@ %@",
+            reason ?: @"-", NSStringFromClass([root class]), (int)dark,
+            (long)containers.count, (long)count, (long)regular,
+            (long)lensCount, (long)repaired, (long)missing,
+            (int)(bridge != nil), (int)(root.window != nil),
             source ? NSStringFromClass([source class]) : @"nil",
             CodaTheseusProbe(first)]);
     }
@@ -2398,6 +2529,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, copy) NSString *lastSafariCoverIdentity;
 @property (nonatomic, copy) NSString *lastDrawnCoverIdentity;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
+@property (nonatomic, assign) CFAbsoluteTime lastTheseusAuditTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
 @property (nonatomic, assign) NSInteger lastDiagSelectedIndex;
@@ -2902,6 +3034,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc;
 - (void)writeAccessoryBreadcrumb:(UIView *)view;
 - (void)setDiagLogEnabled:(BOOL)enabled;
+// v2.5 test3: Theseus audit/self-heal entry (defined below).
+- (void)theseusAuditWithReason:(NSString *)reason forceLog:(BOOL)forceLog;
 - (void)setBarLyricsEnabled:(BOOL)enabled;
 - (void)setAutoPlayMode:(NSInteger)mode;
 - (void)setExploreTopSearchEnabled:(BOOL)enabled;
@@ -3211,7 +3345,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.5 测试版2";
+    self.title = @"CodaTweak v2.5 测试版3";
     return self;
 }
 
@@ -4309,6 +4443,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // must be off.
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
         [self applySafariStyle];
+        if (CodaUseTheseusGlass())
+            [self theseusAuditWithReason:@"style-apply" forceLog:NO];
     } else if ([style isEqualToString:kStyleScrollCollapse]) {
         // Stock bar (tab bar + accessory visible), then the SYSTEM
         // minimizes the tab bar on scroll down — the same mechanism
@@ -4326,6 +4462,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // expand is driven by scroll offset in the drawn module.
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
         [self applyDrawnStyle];
+        if (CodaUseTheseusGlass())
+            [self theseusAuditWithReason:@"style-apply" forceLog:NO];
     } else {
         // original: stock bar, tab bar always visible.
         [self teardownDrawnStyleWithReason:@"style-original"];
@@ -4385,6 +4523,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // liquidglass19: correct bar colour on the first
         // visible frame after return (both styles).
         [strongSelf appearanceResumeBurst];
+        if (CodaUseTheseusGlass())
+            [strongSelf theseusAuditWithReason:@"foreground" forceLog:NO];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -4629,6 +4769,50 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// TRACE BUILD: the diagnostic switch also starts/stops the trace
 /// (showNowPlaying sampler + one-time symbol scan) — the trace
 /// only ever runs while the log is ON.
+/// v2.5 test3: audit/self-heal the low-system Theseus layers
+/// and, when forced, always leave an FG THESEUS summary in the
+/// diagnostic log — even when the OS gate, style, portrait gate
+/// or a missing host means there is nothing to repair. This is
+/// the direct fix for test2 logs that contained no FG THESEUS
+/// line: install happened before the log switch was turned on
+/// and the refresh probe throttle had already been consumed.
+/// iOS 26+ only logs the gate (when forced) and never touches
+/// the v2.4 private-lens / UIGlassEffect paths.
+- (void)theseusAuditWithReason:(NSString *)reason forceLog:(BOOL)forceLog {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self theseusAuditWithReason:reason forceLog:forceLog];
+        });
+        return;
+    }
+    self.lastTheseusAuditTime = CFAbsoluteTimeGetCurrent();
+    NSString *style = [self readStyle];
+    BOOL portrait = [self isPortraitInterface];
+    BOOL dark = (self.sharedAppearanceStyle ==
+                 UIUserInterfaceStyleDark);
+    if (forceLog) {
+        [self diagLog:@"FG THESEUS audit reason=%@ os=%@ use=%d "
+            @"style=%@ portrait=%d dark=%d barHost=%d barRow=%d "
+            @"drawnHost=%d drawnActive=%d diag=%d",
+            reason ?: @"-", [[UIDevice currentDevice] systemVersion],
+            (int)CodaUseTheseusGlass(), style, (int)portrait, (int)dark,
+            (int)(self.barHost != nil), (int)(self.barRow != nil),
+            (int)(self.drawnHost != nil), (int)self.drawnActive,
+            (int)self.diagLogEnabled];
+    }
+    if (!CodaUseTheseusGlass() || !portrait) return;
+    if ([style isEqualToString:kStyleSafari]) {
+        CodaTheseusRefreshInView(self.barRow, dark, forceLog,
+                                 reason ?: @"audit");
+    } else if ([style isEqualToString:kStyleScrollCollapse]) {
+        CodaTheseusRefreshInView(self.drawnHost, dark, forceLog,
+                                 reason ?: @"audit");
+    } else if (forceLog) {
+        [self diagLog:@"FG THESEUS audit no-active-bar reason=%@ style=%@",
+            reason ?: @"-", style];
+    }
+}
+
 - (void)setDiagLogEnabled:(BOOL)enabled {
     _diagLogEnabled = enabled;
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDiagLogEnabledDefaultsKey];
@@ -5813,6 +5997,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [self applySafariStyle];
         }
     }
+    // v2.5 test3: low-system Theseus self-heal audit at most
+    // every 5s on the existing heartbeat (never per scroll
+    // frame, never on iOS 26+). Repairs missing/detached glass
+    // layers and re-attaches their backdrop source.
+    if (CodaUseTheseusGlass() &&
+        CFAbsoluteTimeGetCurrent() - self.lastTheseusAuditTime >= 5.0) {
+        [self theseusAuditWithReason:@"heartbeat" forceLog:NO];
+    }
     // v17: bottom-region frame sweep (see the v17 header note).
     // The matcher above can miss the accessory; the sweep does
     // not need to recognise it — it hides, by frame alone, every
@@ -6994,6 +7186,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     [self traceRunSymbolScanOnce];
+    // v2.5 test3: bars may have been built before diagnostics
+    // were turned on (install lines dropped). Force one audit
+    // summary every time diagnostics start, including a cold
+    // launch with the switch already persisted on.
+    [self theseusAuditWithReason:@"diag-on" forceLog:YES];
     if (self.traceShowNowPlayingTimer) return;
     __weak typeof(self) weakSelf = self;
     self.traceShowNowPlayingTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
@@ -10969,7 +11166,7 @@ static void collectAccessibleElementsInView(UIView *view,
         resolvedColorWithTraitCollection:traits].CGColor;
     [self safariRefreshGlassBordersInView:self.barRow border:border];
     if (changed) [self safariRefreshGlassEffectsInView:self.barRow];
-    CodaTheseusRefreshInView(self.barRow, dark);
+    CodaTheseusRefreshInView(self.barRow, dark, NO, @"safari-appearance");
     [self refreshTabButtons];
     if (changed)
         [self diagLog:@"FG SAFARI appearance %@ %@",
@@ -12440,7 +12637,7 @@ static void collectAccessibleElementsInView(UIView *view,
         [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
     CGColorRef border = [[UIColor separatorColor]
         resolvedColorWithTraitCollection:traits].CGColor;
-    CodaTheseusRefreshInView(self.drawnHost, dark);
+    CodaTheseusRefreshInView(self.drawnHost, dark, NO, @"drawn-appearance");
     if (changed && !CodaUseTheseusGlass()) {
         // Fresh material instances so glass flips atomically
         // with foregrounds dark->light as well as light->dark.
@@ -14630,15 +14827,18 @@ static BOOL CodaLensIsIntType(char t) {
     // shows instead; gestures/jelly/settle are unchanged.
     BOOL lensOn = NO;
     if (CodaUseTheseusGlass()) {
+        // Self-heal first: if the lens layer is missing/wrong,
+        // refresh reinstalls it (frost is already hidden here,
+        // so a repaired lens correctly starts visible).
+        CodaTheseusRefreshInView(self.drawnHost, dark, NO, @"lens-lift");
         UIView *lensGlass = CodaTheseusGlassIn(self.drawnTabHighlight);
         lensGlass.hidden = NO;
         self.drawnTabHighlight.contentView.backgroundColor =
             [UIColor clearColor];
         self.drawnTabHighlight.layer.borderColor =
             [UIColor clearColor].CGColor;
-        CodaTheseusRefreshInView(self.drawnHost, dark);
-        [self diagLog:@"FG THESEUS lens lift src=%@ dark=%d",
-            source, (int)dark];
+        [self diagLog:@"FG THESEUS lens lift src=%@ dark=%d lens=%d",
+            source, (int)dark, (int)(lensGlass != nil)];
     } else {
         lensOn = [self drawnLensActivateWithSource:source];
     }
