@@ -2630,6 +2630,23 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, weak) CAShapeLayer *drawnTabHighlightEdgeDark;
 @property (nonatomic, weak) CAShapeLayer *drawnTabHighlightEdgeLight;
 @property (nonatomic, assign) BOOL drawnTabIconsLifted;
+// v2.4 privatelens test: private _UILiquidLensView probe +
+// lift-only lens for the scroll-collapse expanded tab bar.
+// Rest state, Safari/original styles, landscape, widget,
+// lyrics and autoplay are untouched; any probe/signature
+// failure falls back to the v2.3 hand-drawn pill above.
+@property (nonatomic, assign) BOOL drawnLensProbed;
+@property (nonatomic, assign) BOOL drawnLensAvailable;
+@property (nonatomic, assign) BOOL drawnLensActive;
+@property (nonatomic, copy) NSString *drawnLensProbeSummary;
+@property (nonatomic, strong) UIView *drawnLensView;
+@property (nonatomic, strong) UIView *drawnLensContent;
+@property (nonatomic, strong) UIView *drawnLensIdle;
+@property (nonatomic, strong) CAShapeLayer *drawnLensIdleMask;
+@property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnLensContentIcons;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *drawnLensContentLabels;
+@property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnLensIdleIcons;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *drawnLensIdleLabels;
 @property (nonatomic, assign) UIUserInterfaceStyle drawnAppearanceStyle;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *drawnTabButtons;
 @property (nonatomic, strong) NSMutableArray<UIImageView *> *drawnTabIcons;
@@ -2670,6 +2687,9 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)removeAllPluginHostsForLandscape:(NSString *)reason force:(BOOL)force;
 - (BOOL)deviceIsLandscape;
 - (void)drawnStopDisplayLink;
+// v2.4 privatelens (defined with the drawn tab drag code).
+- (void)drawnLensProbeIfNeeded;
+- (void)drawnLensCleanupWithReason:(NSString *)reason;
 - (void)restoreHiddenBottomViews;
 - (void)drawnForegroundReturn;
 - (void)refreshNowPlaying;
@@ -3047,7 +3067,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.3";
+    self.title = @"CodaTweak v2.4 私有透镜测试版";
     return self;
 }
 
@@ -12088,6 +12108,10 @@ static void collectAccessibleElementsInView(UIView *view,
     tabDrag.maximumNumberOfTouches = 1;
     [tabGlass addGestureRecognizer:tabDrag];
     self.drawnTabDragPan = tabDrag;
+    // v2.4 privatelens: probe once when the scroll-collapse
+    // host is built; summary is re-logged at every lift so
+    // turning the diagnostic log on later still captures it.
+    [self drawnLensProbeIfNeeded];
 
     // Collapsed capsule (left) + compact pill (right).
     UIVisualEffectView *capsule = [self drawnGlassWithCornerRadius:24.0];
@@ -13429,6 +13453,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     BOOL wasActive = self.drawnActive;
     self.drawnActive = NO;
     [self drawnStopDisplayLink];
+    [self drawnLensCleanupWithReason:@"teardown"];
     self.drawnHost.overrideUserInterfaceStyle =
         UIUserInterfaceStyleUnspecified;
     [self.drawnHost removeFromSuperview];
@@ -13723,6 +13748,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         UIColor *c = (i == nearest) ? accent : grey;
         self.drawnTabIcons[(NSUInteger)i].tintColor = c;
         self.drawnTabLabels[(NSUInteger)i].textColor = c;
+        if (i < (NSInteger)self.drawnLensContentIcons.count) {
+            self.drawnLensContentIcons[(NSUInteger)i].tintColor = c;
+            self.drawnLensContentLabels[(NSUInteger)i].textColor = c;
+            self.drawnLensIdleIcons[(NSUInteger)i].tintColor = c;
+            self.drawnLensIdleLabels[(NSUInteger)i].textColor = c;
+        }
     }
 }
 /// liquidglass7 layering: while dragging, the pill sits in
@@ -13872,6 +13903,469 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [CATransaction commit];
 }
 
+
+#pragma mark - v2.4 private liquid lens probe (scroll-collapse only)
+
+// Private _UILiquidLensView (iOS 26 tab-bar lens) probe +
+// lift-only integration for the scroll-collapse expanded
+// tab bar. Selector names/signatures were cross-checked
+// against public references (Telegram iOS LiquidLens,
+// jyuuroku16/LiquidLensDemo MIT); no third-party code is
+// copied. Every private call is gated on the class
+// existing AND the runtime type encoding matching the
+// expected argument types, wrapped in @try/@catch. Any
+// mismatch/exception disables the lens for the process
+// and the v2.3 hand-drawn pill runs exactly as before.
+// Rest state never shows the lens (frost highlight is
+// untouched); quick taps never lift (existing 0.15s hold /
+// pan-began triggers only), so they cannot flash liquid.
+
+static BOOL CodaLensArgType(Method method, unsigned index,
+                            char *outType) {
+    if (!method || !outType) return NO;
+    char buf[64] = {0};
+    method_getArgumentType(method, index, buf, sizeof(buf));
+    const char *p = buf;
+    while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' ||
+           *p == 'O' || *p == 'R' || *p == 'V') p++;
+    if (!*p) return NO;
+    *outType = *p;
+    return YES;
+}
+static BOOL CodaLensIsBoolType(char t) { return t == 'B' || t == 'c'; }
+static BOOL CodaLensIsIntType(char t) {
+    return t == 'i' || t == 'q' || t == 'I' || t == 'Q' ||
+           t == 's' || t == 'l';
+}
+
+/// Validate one candidate selector on the lens class.
+/// spec: one char per explicit argument: '@' object,
+/// 'B' BOOL, 'i' integer. Logs hit/miss + encoding.
+- (BOOL)drawnLensCheckSelector:(NSString *)name
+                         class:(Class)cls
+                          spec:(NSString *)spec
+                      required:(BOOL)required {
+    SEL sel = NSSelectorFromString(name);
+    Method method = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    if (!method) {
+        [self diagLog:@"FG LENS probe sel=%@ hit=0 required=%d",
+            name, (int)required];
+        return NO;
+    }
+    const char *enc = method_getTypeEncoding(method);
+    unsigned nargs = method_getNumberOfArguments(method);
+    BOOL ok = (nargs == spec.length + 2);
+    NSMutableString *types = [NSMutableString string];
+    for (NSUInteger i = 0; ok && i < spec.length; i++) {
+        char t = 0;
+        if (!CodaLensArgType(method, (unsigned)(i + 2), &t)) {
+            ok = NO; break;
+        }
+        [types appendFormat:@"%c", t];
+        unichar want = [spec characterAtIndex:i];
+        if (want == '@') ok = (t == '@');
+        else if (want == 'B') ok = CodaLensIsBoolType(t);
+        else if (want == 'i') ok = CodaLensIsIntType(t);
+    }
+    [self diagLog:@"FG LENS probe sel=%@ hit=1 ok=%d nargs=%u "
+        "argtypes=%@ enc=%s required=%d",
+        name, (int)ok, nargs, types, enc ?: "?", (int)required];
+    return ok;
+}
+
+- (void)drawnLensProbeIfNeeded {
+    if (self.drawnLensProbed) return;
+    self.drawnLensProbed = YES;
+    Class cls = NSClassFromString(@"_UILiquidLensView");
+    NSString *os = [[UIDevice currentDevice] systemVersion];
+    [self diagLog:@"FG LENS probe build=v2.4-privatelens os=%@ "
+        "class=_UILiquidLensView hit=%d superclass=%@",
+        os, (int)(cls != nil),
+        cls ? NSStringFromClass([cls superclass]) : @"-"];
+    if (!cls) {
+        self.drawnLensAvailable = NO;
+        self.drawnLensProbeSummary =
+            @"class=0 verdict=fallback-handdrawn";
+        [self diagLog:@"FG LENS probe %@",
+            self.drawnLensProbeSummary];
+        return;
+    }
+    // Own-method inventory (filtered, chunked: the diag log
+    // is a 120-line ring, so never one line per method).
+    unsigned count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    NSMutableArray<NSString *> *interesting =
+        [NSMutableArray array];
+    NSArray<NSString *> *keys = @[@"lift", @"lens", @"style",
+        @"warp", @"punch", @"content", @"glass", @"flex",
+        @"resting", @"distort"];
+    for (unsigned i = 0; i < count; i++) {
+        NSString *name = NSStringFromSelector(
+            method_getName(methods[i]));
+        NSString *lower = name.lowercaseString;
+        for (NSString *key in keys) {
+            if ([lower containsString:key]) {
+                [interesting addObject:name];
+                break;
+            }
+        }
+    }
+    if (methods) free(methods);
+    [self diagLog:@"FG LENS probe ownMethods=%u interesting=%lu",
+        count, (unsigned long)interesting.count];
+    for (NSUInteger base = 0; base < interesting.count;
+         base += 6) {
+        NSUInteger len = MIN((NSUInteger)6,
+                             interesting.count - base);
+        [self diagLog:@"FG LENS probe methods[%lu]=%@",
+            (unsigned long)base,
+            [[interesting subarrayWithRange:
+                NSMakeRange(base, len)]
+                componentsJoinedByString:@","]];
+    }
+    BOOL okInit = [self drawnLensCheckSelector:
+        @"initWithRestingBackground:" class:cls spec:@"@"
+        required:YES];
+    BOOL okLift = [self drawnLensCheckSelector:
+        @"setLifted:animated:alongsideAnimations:completion:"
+        class:cls spec:@"BB@@" required:YES];
+    BOOL okContent = [self drawnLensCheckSelector:
+        @"setLiftedContentView:" class:cls spec:@"@"
+        required:YES];
+    // Optional configuration; absence is logged, not fatal.
+    [self drawnLensCheckSelector:@"setStyle:" class:cls
+        spec:@"i" required:NO];
+    [self drawnLensCheckSelector:@"setLiftedContentMode:"
+        class:cls spec:@"i" required:NO];
+    [self drawnLensCheckSelector:@"setWarpsContentBelow:"
+        class:cls spec:@"B" required:NO];
+    [self drawnLensCheckSelector:@"setLiftedContainerView:"
+        class:cls spec:@"@" required:NO];
+    [self drawnLensCheckSelector:@"setOverridePunchoutView:"
+        class:cls spec:@"@" required:NO];
+    [self drawnLensCheckSelector:
+        @"updateGlassPlacementIfNeededWithAnimated:"
+        class:cls spec:@"B" required:NO];
+    [self drawnLensCheckSelector:@"_lifted" class:cls
+        spec:@"" required:NO];
+    self.drawnLensAvailable = okInit && okLift && okContent;
+    self.drawnLensProbeSummary = [NSString stringWithFormat:
+        @"class=1 init=%d setLifted=%d liftedContent=%d "
+        "verdict=%@", (int)okInit, (int)okLift, (int)okContent,
+        self.drawnLensAvailable ? @"lens" :
+            @"fallback-handdrawn"];
+    [self diagLog:@"FG LENS probe %@",
+        self.drawnLensProbeSummary];
+}
+
+/// Call an optional validated setter; silently skip when
+/// the selector/signature is not the expected shape.
+- (void)drawnLensCallIntSetter:(NSString *)name value:(NSInteger)value {
+    SEL sel = NSSelectorFromString(name);
+    Method method = class_getInstanceMethod(
+        [self.drawnLensView class], sel);
+    char t = 0;
+    if (!method || method_getNumberOfArguments(method) != 3 ||
+        !CodaLensArgType(method, 2, &t) || !CodaLensIsIntType(t))
+        return;
+    IMP imp = [self.drawnLensView methodForSelector:sel];
+    if (t == 'q' || t == 'Q' || t == 'l') {
+        ((void (*)(id, SEL, NSInteger))imp)(
+            self.drawnLensView, sel, value);
+    } else {
+        ((void (*)(id, SEL, int))imp)(
+            self.drawnLensView, sel, (int)value);
+    }
+}
+- (void)drawnLensCallBoolSetter:(NSString *)name value:(BOOL)value {
+    SEL sel = NSSelectorFromString(name);
+    Method method = class_getInstanceMethod(
+        [self.drawnLensView class], sel);
+    char t = 0;
+    if (!method || method_getNumberOfArguments(method) != 3 ||
+        !CodaLensArgType(method, 2, &t) || !CodaLensIsBoolType(t))
+        return;
+    IMP imp = [self.drawnLensView methodForSelector:sel];
+    ((void (*)(id, SEL, BOOL))imp)(self.drawnLensView, sel, value);
+}
+
+- (BOOL)drawnLensEnsureCreated {
+    if (self.drawnLensView) return YES;
+    [self drawnLensProbeIfNeeded];
+    if (!self.drawnLensAvailable) return NO;
+    @try {
+        Class cls = NSClassFromString(@"_UILiquidLensView");
+        UIView *resting = [[UIView alloc]
+            initWithFrame:CGRectZero];
+        resting.backgroundColor = [UIColor clearColor];
+        resting.userInteractionEnabled = NO;
+        SEL initSel = NSSelectorFromString(
+            @"initWithRestingBackground:");
+        id alloc = [cls alloc];
+        IMP imp = [alloc methodForSelector:initSel];
+        id lens = ((id (*)(id, SEL, id))imp)(alloc, initSel,
+                                              resting);
+        if (!lens || ![lens isKindOfClass:[UIView class]]) {
+            [self diagLog:@"FG LENS create failed lens=%@",
+                lens ? NSStringFromClass([lens class]) : @"nil"];
+            self.drawnLensAvailable = NO;
+            return NO;
+        }
+        self.drawnLensView = lens;
+        self.drawnLensView.userInteractionEnabled = NO;
+        // Spec: no shadow under the lifted lens.
+        self.drawnLensView.layer.shadowOpacity = 0.0;
+        self.drawnLensView.layer.shadowRadius = 0.0;
+        // Values match the native tab-bar platter config in
+        // public references (style 1, liftedContentMode 1,
+        // warpsContentBelow YES); each call is signature-
+        // gated above and skipped if the shape differs.
+        [self drawnLensCallIntSetter:@"setStyle:" value:1];
+        [self drawnLensCallIntSetter:@"setLiftedContentMode:"
+                               value:1];
+        [self drawnLensCallBoolSetter:@"setWarpsContentBelow:"
+                                value:YES];
+        // Lifted-content copies (below lens, portal source)
+        // + idle copies (above lens, hole-punched mask) so
+        // only the lens area shows the refracted copy and
+        // the rest of the bar keeps crisp icon+label.
+        self.drawnLensContent = [[UIView alloc] init];
+        self.drawnLensIdle = [[UIView alloc] init];
+        for (UIView *container in @[self.drawnLensContent,
+                                    self.drawnLensIdle]) {
+            container.userInteractionEnabled = NO;
+            container.backgroundColor = [UIColor clearColor];
+        }
+        self.drawnLensContentIcons = [NSMutableArray array];
+        self.drawnLensContentLabels = [NSMutableArray array];
+        self.drawnLensIdleIcons = [NSMutableArray array];
+        self.drawnLensIdleLabels = [NSMutableArray array];
+        NSArray<NSString *> *names =
+            @[@"推荐", @"探索", @"音乐库"];
+        for (NSInteger i = 0; i < 3; i++) {
+            for (NSInteger set = 0; set < 2; set++) {
+                UIImageView *icon = [[UIImageView alloc] init];
+                icon.contentMode =
+                    UIViewContentModeScaleAspectFit;
+                icon.userInteractionEnabled = NO;
+                UILabel *label = [[UILabel alloc] init];
+                label.text = names[(NSUInteger)i];
+                label.font = [UIFont systemFontOfSize:10.0
+                    weight:UIFontWeightSemibold];
+                label.textAlignment = NSTextAlignmentCenter;
+                label.userInteractionEnabled = NO;
+                UIView *container = set == 0 ?
+                    self.drawnLensContent : self.drawnLensIdle;
+                [container addSubview:icon];
+                [container addSubview:label];
+                if (set == 0) {
+                    [self.drawnLensContentIcons addObject:icon];
+                    [self.drawnLensContentLabels addObject:label];
+                } else {
+                    [self.drawnLensIdleIcons addObject:icon];
+                    [self.drawnLensIdleLabels addObject:label];
+                }
+            }
+        }
+        CAShapeLayer *mask = [CAShapeLayer layer];
+        mask.fillRule = kCAFillRuleEvenOdd;
+        mask.fillColor = [UIColor whiteColor].CGColor;
+        mask.actions = @{@"frame": [NSNull null],
+                         @"path": [NSNull null],
+                         @"bounds": [NSNull null],
+                         @"position": [NSNull null]};
+        self.drawnLensIdleMask = mask;
+        self.drawnLensIdle.layer.mask = mask;
+        [self diagLog:@"FG LENS created class=%@ subviews=%lu",
+            NSStringFromClass([self.drawnLensView class]),
+            (unsigned long)self.drawnLensView.subviews.count];
+        return YES;
+    } @catch (NSException *e) {
+        [self diagLog:@"FG LENS create exception %@ %@ "
+            "verdict=fallback-handdrawn", e.name, e.reason];
+        self.drawnLensAvailable = NO;
+        self.drawnLensView = nil;
+        return NO;
+    }
+}
+
+- (void)drawnLensLayoutCopies {
+    CGFloat tabW = self.drawnTabFrame.size.width / 3.0;
+    CGFloat tabH = self.drawnTabFrame.size.height;
+    CGFloat buttonW = tabW + 4.0;
+    self.drawnLensContent.frame = self.drawnTabFrame;
+    self.drawnLensIdle.frame = self.drawnTabFrame;
+    for (NSInteger i = 0; i < 3; i++) {
+        CGFloat centerX =
+            [self drawnTabCenterXForIndex:i tabW:tabW];
+        UIImage *image = i < (NSInteger)self.drawnTabIcons.count
+            ? self.drawnTabIcons[(NSUInteger)i].image : nil;
+        CGRect iconFrame = [self drawnIconFrameForIndex:i
+            image:image
+            center:CGPointMake(centerX, kDrawnTabIconCenterY)];
+        CGRect labelFrame = CGRectMake(
+            centerX - buttonW / 2.0,
+            kDrawnTabLabelCenterY - kDrawnTabLabelHeight / 2.0,
+            buttonW, kDrawnTabLabelHeight);
+        for (NSInteger set = 0; set < 2; set++) {
+            UIImageView *icon = set == 0 ?
+                self.drawnLensContentIcons[(NSUInteger)i] :
+                self.drawnLensIdleIcons[(NSUInteger)i];
+            UILabel *label = set == 0 ?
+                self.drawnLensContentLabels[(NSUInteger)i] :
+                self.drawnLensIdleLabels[(NSUInteger)i];
+            icon.image = image;
+            icon.frame = iconFrame;
+            icon.transform = CGAffineTransformIdentity;
+            label.frame = labelFrame;
+            label.transform = CGAffineTransformIdentity;
+        }
+        (void)tabH;
+    }
+    [self drawnTabDragApplyTintForNearest:
+        self.drawnTabDragNearest];
+}
+
+/// Punch the lens rect out of the idle copies (even-odd),
+/// glued to the jelly frame. One small layer, no tree scan.
+- (void)drawnLensUpdateIdleHole {
+    if (!self.drawnLensIdle || !self.drawnLensView) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGRect bounds = self.drawnLensIdle.bounds;
+    CGRect hole = CGRectOffset(self.drawnLensView.frame,
+        -CGRectGetMinX(self.drawnTabFrame),
+        -CGRectGetMinY(self.drawnTabFrame));
+    UIBezierPath *path = [UIBezierPath bezierPathWithRect:bounds];
+    [path appendPath:[UIBezierPath
+        bezierPathWithRoundedRect:hole
+        cornerRadius:hole.size.height / 2.0]];
+    self.drawnLensIdleMask.frame = bounds;
+    self.drawnLensIdleMask.path = path.CGPath;
+    [CATransaction commit];
+}
+
+- (void)drawnLensSetLifted:(BOOL)lifted animated:(BOOL)animated
+                    source:(NSString *)source {
+    if (!self.drawnLensView) return;
+    @try {
+        SEL sel = NSSelectorFromString(
+            @"setLifted:animated:alongsideAnimations:completion:");
+        IMP imp = [self.drawnLensView methodForSelector:sel];
+        __weak typeof(self) weakSelf = self;
+        void (^completion)(void) = ^{
+            [weakSelf diagLog:@"FG LENS setLifted=%d done src=%@",
+                (int)lifted, source];
+        };
+        ((void (*)(id, SEL, BOOL, BOOL, id, id))imp)(
+            self.drawnLensView, sel, lifted, animated,
+            nil, (__bridge id)completion);
+        [self diagLog:@"FG LENS setLifted=%d animated=%d src=%@ "
+            "frame=%.0f,%.0f,%.0fx%.0f",
+            (int)lifted, (int)animated, source,
+            self.drawnLensView.frame.origin.x,
+            self.drawnLensView.frame.origin.y,
+            self.drawnLensView.frame.size.width,
+            self.drawnLensView.frame.size.height];
+    } @catch (NSException *e) {
+        [self diagLog:@"FG LENS setLifted exception %@ %@ "
+            "verdict=fallback-handdrawn", e.name, e.reason];
+        self.drawnLensAvailable = NO;
+        [self drawnLensCleanupWithReason:@"exception"];
+        self.drawnTabHighlight.hidden = NO;
+    }
+}
+
+/// Try to put the private lens over the lifted pill.
+/// Returns NO (hand-drawn pill stays) on any failure.
+- (BOOL)drawnLensActivateWithSource:(NSString *)source {
+    [self drawnLensProbeIfNeeded];
+    [self diagLog:@"FG LENS activate src=%@ %@",
+        source, self.drawnLensProbeSummary ?: @"-"];
+    if (![self drawnLensEnsureCreated]) return NO;
+    @try {
+        [self drawnLensLayoutCopies];
+        [self.drawnLensContent removeFromSuperview];
+        [self.drawnLensView removeFromSuperview];
+        [self.drawnLensIdle removeFromSuperview];
+        [self.drawnHost addSubview:self.drawnLensContent];
+        self.drawnLensView.frame = self.drawnTabHighlight.frame;
+        [self.drawnHost addSubview:self.drawnLensView];
+        [self.drawnHost addSubview:self.drawnLensIdle];
+        SEL contentSel = NSSelectorFromString(
+            @"setLiftedContentView:");
+        IMP imp = [self.drawnLensView
+            methodForSelector:contentSel];
+        ((void (*)(id, SEL, id))imp)(self.drawnLensView,
+            contentSel, self.drawnLensContent);
+        for (NSInteger i = 0; i < 3 &&
+             i < (NSInteger)self.drawnTabIcons.count; i++) {
+            self.drawnTabIcons[(NSUInteger)i].alpha = 0.0;
+            self.drawnTabLabels[(NSUInteger)i].alpha = 0.0;
+        }
+        self.drawnLensActive = YES;
+        [self drawnLensUpdateIdleHole];
+        [self drawnLensSetLifted:YES animated:YES source:source];
+        return self.drawnLensActive;
+    } @catch (NSException *e) {
+        [self diagLog:@"FG LENS activate exception %@ %@ "
+            "verdict=fallback-handdrawn", e.name, e.reason];
+        self.drawnLensAvailable = NO;
+        [self drawnLensCleanupWithReason:@"exception"];
+        return NO;
+    }
+}
+
+- (void)drawnLensCleanupWithReason:(NSString *)reason {
+    if (!self.drawnLensActive && !self.drawnLensView.superview)
+        return;
+    self.drawnLensActive = NO;
+    [self.drawnLensContent removeFromSuperview];
+    [self.drawnLensView removeFromSuperview];
+    [self.drawnLensIdle removeFromSuperview];
+    for (NSInteger i = 0; i < 3 &&
+         i < (NSInteger)self.drawnTabIcons.count; i++) {
+        self.drawnTabIcons[(NSUInteger)i].alpha = 1.0;
+        self.drawnTabLabels[(NSUInteger)i].alpha = 1.0;
+    }
+    [self diagLog:@"FG LENS cleanup reason=%@", reason];
+}
+
+/// Per-jelly-tick lens follow: frame + glass placement +
+/// idle hole + copy magnification. No tree scan/sampling.
+- (void)drawnLensFollowJellyWithScale:(CGFloat)scale
+                              index:(NSInteger)index {
+    if (!self.drawnLensActive) return;
+    @try {
+        if (index <= 0) {
+            self.drawnLensView.frame =
+                self.drawnTabHighlight.frame;
+            [self drawnLensCallBoolSetter:
+                @"updateGlassPlacementIfNeededWithAnimated:"
+                value:NO];
+            [self drawnLensUpdateIdleHole];
+        }
+        if (index >= 0 && index < 3) {
+            CGAffineTransform t =
+                CGAffineTransformMakeScale(scale, scale);
+            self.drawnLensContentIcons[(NSUInteger)index]
+                .transform = t;
+            self.drawnLensContentLabels[(NSUInteger)index]
+                .transform = t;
+            self.drawnLensIdleIcons[(NSUInteger)index]
+                .transform = t;
+            self.drawnLensIdleLabels[(NSUInteger)index]
+                .transform = t;
+        }
+    } @catch (NSException *e) {
+        [self diagLog:@"FG LENS follow exception %@ %@ "
+            "verdict=fallback-handdrawn", e.name, e.reason];
+        self.drawnLensAvailable = NO;
+        [self drawnLensCleanupWithReason:@"exception"];
+        self.drawnTabHighlight.hidden = NO;
+    }
+}
+
 /// Press: lift the pill into the host overlay as liquid
 /// glass with a defined edge and hand its frame
 /// to the jelly spring.
@@ -13961,6 +14455,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnTabHighlight.frame.origin.y,
         self.drawnTabHighlight.frame.size.width,
         self.drawnTabHighlight.frame.size.height];
+    // v2.4 privatelens: private lens replaces the hand-drawn
+    // pill only while lifted; failure keeps v2.3 exactly.
+    BOOL lensOn = [self drawnLensActivateWithSource:source];
+    self.drawnTabHighlight.hidden = lensOn;
+    [self diagLog:@"FG LENS lift-result lens=%d src=%@",
+        (int)lensOn, source];
     [self drawnTabJellyStart];
 }
 - (void)drawnTabJellyStart {
@@ -14067,7 +14567,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                 CGAffineTransformMakeScale(scale, scale);
             self.drawnTabIcons[(NSUInteger)i].transform = t;
             self.drawnTabLabels[(NSUInteger)i].transform = t;
+            [self drawnLensFollowJellyWithScale:scale index:i];
         }
+    } else if (self.drawnLensActive) {
+        [self drawnLensFollowJellyWithScale:1.0 index:-1];
     }
     NSInteger nearest = [self drawnTabDragNearestForCenterX:
         self.drawnTabJellyCenterX];
@@ -14093,6 +14596,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (self.drawnTabJellySettleGeneration !=
         self.drawnTabDragGeneration) return;
     [self drawnTabJellyStop];
+    [self drawnLensCleanupWithReason:@"settle-finish"];
+    self.drawnTabHighlight.hidden = NO;
     BOOL dark = (self.drawnAppearanceStyle ==
                  UIUserInterfaceStyleDark);
     [self.drawnTabHighlight removeFromSuperview];
@@ -14159,6 +14664,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [self.drawnTabHighlightFrost.layer removeAllAnimations];
     self.drawnTabHighlightFrost.hidden = YES;
     self.drawnTabHighlightFrost.alpha = 0.0;
+    if (self.drawnLensActive)
+        [self drawnLensSetLifted:NO animated:YES
+                          source:@"settle"];
     [self drawnTabJellyStart];
 }
 - (void)drawnTabTouchDown:(UIButton *)sender
