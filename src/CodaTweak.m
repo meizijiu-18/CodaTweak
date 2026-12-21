@@ -6549,7 +6549,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [cover.heightAnchor constraintEqualToConstant:kCoverSize],
 
         [texts.leadingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:8],
-        [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:-8],
+        [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:2],
         [texts.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
 
         [playPause.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
