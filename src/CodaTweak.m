@@ -3357,7 +3357,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.5 测试版5";
+    self.title = @"CodaTweak v2.5 测试版6";
     return self;
 }
 
@@ -4364,6 +4364,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (key) [windows addObject:key];
     for (UIWindow *w in [UIApplication sharedApplication].windows)
         if (![windows containsObject:w]) [windows addObject:w];
+    // v2.5 test6: scene windows too — UIApplication.windows can
+    // miss the scene window that actually hosts the interface.
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows)
+            if (![windows containsObject:w]) [windows addObject:w];
+    }
     for (UIWindow *w in windows) {
         if (w.rootViewController) {
             UITabBarController *tabs =
@@ -4376,6 +4383,42 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UITabBarController *tabs =
             [self tabBarControllerFromTabBarInView:w budget:&budget];
         if (tabs) return tabs;
+    }
+    // v2.5 test6: full window-hierarchy responder search. The
+    // test5 log (iOS 16.4, Safari style) showed tabs=0 windows=1
+    // root=nil through every retry: the UITabBar-view trigger
+    // above never fired, so the responder chain was never walked.
+    // On low systems SwiftUI's tab interface may not expose a
+    // UITabBar view or a childViewControllers path, but every
+    // view's responder chain still leads to its owning
+    // controllers. Walk every view (bounded) and check.
+    for (UIWindow *w in windows) {
+        NSInteger budget = 12000;
+        UITabBarController *tabs =
+            [self tabBarControllerFromResponderInView:w budget:&budget];
+        if (tabs) return tabs;
+    }
+    return nil;
+}
+
+/// v2.5 test6: any view -> nextResponder chain -> owning
+/// UITabBarController, wherever it sits in the hierarchy.
+- (UITabBarController *)tabBarControllerFromResponderInView:(UIView *)view
+                                                     budget:(NSInteger *)budget {
+    if (!view || *budget <= 0) return nil;
+    (*budget)--;
+    UIResponder *r = view.nextResponder;
+    NSInteger hops = 0;
+    while (r && hops++ < 64) {
+        if ([r isKindOfClass:[UITabBarController class]])
+            return (UITabBarController *)r;
+        r = r.nextResponder;
+    }
+    for (UIView *sub in [view.subviews copy]) {
+        UITabBarController *tabs =
+            [self tabBarControllerFromResponderInView:sub budget:budget];
+        if (tabs) return tabs;
+        if (*budget <= 0) return nil;
     }
     return nil;
 }
@@ -4409,7 +4452,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (!strongSelf) { [timer invalidate]; return; }
         strongSelf.installRetryCount++;
         [strongSelf installIfNeeded];
-        if (strongSelf.tabBarController || strongSelf.installRetryCount >= 15) {
+        // v2.5 test6: on low systems with a plugin bar style,
+        // keep retrying (bounded 180s) instead of giving up at
+        // 15s — test5's iOS 16.4 log never found the tab
+        // controller inside the old window and nothing retried
+        // afterwards except foregrounding.
+        NSInteger retryCap = 15;
+        if (CodaUseTheseusGlass()) {
+            NSString *st = [strongSelf readStyle];
+            if ([st isEqualToString:kStyleSafari] ||
+                [st isEqualToString:kStyleScrollCollapse])
+                retryCap = 180;
+        }
+        if (strongSelf.tabBarController ||
+            strongSelf.installRetryCount >= retryCap) {
             [timer invalidate];
             strongSelf.installRetryTimer = nil;
         }
@@ -4931,6 +4987,31 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return nil;
 }
 
+/// v2.5 test6 diagnostic: class names of views sitting in the
+/// bottom 160pt of the window (where a tab bar would live).
+- (void)collectBottomClassesInView:(UIView *)view
+                            window:(UIWindow *)window
+                              into:(NSMutableString *)into
+                            budget:(NSInteger *)budget {
+    if (!view || *budget <= 0 || into.length > 600) return;
+    (*budget)--;
+    CGRect f = [view convertRect:view.bounds toView:window];
+    CGFloat h = window.bounds.size.height;
+    if (view != window && f.size.height >= 20 && f.size.height <= 160 &&
+        CGRectGetMaxY(f) > h - 170 && CGRectGetMinY(f) < h &&
+        f.size.width > window.bounds.size.width * 0.5) {
+        if (into.length) [into appendString:@","];
+        [into appendFormat:@"%@(%.0fx%.0f@y=%.0f)",
+            NSStringFromClass([view class]),
+            f.size.width, f.size.height, CGRectGetMinY(f)];
+    }
+    for (UIView *sub in [view.subviews copy]) {
+        [self collectBottomClassesInView:sub window:window
+                                    into:into budget:budget];
+        if (*budget <= 0 || into.length > 600) return;
+    }
+}
+
 - (void)theseusAuditWithReason:(NSString *)reason forceLog:(BOOL)forceLog {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -4973,6 +5054,34 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             (unsigned long)[UIApplication sharedApplication].windows.count,
             root ? NSStringFromClass([root class]) : @"nil",
             (long)self.theseusAuditRetryCount];
+    }
+    if (forceLog && CodaUseTheseusGlass() && !self.tabBarController) {
+        // v2.5 test6: prove what the window hierarchy actually
+        // contains when discovery fails — root VC class, its
+        // children, and bottom-zone view classes.
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            UIViewController *rootVC = w.rootViewController;
+            NSMutableString *kids = [NSMutableString string];
+            for (UIViewController *c in rootVC.childViewControllers) {
+                if (kids.length) [kids appendString:@","];
+                [kids appendString:NSStringFromClass([c class])];
+                if (kids.length > 220) break;
+            }
+            [self diagLog:@"FG THESEUS hierarchy win=%@ rootVC=%@ "
+                @"kids=[%@] presented=%@ subviews=%lu",
+                NSStringFromClass([w class]),
+                rootVC ? NSStringFromClass([rootVC class]) : @"nil",
+                kids,
+                rootVC.presentedViewController
+                    ? NSStringFromClass([rootVC.presentedViewController class])
+                    : @"nil",
+                (unsigned long)w.subviews.count];
+            NSInteger budget = 6000;
+            NSMutableString *bottom = [NSMutableString string];
+            [self collectBottomClassesInView:w window:w
+                                        into:bottom budget:&budget];
+            [self diagLog:@"FG THESEUS hierarchy bottom=[%@]", bottom];
+        }
     }
     if (!CodaUseTheseusGlass() || !portrait) return;
     if (safari || scroll) {
