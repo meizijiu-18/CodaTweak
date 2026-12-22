@@ -4953,6 +4953,32 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
+
+/// v2.5 test7 (user direction): useless log lines are not
+/// output. On the low-system Theseus test path the diagnostic
+/// log keeps ONLY the key FG THESEUS lines that prove install /
+/// refresh / tab-switch; TRACE symbol dumps, appearance,
+/// lyrics, autoplay and every other FG line are dropped so a
+/// returned log is short and readable. iOS 26+ logging is
+/// unchanged (formal behaviour).
+static BOOL CodaDiagLineKept(NSString *msg) {
+    if (!CodaUseTheseusGlass()) return YES;
+    static NSArray<NSString *> *keep = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keep = @[@"FG THESEUS audit", @"FG THESEUS refresh",
+                 @"FG THESEUS window-mode",
+                 @"FG THESEUS window-tab-switch",
+                 @"FG THESEUS host-adopted",
+                 @"FG THESEUS host-recovered",
+                 @"FG THESEUS hierarchy",
+                 @"FG THESEUS install FAIL"];
+    });
+    for (NSString *prefix in keep)
+        if ([msg hasPrefix:prefix]) return YES;
+    return NO;
+}
+
 /// Ring log: one line per event, timestamped in seconds since
 /// install, capped at 120 lines (the settings viewer shows the
 /// last 40). Main thread only; off-thread calls are dropped, never
@@ -4966,6 +4992,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     va_start(args, format);
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
+    if (!CodaDiagLineKept(msg)) return;
     if (!self.diagLogLines) self.diagLogLines = [NSMutableArray array];
     if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
     NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
@@ -5000,6 +5027,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     va_start(args, format);
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
+    if (!CodaDiagLineKept(msg)) return;
     if (!self.diagLogLines) self.diagLogLines = [NSMutableArray array];
     if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
     NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
