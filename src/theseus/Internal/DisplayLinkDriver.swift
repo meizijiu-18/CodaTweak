@@ -176,6 +176,9 @@ public final class DisplayLinkDriver {
     }
 
     @objc private func handleDisplayLink(_ displayLink: CADisplayLink) {
+        // v2.5 test9: never deliver ticks while inactive/background (audio
+        // keeps the runloop alive in background); foreground resumes alone.
+        guard UIApplication.shared.applicationState == .active else { return }
         // Unlock before iterating: a callback may add or remove links.
         lock.lock()
         let activeLinks = liveLinksLocked()

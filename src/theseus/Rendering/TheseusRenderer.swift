@@ -115,6 +115,13 @@ final class TheseusRenderer: NSObject {
 
     private var needsRender: Bool = true
 
+    /// v2.5 test9 watchdog: whole-window layer.render capture on iOS 16 can
+    /// take a large slice of a frame per glass container; at 60fps continuous
+    /// the main thread never idles and a background process-exit watchdog
+    /// (test8 ips, iOS 16.4) kills the app. Cap the capture duty cycle.
+    private var nextRenderAllowedAt: CFTimeInterval = 0
+    private var isRenderInFlight: Bool = false
+
     private var lastViewFrame: CGRect = .zero
     private var lastSourceBounds: CGRect = .zero
 
@@ -158,7 +165,7 @@ final class TheseusRenderer: NSObject {
         currentRefractionQuality = TheseusSettings.shared.effectiveRefractionQuality
 
         displayLink = DisplayLinkDriver.shared.add(
-            framesPerSecond: .fps(continuousUpdate ? 60 : currentRefractionQuality.frameRate),
+            framesPerSecond: .fps(min(continuousUpdate ? 30 : currentRefractionQuality.frameRate, 30)),
             priority: .render
         ) { [weak self] _ in
             self?.render()
@@ -178,7 +185,9 @@ final class TheseusRenderer: NSObject {
         displayLink = nil
         isRendering = false
 
-        waitForGPUCompletion()
+        if UIApplication.shared.applicationState == .active {
+            waitForGPUCompletion()
+        }
         markAllFramesCompleted()
 
         isShuttingDown = false
@@ -241,7 +250,17 @@ final class TheseusRenderer: NSObject {
     }
 
     private func render() {
-        guard !isShuttingDown else { return }
+        // v2.5 test9: test8 gated startRendering/attach on .active, yet the
+        // iOS 16.4 ips still shows DisplayLinkDriver -> render -> capture in
+        // a background process-exit watchdog. Gate every frame, not just
+        // start: a link created in the foreground must not capture once the
+        // app is inactive/background, whatever restarted or kept it alive.
+        guard UIApplication.shared.applicationState == .active else { return }
+        if let scene = hostView?.window?.windowScene,
+           scene.activationState != .foregroundActive { return }
+        guard !isShuttingDown, !isRenderInFlight else { return }
+        let now = CACurrentMediaTime()
+        guard now >= nextRenderAllowedAt else { return }
         if hostView?.isHidden == true { return }
         guard shouldRender() else { return }
 
@@ -256,9 +275,18 @@ final class TheseusRenderer: NSObject {
         frameCounter += 1
         let thisFrameValue = frameCounter
 
+        isRenderInFlight = true
+        let renderStart = CACurrentMediaTime()
         let didCommit = autoreleasepool {
             performRender(to: drawable, frameValue: thisFrameValue)
         }
+        isRenderInFlight = false
+        // Duty-cycle cap: rest at least twice as long as the capture took
+        // (floor 30fps, ceiling 2fps) so the main thread always gets idle
+        // time to service scene updates and process exit.
+        let renderDuration = CACurrentMediaTime() - renderStart
+        nextRenderAllowedAt = CACurrentMediaTime()
+            + min(max(renderDuration * 2, 1.0 / 30.0), 0.5)
 
         guard didCommit else {
             frameCounter -= 1
@@ -1037,6 +1065,13 @@ final class TheseusRenderer: NSObject {
 
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(handleAppWillResignActive),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(handleAppDidBecomeActive),
             name: UIApplication.didBecomeActiveNotification,
             object: nil
@@ -1062,7 +1097,7 @@ final class TheseusRenderer: NSObject {
     private func updateDisplayLinkFrameRate() {
         guard let link = displayLink else { return }
 
-        let targetFPS = continuousUpdate ? 60 : currentRefractionQuality.frameRate
+        let targetFPS = min(continuousUpdate ? 30 : currentRefractionQuality.frameRate, 30)
         link.preferredFramesPerSecond = targetFPS
     }
 
