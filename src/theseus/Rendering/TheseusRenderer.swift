@@ -151,6 +151,8 @@ final class TheseusRenderer: NSObject {
     }
 
     func startRendering() {
+        // v2.5 test8: background start is the watchdog path; refuse.
+        guard UIApplication.shared.applicationState == .active else { return }
         guard !isRendering else { return }
 
         currentRefractionQuality = TheseusSettings.shared.effectiveRefractionQuality
