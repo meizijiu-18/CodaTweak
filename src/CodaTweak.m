@@ -2540,6 +2540,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // recovery path (audit -> install -> apply -> audit).
 @property (nonatomic, assign) NSInteger theseusAuditRetryCount;
 @property (nonatomic, assign) BOOL theseusHostRecoveryInProgress;
+// v2.5 test7: window-direct mode (no UITabBarController on low
+// systems — test6 hierarchy proved root is UIHostingController
+// with 3 UIKitNavigationController kids, tabs=0 forever).
+@property (nonatomic, assign) NSInteger windowSelectedIndex;
+@property (nonatomic, assign) BOOL windowModeLogged;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
 @property (nonatomic, assign) NSInteger lastDiagSelectedIndex;
@@ -3048,6 +3053,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)theseusAuditWithReason:(NSString *)reason forceLog:(BOOL)forceLog;
 - (UITabBarController *)discoverTabBarController;
 - (UIView *)recoverTheseusRootForStyle:(NSString *)style;
+- (BOOL)theseusWindowMode;
+- (UIView *)rootContainerView;
+- (UIViewController *)presentedViewControllerChain;
+- (NSInteger)selectedTabIndex;
+- (BOOL)switchTabInWindowMode:(NSInteger)index;
 - (void)setBarLyricsEnabled:(BOOL)enabled;
 - (void)setAutoPlayMode:(NSInteger)mode;
 - (void)setExploreTopSearchEnabled:(BOOL)enabled;
@@ -3357,7 +3367,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.5 测试版6";
+    self.title = @"CodaTweak v2.5 测试版7";
     return self;
 }
 
@@ -4436,6 +4446,132 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return [self keyWindow];
 }
 
+/// v2.5 test7: low-system Coda has NO UITabBarController at all
+/// (test6 hierarchy: UIHostingController root, kids = 3
+/// UIKitNavigationController, bottom = SwiftUI UIKitToolbar +
+/// accessory drawing views). Waiting for a tab controller can
+/// never succeed, so on the Theseus path the plugin bars mount
+/// directly on the window (showBarRow/drawnHost already do) and
+/// native bottom chrome is hidden by the frame sweep over the
+/// root container. iOS 26+ never enters this (gate is
+/// CodaUseTheseusGlass), formal behaviour untouched.
+- (BOOL)theseusWindowMode {
+    return CodaUseTheseusGlass() && !self.tabBarController &&
+           [self hostWindow].rootViewController != nil;
+}
+
+- (UIView *)rootContainerView {
+    if (self.tabBarController) return self.tabBarController.view;
+    UIWindow *w = [self hostWindow];
+    return w.rootViewController.view ?: (UIView *)w;
+}
+
+- (UIViewController *)presentedViewControllerChain {
+    UIViewController *vc = self.tabBarController
+        ? (UIViewController *)self.tabBarController
+        : [self hostWindow].rootViewController;
+    return vc.presentedViewController;
+}
+
+/// Selected tab: native controller when present; in window mode
+/// infer from which child navigation controller's view is
+/// actually visible (exactly one), else keep the last known.
+- (NSInteger)selectedTabIndex {
+    if (self.tabBarController) return self.tabBarController.selectedIndex;
+    UIViewController *root = [self hostWindow].rootViewController;
+    NSInteger navIndex = -1, visible = -1, visibleCount = 0;
+    for (UIViewController *child in root.childViewControllers) {
+        if (![child isKindOfClass:[UINavigationController class]]) continue;
+        navIndex++;
+        UIView *v = child.view;
+        if (v.window && !v.hidden && v.alpha > 0.01 &&
+            v.bounds.size.width > 0) {
+            visible = navIndex; visibleCount++;
+        }
+    }
+    if (visibleCount == 1 && visible >= 0 && visible < 3)
+        self.windowSelectedIndex = visible;
+    return self.windowSelectedIndex;
+}
+
+- (void)collectWindowTabCandidatesInView:(UIView *)view
+                                  window:(UIWindow *)window
+                                    into:(NSMutableArray *)into
+                                  budget:(NSInteger *)budget {
+    if (!view || *budget <= 0) return;
+    (*budget)--;
+    if (view == self.barHost || view == self.drawnHost) return;
+    CGRect f = [view convertRect:view.bounds toView:window];
+    CGFloat h = window.bounds.size.height;
+    NSString *label = view.accessibilityLabel;
+    BOOL bottom = CGRectGetMaxY(f) > h - 150 && CGRectGetMinY(f) < h &&
+                  f.size.width >= 30 && f.size.height >= 20 &&
+                  f.size.height <= 90;
+    if (bottom && label.length &&
+        ([view isKindOfClass:[UIControl class]] ||
+         view.isAccessibilityElement)) {
+        [into addObject:@{@"view": view, @"label": label,
+                          @"frame": [NSValue valueWithCGRect:f]}];
+    }
+    for (UIView *sub in [view.subviews copy]) {
+        [self collectWindowTabCandidatesInView:sub window:window
+                                          into:into budget:budget];
+        if (*budget <= 0) return;
+    }
+}
+
+/// Window-mode tab switch: activate the native bottom item whose
+/// accessibility label names the tab. Every attempt logs what it
+/// found (or the bottom candidates) so a returned log proves
+/// whether the native item exists and was activated.
+- (BOOL)switchTabInWindowMode:(NSInteger)index {
+    NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
+    if (index < 0 || index >= 3) return NO;
+    UIWindow *window = [self hostWindow];
+    if (!window) return NO;
+    NSMutableArray *cands = [NSMutableArray array];
+    NSInteger budget = 8000;
+    [self collectWindowTabCandidatesInView:window window:window
+                                      into:cands budget:&budget];
+    NSDictionary *match = nil;
+    for (NSDictionary *c in cands) {
+        if ([c[@"label"] containsString:names[(NSUInteger)index]]) {
+            match = c; break;
+        }
+    }
+    if (!match) {
+        NSMutableString *dump = [NSMutableString string];
+        for (NSDictionary *c in cands) {
+            if (dump.length > 400) break;
+            CGRect f = [c[@"frame"] CGRectValue];
+            [dump appendFormat:@"%@:%@@%.0f,%.0f ",
+                NSStringFromClass([c[@"view"] class]), c[@"label"],
+                f.origin.x, f.origin.y];
+        }
+        [self diagLog:@"FG THESEUS window-tab-switch FAIL idx=%ld "
+            @"cands=%lu [%@]", (long)index,
+            (unsigned long)cands.count, dump];
+        return NO;
+    }
+    UIView *v = match[@"view"];
+    BOOL ok = NO;
+    if ([v isKindOfClass:[UIControl class]]) {
+        [(UIControl *)v sendActionsForControlEvents:
+            UIControlEventTouchUpInside];
+        ok = YES;
+    } else if ([v respondsToSelector:@selector(accessibilityActivate)]) {
+        ok = [v accessibilityActivate];
+    }
+    if (ok) self.windowSelectedIndex = index;
+    CGRect f = [match[@"frame"] CGRectValue];
+    [self diagLog:@"FG THESEUS window-tab-switch idx=%ld ok=%d "
+        @"class=%@ label=%@ frame=%.0fx%.0f@%.0f,%.0f",
+        (long)index, (int)ok, NSStringFromClass([v class]),
+        match[@"label"], f.size.width, f.size.height,
+        f.origin.x, f.origin.y];
+    return ok;
+}
+
 #pragma mark - Install
 
 /// Retries until the tab bar controller shows up. v1 only tried on
@@ -4464,7 +4600,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 [st isEqualToString:kStyleScrollCollapse])
                 retryCap = 180;
         }
-        if (strongSelf.tabBarController ||
+        if (strongSelf.tabBarController || strongSelf.barHost || strongSelf.drawnActive ||
             strongSelf.installRetryCount >= retryCap) {
             [timer invalidate];
             strongSelf.installRetryTimer = nil;
@@ -4483,8 +4619,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v2.5 test5: all windows + presented chain + UITabBar
     // responder fallback (see discoverTabBarController).
     UITabBarController *tabs = [self discoverTabBarController];
-    if (!tabs) return; // not ready yet; the retry timer / next activation retries
+    if (!tabs && ![self theseusWindowMode])
+        return; // not ready yet; the retry timer / next activation retries
     self.tabBarController = tabs;
+    if (!tabs && !self.windowModeLogged) {
+        self.windowModeLogged = YES;
+        UIWindow *w = [self hostWindow];
+        [self diagLog:@"FG THESEUS window-mode install rootVC=%@ "
+            @"kids=%lu style=%@",
+            NSStringFromClass([w.rootViewController class]),
+            (unsigned long)w.rootViewController.childViewControllers.count,
+            [self readStyle]];
+    }
 
     // v23/v24: attach the two-finger long-press entry (one
     // recogniser per window, re-attached by the 1s timer too, so a
@@ -4523,7 +4669,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         dispatch_async(dispatch_get_main_queue(), ^{ [self applyCurrentStyle]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return;
 
     NSString *style = [self readStyle];
     self.currentStyle = style;
@@ -5044,7 +5190,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self diagLog:@"FG THESEUS audit reason=%@ os=%@ use=%d "
             @"style=%@ portrait=%d dark=%d barHost=%d barRow=%d "
             @"drawnHost=%d drawnActive=%d diag=%d tabs=%d "
-            @"windows=%lu root=%@ retry=%ld",
+            @"windows=%lu root=%@ retry=%ld winMode=%d sel=%ld",
             reason ?: @"-", [[UIDevice currentDevice] systemVersion],
             (int)CodaUseTheseusGlass(), style, (int)portrait, (int)dark,
             (int)(self.barHost != nil), (int)(self.barRow != nil),
@@ -5053,9 +5199,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             (int)(self.tabBarController != nil),
             (unsigned long)[UIApplication sharedApplication].windows.count,
             root ? NSStringFromClass([root class]) : @"nil",
-            (long)self.theseusAuditRetryCount];
+            (long)self.theseusAuditRetryCount,
+            (int)[self theseusWindowMode],
+            (long)[self selectedTabIndex]];
     }
-    if (forceLog && CodaUseTheseusGlass() && !self.tabBarController) {
+    if (forceLog && CodaUseTheseusGlass() && !root) {
         // v2.5 test6: prove what the window hierarchy actually
         // contains when discovery fails — root VC class, its
         // children, and bottom-zone view classes.
@@ -5593,6 +5741,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (UIScrollView *)mainScrollViewForSelectedTab {
     UITabBarController *tabs = self.tabBarController;
     UIViewController *selected = tabs.selectedViewController;
+    if (!selected && [self theseusWindowMode]) {
+        NSInteger want = [self selectedTabIndex], navIndex = -1;
+        for (UIViewController *child in
+             [self hostWindow].rootViewController.childViewControllers) {
+            if (![child isKindOfClass:[UINavigationController class]])
+                continue;
+            if (++navIndex == want) { selected = child; break; }
+        }
+        if (!selected)
+            selected = [self hostWindow].rootViewController;
+    }
     if (!selected || !selected.view) return nil;
     NSInteger remaining = 2000;
     return [self mainScrollViewInView:selected.view remaining:&remaining];
@@ -5819,7 +5978,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// method only READS state — the collapse itself is still the
 /// native minimise, exactly as in v1.25.
 - (BOOL)modalCoveringBar {
-    UIViewController *presented = self.tabBarController.presentedViewController;
+    UIViewController *presented = [self presentedViewControllerChain];
     return presented != nil && !presented.isBeingDismissed;
 }
 
@@ -5918,7 +6077,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainScrollCollapse]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     if ([self modalCoveringBar]) return; // perf: sheet covers bar
     // v10: portrait only — never re-assert .onScrollDown in landscape.
@@ -5978,7 +6137,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         dispatch_async(dispatch_get_main_queue(), ^{ [self handleOrientationIfChanged]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return;
     BOOL portrait = [self isPortraitInterface];
     BOOL wasPortrait = self.orientationKnown ? self.lastKnownPortrait : portrait;
     if (self.orientationKnown && portrait == self.lastKnownPortrait) return;
@@ -6227,7 +6386,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainSafariBar]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return;
     // v1.30: this maintain path also serves the fully drawn
     // scroll-collapse bar (same native hide + sweep machinery);
     // Safari-only steps below are gated on !drawn.
@@ -6289,8 +6448,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // locate failure cannot re-apply on every heartbeat tick;
     // once the re-apply fixes it, the next tick sees no overlap
     // and does nothing.
-    BOOL overlapStillVisible = [self tabBarLooksVisible:tabs] ||
-        [self hasVisibleAccessoryInView:tabs.view topContainer:tabs.view];
+    UIView *container = [self rootContainerView];
+    BOOL overlapStillVisible = (tabs && [self tabBarLooksVisible:tabs]) ||
+        [self hasVisibleAccessoryInView:container topContainer:container];
     if (!drawn && overlapStillVisible) {
         NSDate *now = [NSDate date];
         if (!self.lastSafariOverlapReapplyTime ||
@@ -6326,7 +6486,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         dispatch_async(dispatch_get_main_queue(), ^{ [self removeLeakedPluginBarIfNeeded]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return;
     if (![self isPortraitInterface]) return;
     if (!self.barHost) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) {
@@ -6352,7 +6512,27 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)restoreStockBar {
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs) return;
+    if (!tabs) {
+        // v2.5 test7 window mode: un-hide sweep-hidden native
+        // chrome and drop plugin overlays; nothing else was
+        // changed on the native side.
+        if (self.accessoryView) {
+            self.accessoryView.transform = CGAffineTransformIdentity;
+            self.accessoryView.alpha = 1.0;
+            self.accessoryView.layer.mask = nil;
+            self.accessoryView = nil;
+        }
+        if (self.passthroughTargetView) {
+            self.passthroughTargetView.transform =
+                CGAffineTransformIdentity;
+            self.passthroughTargetView.alpha = 1.0;
+            self.passthroughTargetView.layer.mask = nil;
+            self.passthroughTargetView = nil;
+        }
+        [self restoreHiddenBottomViews];
+        [self removePluginBar];
+        return;
+    }
     // v1.32 landscape/original: native chrome traits are
     // the system's alone — clear any override that could
     // have reached the tab bar / accessory.
@@ -6403,7 +6583,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)applySafariStyle {
     if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs) return;
+    if (!tabs && ![self theseusWindowMode]) return;
 
     // 1. Hide the native tab bar (iOS 26 public API, runtime lookup).
     // v1.30 flash fix: hide UNCONDITIONALLY, like maintainSafariBar
@@ -6442,9 +6622,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// plugin hides the tab bar and the accessory; if the accessory
 /// cannot be located we do nothing and rely on the tab-bar hiding.
 - (void)hideAccessory {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs) return;
-    UIView *container = tabs.view;
+    UIView *container = [self rootContainerView];
     if (!container) return;
 
     // Re-use the already-located accessory instead of re-searching
@@ -6819,8 +6997,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         dispatch_async(dispatch_get_main_queue(), ^{ [self hideBottomChromeViews]; });
         return;
     }
-    UITabBarController *tabs = self.tabBarController;
-    UIView *container = tabs ? tabs.view : nil;
+    UIView *container = [self rootContainerView];
     if (!container || container.bounds.size.height <= 0) return;
     if (!self.hiddenBottomViews) self.hiddenBottomViews = [NSMutableArray array];
     // 3000-node budget: a SwiftUI hierarchy is deep, and the
@@ -8042,7 +8219,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // passthrough verify keeps the strict isNowPlayingOpen
         // test — a dismissing sheet must never be re-opened by
         // the fallback.
-        UIViewController *presented = self.tabBarController.presentedViewController;
+        UIViewController *presented = [self presentedViewControllerChain];
         if (presented && !presented.isBeingDismissed) return NO;
         UIView *capsule = self.middleCapsule;
         UIWindow *window = touch.window ?: [self hostWindow];
@@ -8068,7 +8245,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (!self.drawnActive) return NO;
         if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return NO;
         if (![self isPortraitInterface]) return NO;
-        UIViewController *presented = self.tabBarController.presentedViewController;
+        UIViewController *presented = [self presentedViewControllerChain];
         if (presented && !presented.isBeingDismissed) return NO;
         UIWindow *window = touch.window ?: [self hostWindow];
         if (!window || !self.drawnHost) return NO;
@@ -8225,7 +8402,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// exists there, and in other styles the native mini player must
 /// be tapped directly.
 - (UIView *)passthroughTargetForHit:(UIView *)hit point:(CGPoint)point {
-    if (!self.enabled || !self.tabBarController) return nil;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return nil;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return nil;
     if (![self isPortraitInterface]) return nil;
     UIView *capsule = self.middleCapsule;
@@ -8387,7 +8564,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         dispatch_async(dispatch_get_main_queue(), ^{ [self positionAccessoryAtCapsule]; });
         return NO;
     }
-    if (!self.enabled || !self.tabBarController) return NO;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return NO;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return NO;
     if (![self isPortraitInterface]) return NO;
     UIView *capsule = self.middleCapsule;
@@ -8626,7 +8803,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// track — the fallback only ever opens Now Playing.
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap {
     if (tap.state != UIGestureRecognizerStateEnded) return;
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
     if (![self isPortraitInterface]) return;
     if (self.revealRetryPending) return;
@@ -8681,8 +8858,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)swipeUpToExplore {
     [self cancelDismissalShrinkForInteraction:@"swipe-up-explore"];
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs) return;
-    if (tabs.selectedIndex == 1) {
+    if (!tabs && ![self theseusWindowMode]) return;
+    if ([self selectedTabIndex] == 1) {
         // v1.35 test (user 2026-12-16): already on 探索 — swipe up
         // on the bar returns the page to its top instead of doing
         // nothing. Pushed stack pops to root first (native
@@ -8693,6 +8870,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             [vc isKindOfClass:[UINavigationController class]]
                 ? (UINavigationController *)vc
                 : vc.navigationController;
+        if (!nav && !tabs) {
+            NSInteger navIndex = -1;
+            for (UIViewController *child in
+                 [self hostWindow].rootViewController.childViewControllers) {
+                if (![child isKindOfClass:[UINavigationController class]])
+                    continue;
+                if (++navIndex == 1) { nav = (UINavigationController *)child; break; }
+            }
+        }
         if (nav && nav.viewControllers.count > 1) {
             [self diagLog:@"FG safari swipe-up-top pop-to-root depth=%ld",
                 (long)nav.viewControllers.count];
@@ -8721,7 +8907,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                         animated:YES];
         return;
     }
-    tabs.selectedIndex = 1;
+    if (tabs) tabs.selectedIndex = 1;
+    else [self switchTabInWindowMode:1];
     [self refreshTabButtons];
 }
 
@@ -8762,8 +8949,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)selectTab:(NSInteger)index {
     [self cancelDismissalShrinkForInteraction:@"tab-tap"];
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs) return;
-    if (tabs.selectedIndex == index) {
+    if (!tabs && ![self theseusWindowMode]) return;
+    if ([self selectedTabIndex] == index) {
         // v1.35 (user 2026-12-16): Safari side buttons
         // (推荐/音乐库) re-tapped on their own page must return
         // to the top, like native re-tap. Previously this only
@@ -8777,6 +8964,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             [vc isKindOfClass:[UINavigationController class]]
                 ? (UINavigationController *)vc
                 : vc.navigationController;
+        if (!nav && !tabs) {
+            NSInteger navIndex = -1;
+            for (UIViewController *child in
+                 [self hostWindow].rootViewController.childViewControllers) {
+                if (![child isKindOfClass:[UINavigationController class]])
+                    continue;
+                if (++navIndex == index) { nav = (UINavigationController *)child; break; }
+            }
+        }
         if (nav && nav.viewControllers.count > 1) {
             [self diagLog:@"FG safari reselect-top pop-to-root sel=%ld depth=%ld",
                 (long)index, (long)nav.viewControllers.count];
@@ -8796,8 +8992,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                                 animated:YES];
             }
         }
-    } else {
+    } else if (tabs) {
         tabs.selectedIndex = index;
+    } else {
+        [self switchTabInWindowMode:index];
     }
     [self refreshTabButtons];
 }
@@ -9521,8 +9719,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (acc && acc.window) return acc;
     UITabBarController *tabs = self.tabBarController;
     if (tabs && tabs.view) {
-        UIView *found = [self locateAccessoryInView:tabs.view];
-        if (!found) found = [self locateAccessoryByGeometryInView:tabs.view];
+        UIView *found = [self locateAccessoryInView:[self rootContainerView]];
+        if (!found) found = [self locateAccessoryByGeometryInView:[self rootContainerView]];
         if (found) {
             self.accessoryView = found;
             [self writeAccessoryBreadcrumb:found];
@@ -9592,8 +9790,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// so a failed attempt leaves Safari mode exactly as it was.
 - (BOOL)openNowPlayingViaRevealAtPoint:(CGPoint)pointInWindow {
     UITabBarController *tabs = self.tabBarController;
-    UIWindow *window = tabs.view.window;
-    if (!tabs || !tabs.view || !window) return NO;
+    UIWindow *window = tabs.view.window ?: [self hostWindow];
+    if ((!tabs && ![self theseusWindowMode]) || !window) return NO;
 
     // v1.27 (third pass): a delayed retry is already in flight (a
     // second tap inside the 0.15s window) — it owns the tab-bar
@@ -9616,19 +9814,19 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         self.accessoryView.alpha = 1.0;
     }
     if (self.barHost) self.barHost.hidden = YES;
-    [tabs.view layoutIfNeeded];
+    [[self rootContainerView] layoutIfNeeded];
 
     // Locate the accessory FRESH (it may have re-appeared with the
     // tab bar) and hit-test the WINDOW at its track-summary point.
     BOOL triggered = NO;
-    UIView *accessory = [self locateAccessoryInView:tabs.view];
+    UIView *accessory = [self locateAccessoryInView:[self rootContainerView]];
     if (!accessory) {
         // v18: cold start, nothing has played yet — the accessory
         // is an empty bar (no cover, no title), so the content
         // check above fails. Fall back to geometry + tappability
         // only; the track area is still tappable even with no
         // content, and that is what the tap has to trigger.
-        accessory = [self locateAccessoryByGeometryInView:tabs.view];
+        accessory = [self locateAccessoryByGeometryInView:[self rootContainerView]];
     }
     if (!accessory) {
         // v1.27: the accessory may live outside tabs.view — search
@@ -9817,7 +10015,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                    accessoryAlpha:(CGFloat)accessoryAlpha
                  accessoryWasHidden:(BOOL)accessoryWasHidden
                    capsuleWasHidden:(BOOL)capsuleWasHidden {
-    if (!tabs) return;
+    if (!tabs && ![self theseusWindowMode]) return;
     if (tabBarWasHidden) CodaSetTabBarHidden(tabs, YES);
     if (self.accessoryView) {
         self.accessoryView.hidden = accessoryWasHidden;
@@ -11480,9 +11678,8 @@ static void collectAccessibleElementsInView(UIView *view,
 #pragma mark - Tab button highlight
 
 - (void)refreshTabButtons {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs) return;
-    NSInteger selected = tabs.selectedIndex;
+    if (!self.tabBarController && ![self theseusWindowMode]) return;
+    NSInteger selected = [self selectedTabIndex];
     UIColor *accent = [self accentColor];
     // Page dark in light mode (Safari appearance mirroring):
     // unselected side icons go white like native over dark
@@ -11825,7 +12022,7 @@ static void collectAccessibleElementsInView(UIView *view,
         dispatch_async(dispatch_get_main_queue(), ^{ [self nowPlayingDismissalWillBeginFromViewController:vc]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
     if (![self isPortraitInterface]) return;
     if (!self.barHost || !self.barRow) return;
@@ -11980,12 +12177,12 @@ static void collectAccessibleElementsInView(UIView *view,
     // short frame in the bottom zone of THIS window size.
     NSInteger remaining = 800;
     UIView *itemPlatter = [self drawnFindPlatterWithSuffix:@"_UITabBarItemPlatterView"
-                                                    inView:tabs.view
+                                                    inView:[self rootContainerView]
                                                  remaining:&remaining];
     if (itemPlatter) {
-        CGRect f = [self untransformedFrameOfView:itemPlatter inContainer:tabs.view];
+        CGRect f = [self untransformedFrameOfView:itemPlatter inContainer:[self rootContainerView]];
         // tabs.view may not start at the window origin; convert.
-        f = [tabs.view convertRect:f toView:window];
+        f = [[self rootContainerView] convertRect:f toView:window];
         if (f.size.width > W * 0.8 && f.size.height >= 50.0 && f.size.height <= 80.0 &&
             CGRectGetMaxY(f) > H - 140.0 && CGRectGetMaxY(f) <= H + 1.0) {
             tabFrame = f;
@@ -11995,11 +12192,11 @@ static void collectAccessibleElementsInView(UIView *view,
     // Compact capsule platter — only trust a small square on the left.
     remaining = 800;
     UIView *compactPlatter = [self drawnFindPlatterWithSuffix:@"_UITabBarPlatterView"
-                                                       inView:tabs.view
+                                                       inView:[self rootContainerView]
                                                     remaining:&remaining];
     if (compactPlatter) {
-        CGRect f = [self untransformedFrameOfView:compactPlatter inContainer:tabs.view];
-        f = [tabs.view convertRect:f toView:window];
+        CGRect f = [self untransformedFrameOfView:compactPlatter inContainer:[self rootContainerView]];
+        f = [[self rootContainerView] convertRect:f toView:window];
         if (f.size.width >= 40.0 && f.size.width <= 60.0 &&
             f.size.height >= 40.0 && f.size.height <= 60.0 &&
             f.origin.x < W * 0.3 && CGRectGetMaxY(f) > H - 140.0) {
@@ -12010,12 +12207,12 @@ static void collectAccessibleElementsInView(UIView *view,
     // Accessory — only trust the EXPANDED shape (wide). A compact
     // accessory (native minimised at entry) must not become the
     // expanded player frame.
-    UIView *acc = [self locateAccessoryInView:tabs.view];
-    if (!acc) acc = [self locateAccessoryByGeometryInView:tabs.view];
+    UIView *acc = [self locateAccessoryInView:[self rootContainerView]];
+    if (!acc) acc = [self locateAccessoryByGeometryInView:[self rootContainerView]];
     if (acc && ![self isPluginOwnedView:acc] && ![self isPlatterView:acc] &&
         acc != tabs.tabBar && ![self isInPresentedViewController:acc]) {
-        CGRect f = [self untransformedFrameOfView:acc inContainer:tabs.view];
-        f = [tabs.view convertRect:f toView:window];
+        CGRect f = [self untransformedFrameOfView:acc inContainer:[self rootContainerView]];
+        f = [[self rootContainerView] convertRect:f toView:window];
         if (f.size.width > W * 0.8 && f.size.height >= 40.0 && f.size.height <= 64.0 &&
             CGRectGetMaxY(f) > H - 220.0 && CGRectGetMaxY(f) < CGRectGetMinY(tabFrame) + 8.0) {
             playerFrame = f;
@@ -13009,9 +13206,9 @@ static void collectAccessibleElementsInView(UIView *view,
 /// native item image replaces the fallback without losing the
 /// tint.
 - (void)drawnRefreshTabSelection {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !self.drawnHost) return;
-    NSInteger selected = tabs.selectedIndex;
+    if ((!self.tabBarController && ![self theseusWindowMode]) ||
+        !self.drawnHost) return;
+    NSInteger selected = [self selectedTabIndex];
     UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
                                        blue:0.286 alpha:1.0];
     // Unselected follows native: label colour — black/dark in
@@ -13649,7 +13846,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)drawnDisplayLinkTick:(CADisplayLink *)link {
     if (!self.drawnActive || !self.enabled) return;
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.view.window) return;
+    if ((!tabs && ![self theseusWindowMode]) ||
+        (tabs && !tabs.view.window)) return;
     if (![self isPortraitInterface]) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
 
@@ -13661,7 +13859,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // accessory back in, re-hide within this frame. The full
     // maintain (locators + sweep) runs on the 1s heartbeat; here
     // only the cheap checks, and only on actual drift.
-    if (!CodaIsTabBarHidden(tabs) || tabs.tabBar.alpha > 0.01) {
+    if (tabs && (!CodaIsTabBarHidden(tabs) || tabs.tabBar.alpha > 0.01)) {
         [self maintainSafariBar];
     } else if (self.drawnAccessoryHiddenByUs && self.drawnHiddenAccessory &&
                (self.drawnHiddenAccessory.alpha > 0.01 ||
@@ -13674,7 +13872,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // Modal up: our bar sits below it (z-order, maintained on
     // heartbeat/appearance); pause the state machine so scrolling
     // behind a sheet never flips the state.
-    BOOL modalUp = tabs.presentedViewController != nil;
+    BOOL modalUp = [self presentedViewControllerChain] != nil;
     if (modalUp != self.drawnModalSuspended) {
         self.drawnModalSuspended = modalUp;
         [self diagLog:@"FG DRAWN modal %@", modalUp ? @"suspend" : @"resume"];
@@ -13704,7 +13902,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // switch; re-resolve every frame (change-only inside).
     [self drawnUpdateAppearance];
 
-    NSInteger selected = tabs.selectedIndex;
+    NSInteger selected = [self selectedTabIndex];
     BOOL tabChanged = (selected != self.drawnLastSelected);
     UIScrollView *scroll = nil;
     CGFloat offset = 0;
@@ -13900,16 +14098,17 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// blindly — the tab-bar hide + bottom sweep still cover the
 /// visuals, and the heartbeat retries.
 - (void)drawnHideAccessoryWithTabs:(UITabBarController *)tabs {
+    UIView *container = [self rootContainerView];
     UIView *acc = self.drawnHiddenAccessory;
-    if (acc && (![acc isDescendantOfView:tabs.view] ||
+    if (acc && (![acc isDescendantOfView:container] ||
                 [self isPluginOwnedView:acc] || [self isPlatterView:acc] ||
                 acc == tabs.tabBar || [self isInPresentedViewController:acc])) {
         acc = nil;
     }
-    if (!acc) acc = [self locateAccessoryInView:tabs.view];
-    if (!acc) acc = [self locateAccessoryByGeometryInView:tabs.view];
+    if (!acc) acc = [self locateAccessoryInView:container];
+    if (!acc) acc = [self locateAccessoryByGeometryInView:container];
     if (!acc || [self isPluginOwnedView:acc] || [self isPlatterView:acc] ||
-        acc == tabs.tabBar || ![acc isDescendantOfView:tabs.view]) {
+        acc == tabs.tabBar || ![acc isDescendantOfView:container]) {
         [self drawnLogFailure:@"no-accessory"];
         return;
     }
@@ -14006,7 +14205,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
     UITabBarController *tabs = self.tabBarController;
     UIWindow *window = [self hostWindow];
-    if (!tabs || !window) {
+    if ((!tabs && ![self theseusWindowMode]) || !window) {
         [self drawnLogFailure:@"apply-no-tabs-or-window"];
         return;
     }
@@ -14031,7 +14230,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         // current page below. Re-asserts (heartbeat, page
         // appearance, geometry) must not clear the committed
         // scroll identity or the sticky state.
-        self.drawnLastSelected = tabs.selectedIndex;
+        self.drawnLastSelected = [self selectedTabIndex];
         self.drawnScrollView = nil;
         self.drawnPendingScrollView = nil;
         self.drawnPendingScrollKnown = NO;
@@ -14050,7 +14249,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [self refreshDrawnNowPlaying];
     if (!wasActive) {
         [self diagLog:@"FG DRAWN enter sel=%ld behavior=%ld",
-            (long)tabs.selectedIndex,
+            (long)[self selectedTabIndex],
             (long)CodaGetTabBarMinimizeBehavior(tabs)];
         [self drawnDeriveStateFromOffsetWithTrigger:@"enter"];
     } else if (sizeChanged) {
@@ -14076,7 +14275,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainDrawnBar]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled || (!self.tabBarController && ![self theseusWindowMode])) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
     if (!self.drawnActive) {
@@ -14085,7 +14284,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     // Minimize behaviour stays Never: the native bar is hidden,
     // the system must not also try to minimise it.
-    if (CodaGetTabBarMinimizeBehavior(self.tabBarController) != 1) {
+    if (self.tabBarController &&
+        CodaGetTabBarMinimizeBehavior(self.tabBarController) != 1) {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1);
         [self diagLog:@"FG DRAWN behavior reset to never"];
     }
@@ -14191,7 +14391,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // Playing. A modal fully up still blocks everything.
     UIViewController *presented =
         self.tabBarController.presentedViewController;
-    return self.drawnActive && self.enabled && self.tabBarController &&
+    return self.drawnActive && self.enabled &&
+           (self.tabBarController || [self theseusWindowMode]) &&
            [[self readStyle] isEqualToString:kStyleScrollCollapse] &&
            [self isPortraitInterface] &&
            (!presented || presented.isBeingDismissed);
@@ -15510,13 +15711,22 @@ static BOOL CodaLensIsIntType(char t) {
     if (index < 0 || index >= 3) return;
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
     [self diagLog:@"FG DRAWN tab-switch %ld->%ld %@",
-        (long)tabs.selectedIndex, (long)index, names[(NSUInteger)index]];
-    if (tabs.selectedIndex == index) {
+        (long)[self selectedTabIndex], (long)index, names[(NSUInteger)index]];
+    if ([self selectedTabIndex] == index) {
         UIViewController *vc = tabs.selectedViewController;
         UINavigationController *nav =
             [vc isKindOfClass:[UINavigationController class]]
                 ? (UINavigationController *)vc
                 : vc.navigationController;
+        if (!nav && !tabs) {
+            NSInteger navIndex = -1;
+            for (UIViewController *child in
+                 [self hostWindow].rootViewController.childViewControllers) {
+                if (![child isKindOfClass:[UINavigationController class]])
+                    continue;
+                if (++navIndex == index) { nav = (UINavigationController *)child; break; }
+            }
+        }
         if (nav && nav.viewControllers.count > 1) {
             // Pushed stack: native re-tap pops to root first.
             // The tick's navigation-identity change re-anchors
@@ -15572,7 +15782,8 @@ static BOOL CodaLensIsIntType(char t) {
             topOffset, scroll.adjustedContentInset.top];
         return;
     }
-    tabs.selectedIndex = index;
+    if (tabs) tabs.selectedIndex = index;
+    else [self switchTabInWindowMode:index];
     self.drawnLastSelected = index;
     self.drawnScrollView = nil;
     CGFloat offset = 0;
