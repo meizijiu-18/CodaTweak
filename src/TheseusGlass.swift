@@ -81,8 +81,19 @@ public final class CodaTheseusGlass: NSObject {
         if !theseus.continuousUpdate {
             theseus.continuousUpdate = true
         }
-        theseus.resumeRendering()
-        theseus.invalidateBackground()
+        // v2.5 test8: never restart rendering while backgrounded.
+        // test7 watchdog (iOS 16.4, scene-update, background):
+        // renderer stops on willResignActive, but plugin refresh
+        // re-attached in background and resumeRendering restarted
+        // continuous capture of the SwiftUI hierarchy, looping CPU
+        // until the 10s watchdog killed the app. Foreground return
+        // resumes via didBecomeActive / next refresh.
+        if UIApplication.shared.applicationState == .active {
+            theseus.resumeRendering()
+            theseus.invalidateBackground()
+        } else {
+            theseus.pauseRendering()
+        }
     }
 
     @objc public static func setDark(_ glass: UIView, dark: Bool) {
