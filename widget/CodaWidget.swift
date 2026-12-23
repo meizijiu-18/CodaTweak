@@ -813,8 +813,8 @@ struct WidgetView:View{
        // medium 18s/rev, small 29s/rev (18 x 1.63 ~= 29), one step slower than speed test,
        // so both edge steps match and both are slower than formal.
        // Nothing else changes: morph, layering, layout, tap, bg.
-       // v2.5 test (owner 2026-12-24): large spin regular 180s/rev, faster 120s/rev; small unchanged 58/29.
-       .modifier(SpinMod(period:large ? (entry.largeSpinMode==2 ? 180 : 120) : entry.spinMode==0 ? 0 : entry.spinMode==2 ? 60 : 45))
+       // v2.5 test (owner 2026-12-24): large spin regular 150s/rev, faster 120s/rev; small unchanged 58/29.
+       .modifier(SpinMod(period:large ? (entry.largeSpinMode==2 ? 150 : 120) : entry.spinMode==0 ? 0 : entry.spinMode==2 ? 60 : 45))
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:large ? 0 : -w*0.16).allowsHitTesting(false)
