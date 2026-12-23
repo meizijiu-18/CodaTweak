@@ -231,7 +231,7 @@ struct NextTrackIntent:AudioPlaybackIntent{
 // no误播. Scheme stays coda-widget (already registered in host
 // Info.plist); if original-ID and changed-ID copies coexist, the
 // system may open either registrant -- known tradeoff, logged.
-struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0;var tapLyricSkip:Bool=false;var mediumSpinMode:Int=0;var squareCover:Bool=true
+struct Entry:TimelineEntry{let date:Date;var relevance:TimelineEntryRelevance?{TimelineEntryRelevance(score:100)};let title:String;let artist:String;let album:String;let elapsed:Double;let duration:Double;let playing:Bool;let cover:UIImage?;var tapLink:Bool=false;var bgMode:Int=3;var spinMode:Int=2;var lyric:String="";var showLyrics:Bool=false;var lyricOffset:Double=0;var tapLyricSkip:Bool=false;var mediumSpinMode:Int=0;var squareCover:Bool=true;var largeSpinMode:Int=2
  // v2.2 test: lyrics on + playing + a lyric line present -> title
  // line is the lock-screen lyric, subtitle becomes 歌名 · 歌手
  // (same pairing the lock screen shows). Otherwise true song name
@@ -264,7 +264,7 @@ struct Provider:TimelineProvider{
   return Entry(date:date,title:title,artist:d?.string(forKey:"nextArtist") ?? "",
                album:d?.string(forKey:"nextAlbum") ?? "",elapsed:0,
                duration:d?.double(forKey:"nextDuration") ?? 0,playing:true,
-               cover:loadCover(d?.string(forKey:"nextCoverName")),tapLink:false,bgMode:current.bgMode,spinMode:current.spinMode,lyric:"",showLyrics:current.showLyrics,mediumSpinMode:current.mediumSpinMode,squareCover:current.squareCover)
+               cover:loadCover(d?.string(forKey:"nextCoverName")),tapLink:false,bgMode:current.bgMode,spinMode:current.spinMode,lyric:"",showLyrics:current.showLyrics,mediumSpinMode:current.mediumSpinMode,squareCover:current.squareCover,largeSpinMode:current.largeSpinMode)
  }
  func load(_ date:Date)->Entry{
   let d=UserDefaults(suiteName:groupID)
@@ -324,7 +324,7 @@ struct Provider:TimelineProvider{
   let hbAge=hbAge0
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
   let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
-  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip,mediumSpinMode:min(max(d?.object(forKey:"widgetMediumSpinMode") == nil ? 0 : (d?.integer(forKey:"widgetMediumSpinMode") ?? 0),0),2),squareCover:(d?.object(forKey:"widgetMediumSquareCover") == nil ? true : (d?.bool(forKey:"widgetMediumSquareCover") ?? true)))
+  return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip,mediumSpinMode:min(max(d?.object(forKey:"widgetMediumSpinMode") == nil ? 0 : (d?.integer(forKey:"widgetMediumSpinMode") ?? 0),0),2),squareCover:(d?.object(forKey:"widgetMediumSquareCover") == nil ? true : (d?.bool(forKey:"widgetMediumSquareCover") ?? true)),largeSpinMode:min(max(d?.object(forKey:"widgetLargeSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetLargeSpinMode") ?? 2),0),2))
  }
 
  // v2.2 test: whole-song lyric schedule written by the bridge
@@ -360,8 +360,9 @@ struct Provider:TimelineProvider{
   lines.sort{$0.0<$1.0}
   guard !lines.isEmpty else{return []}
   let medium=family == .systemMedium
-  let fontSize:Double=medium ? 17 : 13
-  let avail:Double=medium ? 160 : 148
+  let large=family == .systemLarge
+  let fontSize:Double=medium ? 17 : large ? 27.8 : 13
+  let avail:Double=medium ? 160 : large ? 318 : 148
   func estWidth(_ txt:String)->Double{
    var w=0.0
    for ch in txt.unicodeScalars{ w += ch.value>0x2E7F ? fontSize : fontSize*0.55 }
@@ -376,7 +377,7 @@ struct Provider:TimelineProvider{
    if startIn>window{break}
    let lineDur=max(0.5,nextT-t)
    if startIn>0.05{
-    let en=Entry(date:now.addingTimeInterval(startIn),title:e.title,artist:e.artist,album:e.album,elapsed:t,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:0,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover)
+    let en=Entry(date:now.addingTimeInterval(startIn),title:e.title,artist:e.artist,album:e.album,elapsed:t,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:0,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode)
     out.append(en)
    }
    // long line: step the offset early so the hidden tail is fully
@@ -391,14 +392,14 @@ struct Provider:TimelineProvider{
      var frac=0.0
      for (f,at) in steps where prog>=at{frac=f}
      if frac>0{
-      out.append(Entry(date:now.addingTimeInterval(0.1),title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed+0.1,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover))
+      out.append(Entry(date:now.addingTimeInterval(0.1),title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed+0.1,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode))
      }
     }
     for (frac,at) in steps{
      let stepIn=startIn+lineDur*at
      if stepIn<=0.05{continue}
      if stepIn>window{break}
-     out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover))
+     out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode))
     }
    }
    if out.count>=28{break}
@@ -457,7 +458,7 @@ struct Provider:TimelineProvider{
   // reload at tap+3s). Normal lyric window 44s / cap 28, formal.
   let lyricWindow=e.tapLyricSkip ? 0.0 : 44.0
   func pausedEntry(_ src:Entry,at date:Date,elapsed:Double)->Entry{
-   Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode,lyric:"",showLyrics:src.showLyrics,mediumSpinMode:src.mediumSpinMode,squareCover:src.squareCover)
+   Entry(date:date,title:src.title,artist:src.artist,album:src.album,elapsed:elapsed,duration:src.duration,playing:false,cover:src.cover,tapLink:true,bgMode:src.bgMode,spinMode:src.spinMode,lyric:"",showLyrics:src.showLyrics,mediumSpinMode:src.mediumSpinMode,squareCover:src.squareCover,largeSpinMode:src.largeSpinMode)
   }
   if e.playing && e.duration>0{
    let endIn=max(0,e.duration-e.elapsed)
@@ -484,7 +485,7 @@ struct Provider:TimelineProvider{
     // Song ends before the expiry point: paused-at-end entry as
     // before (tapLink=false; policy wake at end+2 re-renders with
     // the real state, stale-heartbeat load() covers a killed host).
-    let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover)
+    let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode)
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
    }
@@ -499,7 +500,7 @@ struct Provider:TimelineProvider{
    // form so a later tap opens Coda without needing a provider wake.
    var linkEntry=e; linkEntry.tapLink=true
    let linkDate=now.addingTimeInterval(8)
-   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover)
+   linkEntry=Entry(date:linkDate,title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed,duration:e.duration,playing:false,cover:e.cover,tapLink:true,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode)
    wlog("provider timeline entries=2 playing=false tapMode=paused-direct-play->paused-link-open in=8 title=\(e.title) elapsed=\(e.elapsed) policy=after3600 family=\(context.family)")
    done(Timeline(entries:[e,linkEntry],policy:.after(now.addingTimeInterval(3600))))
   }else{
@@ -533,7 +534,7 @@ struct TimeView:View{var entry:Entry;var size:CGFloat;var color:Color
 // light bg dark gray, owner direction), never fixed light gray.
 // Buttons sit above the full-area toggle layer; only their frames
 // skip, everywhere else still play/pause.
-struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing:Bool;var leadingGlyph:Bool=false;var rowWidth:CGFloat=0
+struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing:Bool;var leadingGlyph:Bool=false;var rowWidth:CGFloat=0;var scale:CGFloat=1
  // Layout height is the original time-text height (size+2), NOT the
  // button height: the taller row pushed the small widget's
  // title/subtitle up from their formal position (owner report).
@@ -552,19 +553,19 @@ struct TimeRow:View{var entry:Entry;var size:CGFloat;var color:Color;var playing
  // size); the time and ＞ shift 5pt left. The 44x44 hit frame is
  // offset +2.5pt so it stays exactly where it was, centred on
  // the old 22pt slot. Small widget layout is untouched.
- var leadW:CGFloat{leadingGlyph ? 17 : 22}
- var body:some View{HStack(spacing:2){
+ var leadW:CGFloat{(leadingGlyph ? 17 : 22)*scale}
+ var body:some View{HStack(spacing:2*scale){
   if playing{
    if #available(iOS 17.0,*){
-    Color.clear.frame(width:leadW,height:20).overlay{Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20,alignment:leadingGlyph ? .leading : .center).frame(width:44,height:44).contentShape(Rectangle())}.buttonStyle(.plain).offset(x:leadingGlyph ? 2.5 : 0)}
-   }else{Color.clear.frame(width:leadW,height:20).allowsHitTesting(false)}
-  }else{Color.clear.frame(width:leadW,height:20).allowsHitTesting(false)}
+    Color.clear.frame(width:leadW,height:20*scale).overlay{Button(intent:PrevTrackIntent()){Text("＜").font(.system(size:12*scale,weight:.semibold)).foregroundColor(color).frame(width:22*scale,height:20*scale,alignment:leadingGlyph ? .leading : .center).frame(width:44*scale,height:44*scale).contentShape(Rectangle())}.buttonStyle(.plain).offset(x:leadingGlyph ? 2.5 : 0)}
+   }else{Color.clear.frame(width:leadW,height:20*scale).allowsHitTesting(false)}
+  }else{Color.clear.frame(width:leadW,height:20*scale).allowsHitTesting(false)}
   TimeView(entry:entry,size:size,color:color).allowsHitTesting(false)
   if playing{
    if #available(iOS 17.0,*){
-    Color.clear.frame(width:22,height:20).overlay{Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12,weight:.semibold)).foregroundColor(color).frame(width:22,height:20).frame(width:44,height:44).contentShape(Rectangle())}.buttonStyle(.plain)}
-   }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
-  }else{Color.clear.frame(width:22,height:20).allowsHitTesting(false)}
+    Color.clear.frame(width:22*scale,height:20*scale).overlay{Button(intent:NextTrackIntent()){Text("＞").font(.system(size:12*scale,weight:.semibold)).foregroundColor(color).frame(width:22*scale,height:20*scale).frame(width:44*scale,height:44*scale).contentShape(Rectangle())}.buttonStyle(.plain)}
+   }else{Color.clear.frame(width:22*scale,height:20*scale).allowsHitTesting(false)}
+  }else{Color.clear.frame(width:22*scale,height:20*scale).allowsHitTesting(false)}
  }.frame(height:size+2).frame(width:rowWidth>0 ? rowWidth : nil,alignment:.leading)}}
 // v2.1 融色: saturation-weighted average of a 24x24 downsample.
 func blendDominant(_ img:UIImage?)->(Double,Double,Double){
@@ -671,6 +672,8 @@ struct WidgetView:View{
    let w=g.size.width,h=g.size.height
    let playing=entry.playing
    let medium=family == .systemMedium
+   let large=family == .systemLarge
+   let scale:CGFloat=large ? w/158 : 1
    let squareCover=medium && entry.mediumSpinMode==0 && entry.squareCover
    // v2.3 test fix (owner screenshot): square cover was h*0.92 tall
    // (top/bottom inset ~0.04h, ~7pt at h=170) against a 14pt left
@@ -775,13 +778,13 @@ struct WidgetView:View{
        // medium 18s/rev, small 29s/rev (18 x 1.63 ~= 29), one step slower than speed test,
        // so both edge steps match and both are slower than formal.
        // Nothing else changes: morph, layering, layout, tap, bg.
-       .modifier(SpinMod(period:entry.spinMode==0 ? 0 : entry.spinMode==2 ? 58 : 29))
+       .modifier(SpinMod(period:large ? (entry.largeSpinMode==0 ? 0 : entry.largeSpinMode==2 ? 116 : 58) : (entry.spinMode==0 ? 0 : entry.spinMode==2 ? 58 : 29)))
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:-w*0.16).allowsHitTesting(false)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
-      VStack(spacing:3){Spacer().allowsHitTesting(false);ScrollTitle(entry:entry,size:13,weight:.medium,color:fg,avail:w-20,centered:true).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:w-20,alignment:.center).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.frame(width:w-20).padding(.bottom,12).padding(.horizontal,10)
+      VStack(spacing:3*scale){Spacer().allowsHitTesting(false);ScrollTitle(entry:entry,size:13*scale,weight:.medium,color:fg,avail:w-20*scale,centered:true).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11*scale)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:w-20*scale,alignment:.center).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:12*scale,color:timeColor,playing:playing,scale:scale)}.frame(width:w-20*scale).padding(.bottom,12*scale).padding(.horizontal,10*scale)
        .blur(radius:playing ? 0 : 8)
        .offset(y:playing ? 0 : 6)
        .opacity(playing ? 1 : 0)
@@ -794,7 +797,7 @@ struct WidgetView:View{
      if medium{
       HStack(spacing:14){Image(systemName:"music.note").font(.system(size:40)).foregroundColor(.gray).frame(width:h*0.92,height:h*0.92).layoutPriority(1).allowsHitTesting(false);VStack(alignment:.leading,spacing:5){ScrollTitle(entry:entry,size:17,weight:.semibold,color:fg,avail:max(80,w-14-h*0.92-14-14),centered:false).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:13)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:13,color:timeColor,playing:playing,leadingGlyph:true,rowWidth:max(80,w-14-h*0.92-14-14))}.frame(width:max(80,w-14-h*0.92-14-14),alignment:.leading)}.padding(.horizontal,14).frame(width:w,height:h)
      }else{
-      VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray).allowsHitTesting(false);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.padding(.horizontal,10).frame(width:w,height:h)
+      VStack(spacing:4*scale){Image(systemName:"music.note").font(.system(size:36*scale)).foregroundColor(.gray).allowsHitTesting(false);Text(entry.displayTitle).font(.system(size:13*scale,weight:.medium)).foregroundColor(fg).lineLimit(1).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11*scale)).foregroundColor(subFG).lineLimit(1).allowsHitTesting(false);TimeRow(entry:entry,size:12*scale,color:timeColor,playing:playing,scale:scale)}.padding(.horizontal,10*scale).frame(width:w,height:h)
      }
     }
     if !playing && !medium && entry.cover != nil{
@@ -874,7 +877,7 @@ struct CodaWidget:Widget{
  var body:some WidgetConfiguration{
   StaticConfiguration(kind:"CodaPlayerWidget",provider:Provider()){entry in
    WidgetView(entry:entry)
-  }.configurationDisplayName("Coda").description("正在播放").supportedFamilies([.systemSmall,.systemMedium]).contentMarginsDisabled()
+  }.configurationDisplayName("Coda").description("正在播放").supportedFamilies([.systemSmall,.systemMedium,.systemLarge]).contentMarginsDisabled()
  }
 }
 @main struct CodaWidgetBundle:WidgetBundle{var body:some Widget{CodaWidget()}}
