@@ -355,29 +355,47 @@ struct Provider:TimelineProvider{
  // hand if a renewal is deferred.
  func lyricEntries(now:Date,e:Entry,family:WidgetFamily,window:Double)->[Entry]{
   guard e.playing,e.showLyrics,e.duration>0,window>0 else{return []}
+  let medium0=family == .systemMedium
+  let large0=family == .systemLarge
+  // v2.5 lyric-scroll fix (owner: long lines still never scroll):
+  // measure with the real font at the real text width. The old
+  // estimate (CJK=fontSize, else 0.55*fontSize, avail 148/160)
+  // judged lines that overflow the actual box (small w-20=138,
+  // medium text column ~152) as fitting, so no step entries were
+  // ever scheduled for them.
+  let font0=UIFont.systemFont(ofSize:medium0 ? 17 : large0 ? 20 : 13,weight:medium0 ? .semibold : .medium)
+  let avail0:Double=medium0 ? 152 : large0 ? 318 : 138
+  func isLong(_ txt:String)->Bool{(txt as NSString).size(withAttributes:[.font:font0]).width>avail0}
+  // No usable whole-song schedule (missing, title/duration
+  // mismatch, unparseable): the current line still scrolls.
+  // Schedule offset steps from now; the next line change or
+  // renewal rebuild replaces this timeline. Before, this path
+  // returned [] and a long line stayed truncated forever while
+  // per-line reloads kept advancing the text.
+  func fallbackSteps(_ why:String)->[Entry]{
+   guard isLong(e.lyric) else{
+    wlog("provider lyric-fallback why=\(why) long=0 lyric=\(e.lyric) family=\(family)"); return []}
+   var out:[Entry]=[]
+   for (frac,at) in [(0.45,0.8),(0.8,1.6),(1.0,2.4)] where at<window{
+    out.append(Entry(date:now.addingTimeInterval(at),title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed+at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:e.lyric,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode))
+   }
+   wlog("provider lyric-fallback why=\(why) long=1 steps=\(out.count) lyric=\(e.lyric) family=\(family)")
+   return out
+  }
   let d=UserDefaults(suiteName:groupID)
   guard let json=d?.string(forKey:"lyricSchedule"),!json.isEmpty,
         let data=json.data(using:.utf8),
-        let raw=(try? JSONSerialization.jsonObject(with:data)) as? [[Any]] else{return []}
+        let raw=(try? JSONSerialization.jsonObject(with:data)) as? [[Any]] else{return fallbackSteps("no-schedule")}
   let forTitle=d?.string(forKey:"lyricScheduleForTitle") ?? ""
   let forDur=d?.double(forKey:"lyricScheduleForDuration") ?? 0
-  if !forTitle.isEmpty && forTitle != e.title{return []}
-  if forDur>0 && abs(forDur-e.duration)>2{return []}
+  if !forTitle.isEmpty && forTitle != e.title{return fallbackSteps("title-mismatch")}
+  if forDur>0 && abs(forDur-e.duration)>2{return fallbackSteps("dur-mismatch")}
   var lines:[(Double,String)]=[]
   for pair in raw where pair.count>=2{
    if let t=(pair[0] as? NSNumber)?.doubleValue,let txt=pair[1] as? String,!txt.isEmpty{lines.append((t,txt))}
   }
   lines.sort{$0.0<$1.0}
-  guard !lines.isEmpty else{return []}
-  let medium=family == .systemMedium
-  let large=family == .systemLarge
-  let fontSize:Double=medium ? 17 : large ? 20 : 13
-  let avail:Double=medium ? 160 : large ? 318 : 148
-  func estWidth(_ txt:String)->Double{
-   var w=0.0
-   for ch in txt.unicodeScalars{ w += ch.value>0x2E7F ? fontSize : fontSize*0.55 }
-   return w
-  }
+  guard !lines.isEmpty else{return fallbackSteps("empty-schedule")}
   var out:[Entry]=[]
   for i in lines.indices{
    let (t,txt)=lines[i]
@@ -393,18 +411,13 @@ struct Provider:TimelineProvider{
    // long line: step the offset early so the hidden tail is fully
    // revealed by ~55% of the line (owner: tail was sung before the
    // old 35/60/85% steps reached it). Same 3 steps, earlier.
-   if estWidth(txt)>avail && lineDur>1{ // v2.5: schedule steps for every long line in window; far-line deferral left super-long lines unscrolling when renewal was deferred
+   if isLong(txt) && lineDur>1{ // v2.5: schedule steps for every long line in window; far-line deferral left super-long lines unscrolling when renewal was deferred
     let steps:[(Double,Double)]=[(0.45,0.18),(0.8,0.38),(1.0,0.55)]
-    if startIn<=0.05{
-     // line already playing when timeline is built: jump straight
-     // to the offset for current progress, then remaining steps
-     let prog=(e.elapsed-t)/lineDur
-     var frac=0.0
-     for (f,at) in steps where prog>=at{frac=f}
-     if frac>0{
-      out.append(Entry(date:now.addingTimeInterval(0.1),title:e.title,artist:e.artist,album:e.album,elapsed:e.elapsed+0.1,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode))
-     }
-    }
+    // line already playing: its current offset is baked into the
+    // first entry by getTimeline (currentLyricOffset). The old
+    // +0.1s jump entry sat 0.1s after the first entry and could
+    // be coalesced away on every frequent rebuild, leaving the
+    // line at offset 0 for its whole duration.
     for (frac,at) in steps{
      let stepIn=startIn+lineDur*at
      if stepIn<=0.05{continue}
@@ -415,8 +428,13 @@ struct Provider:TimelineProvider{
    if out.count>=36{break}
   }
   out.sort{$0.date<$1.date}
+  var dedup:[Entry]=[]
+  for en in out{
+   if let last=dedup.last,en.date.timeIntervalSince(last.date)<0.4{dedup[dedup.count-1]=en}else{dedup.append(en)}
+  }
+  out=dedup
   if out.count>36{out=Array(out.prefix(36))}
-  if !out.isEmpty{wlog("provider lyric-entries count=\(out.count) window=\(window) elapsed=\(e.elapsed) title=\(e.title) family=\(family)")}
+  if !out.isEmpty{wlog("provider lyric-entries count=\(out.count) steps=\(out.filter{$0.lyricOffset>0}.count) window=\(window) elapsed=\(e.elapsed) curOffset=\(e.lyricOffset) title=\(e.title) family=\(family)")}
   return out
  }
  // current scheduled lyric for the entry being rendered now
@@ -436,6 +454,40 @@ struct Provider:TimelineProvider{
   }
   return cur
  }
+ // offset the currently-playing long line should already show,
+ // from its progress through the schedule. Baked into the first
+ // timeline entry so a rebuild mid-line renders scrolled at
+ // once instead of depending on a near-immediate step entry.
+ func currentLyricOffset(e:Entry,family:WidgetFamily)->Double{
+  guard e.playing,e.showLyrics,!e.lyric.isEmpty else{return 0}
+  let medium=family == .systemMedium
+  let large=family == .systemLarge
+  let font=UIFont.systemFont(ofSize:medium ? 17 : large ? 20 : 13,weight:medium ? .semibold : .medium)
+  let avail:Double=medium ? 152 : large ? 318 : 138
+  guard (e.lyric as NSString).size(withAttributes:[.font:font]).width>avail else{return 0}
+  let d=UserDefaults(suiteName:groupID)
+  guard let json=d?.string(forKey:"lyricSchedule"),!json.isEmpty,
+        let data=json.data(using:.utf8),
+        let raw=(try? JSONSerialization.jsonObject(with:data)) as? [[Any]] else{return 0}
+  var lines:[(Double,String)]=[]
+  for pair in raw where pair.count>=2{
+   if let t=(pair[0] as? NSNumber)?.doubleValue,let txt=pair[1] as? String,!txt.isEmpty{lines.append((t,txt))}
+  }
+  lines.sort{$0.0<$1.0}
+  for i in lines.indices{
+   let (t,txt)=lines[i]
+   let nextT=i+1<lines.count ? lines[i+1].0 : e.duration
+   if t<=e.elapsed+0.05 && nextT>e.elapsed && txt==e.lyric{
+    let lineDur=max(0.5,nextT-t)
+    guard lineDur>1 else{return 0}
+    let prog=(e.elapsed-t)/lineDur
+    var frac=0.0
+    for (f,at) in [(0.45,0.18),(0.8,0.38),(1.0,0.55)] where prog>=at{frac=f}
+    return frac
+   }
+  }
+  return 0
+ }
  func placeholder(in context:Context)->Entry{wlog("provider placeholder family=\(context.family)"); return Entry(date:Date(),title:"Coda",artist:"",album:"",elapsed:0,duration:0,playing:false,cover:nil,tapLink:false,bgMode:3,spinMode:2)}
  func getSnapshot(in context:Context,completion:@escaping(Entry)->Void){let e=load(Date()); wlog("provider snapshot playing=\(e.playing) title=\(e.title) elapsed=\(e.elapsed)"); completion(e)}
  func getTimeline(in context:Context,completion:@escaping(Timeline<Entry>)->Void){
@@ -450,6 +502,7 @@ struct Provider:TimelineProvider{
   func done(_ t:Timeline<Entry>){ completion(t) }
   var e=load(now)
   if e.playing,e.showLyrics,let sl=scheduledLyric(e:e),!sl.isEmpty{e.lyric=sl}
+  if e.playing,e.showLyrics{e.lyricOffset=currentLyricOffset(e:e,family:context.family)}
   let d=UserDefaults(suiteName:groupID)
   // v2.1 kill fix: while playing, pre-schedule a paused full-cover
   // entry expiryIn seconds out. If the host is killed, its 1s
