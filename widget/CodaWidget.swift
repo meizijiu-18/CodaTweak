@@ -785,7 +785,7 @@ struct WidgetView:View{
     if let img=entry.cover{
      if medium{
       HStack(spacing:14){
-       Image(uiImage:img).accentedFullColor().frame(width:mediumCover,height:mediumCover).clipShape(RoundedRectangle(cornerRadius:squareCover ? squareRadius : mediumCover/2,style:.continuous)).modifier(SpinMod(period:entry.mediumSpinMode==0 ? 0 : entry.mediumSpinMode==2 ? 48 : 24))
+       Image(uiImage:img).accentedFullColor().frame(width:mediumCover,height:mediumCover).clipShape(RoundedRectangle(cornerRadius:squareCover ? squareRadius : mediumCover/2,style:.continuous)).modifier(SpinMod(period:entry.mediumSpinMode==0 ? 0 : entry.mediumSpinMode==2 ? 50 : 30))
         .opacity(playing ? 1 : 0)
         .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
         .layoutPriority(1).allowsHitTesting(false)
@@ -814,7 +814,7 @@ struct WidgetView:View{
        // so both edge steps match and both are slower than formal.
        // Nothing else changes: morph, layering, layout, tap, bg.
        // v2.5 test (owner 2026-12-24): large spin regular 180s/rev, faster 120s/rev; small unchanged 58/29.
-       .modifier(SpinMod(period:large ? (entry.largeSpinMode==2 ? 180 : 120) : entry.spinMode==0 ? 0 : entry.spinMode==2 ? 58 : 29))
+       .modifier(SpinMod(period:large ? (entry.largeSpinMode==2 ? 180 : 120) : entry.spinMode==0 ? 0 : entry.spinMode==2 ? 60 : 45))
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:large ? 0 : -w*0.16).allowsHitTesting(false)
