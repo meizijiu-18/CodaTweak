@@ -2948,7 +2948,7 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
 // widgetMediumSpinMode=中号(默认关闭)。中号未设置时不再跟随
 // 小号/旧值,直接默认关闭;已保存的中号选择优先,不被覆盖。
 static NSInteger CodaWidgetMediumSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSpinMode"]; if(!v) return 0; return MIN(MAX([v integerValue],0),2); }
-static NSInteger CodaWidgetLargeSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLargeSpinMode"]; if(!v) return 2; return MIN(MAX([v integerValue],0),2); }
+static NSInteger CodaWidgetLargeSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLargeSpinMode"]; if(!v) return 2; NSInteger m=MIN(MAX([v integerValue],0),2); return m==1 ? 2 : m; } // v2.5: large faster removed, saved faster maps to regular
 static void CodaWidgetMaterializeMediumSpinMode(void){ NSUserDefaults *d=CodaWidgetDefaults(); if(![d objectForKey:@"widgetMediumSpinMode"]){ [d setInteger:0 forKey:@"widgetMediumSpinMode"]; [d synchronize]; } }
 // 中号方形封面默认开;已保存的开关选择优先。
 static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSquareCover"]; return v ? [v boolValue] : YES; }
@@ -2988,16 +2988,16 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (void)viewDidLoad { [super viewDidLoad]; CodaWidgetMaterializeMediumSpinMode(); [self.tableView registerClass:[CodaWidgetSpinSubtitleCell class] forCellReuseIdentifier:@"CodaWidgetSpinOptionCell"]; [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetSquareCoverCell"]; self.tableView.rowHeight=54; }
 // v2.3 test: section0=小号组件三项(不动), section1=中号组件三项,
 // 中号选关闭时 section2 出现「中号组件方形封面」开关。
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return CodaWidgetMediumSpinMode()==0 ? 4 : 3; }
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return sec==3 ? 1 : 3; }
-- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)sec { return sec==0 ? @"小号组件" : sec==1 ? @"中号组件" : sec==2 ? @"大号组件" : nil; }
-- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip { return (ip.section<3 && ip.row==2) ? 72 : 54; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 3; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return sec==2 ? 2 : (sec==1 && CodaWidgetMediumSpinMode()==0) ? 4 : 3; }
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)sec { return sec==0 ? @"小号组件" : sec==1 ? @"中号组件" : @"大号组件"; }
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip { BOOL squareRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row==1); NSInteger optRow=squareRow ? -1 : (ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row; return (ip.section<2 && optRow==2) ? 72 : 54; }
 - (void)squareCoverSwitchChanged:(UISwitch *)sender {
     NSUserDefaults *d=CodaWidgetDefaults(); [d setBool:sender.isOn forKey:@"widgetMediumSquareCover"]; [d synchronize];
     CWBReloadWidgetTimelines();
 }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
-    if (ip.section==3) {
+    if (ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row==1) {
         UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSquareCoverCell" forIndexPath:ip];
         cell.textLabel.text=@"中号组件方形封面";
         cell.selectionStyle=UITableViewCellSelectionStyleNone;
@@ -3009,21 +3009,23 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     }
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
     cell.accessoryView=nil;
-    cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)ip.row];
-    cell.detailTextLabel.text=(ip.row==2)?@"小组件帧率限制，可能看起来有掉帧感":nil;
+    NSInteger optRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row;
+    cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)optRow];
+    cell.detailTextLabel.text=(optRow==2)?@"小组件帧率限制，可能看起来有掉帧感":nil;
     cell.detailTextLabel.font=[UIFont systemFontOfSize:13];
     cell.detailTextLabel.textColor=[UIColor secondaryLabelColor];
-    NSInteger stored=(NSInteger[]){0,2,1}[ip.row];
+    NSInteger stored=(NSInteger[]){0,2,1}[optRow];
     NSInteger current=(ip.section==0)?CodaWidgetSpinMode():(ip.section==1)?CodaWidgetMediumSpinMode():CodaWidgetLargeSpinMode();
     cell.accessoryType=(current==stored)?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
     return cell;
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [t deselectRowAtIndexPath:ip animated:YES];
-    if (ip.section>2) return;
+    if (ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row==1) return;
+    NSInteger optRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row;
     if (ip.section==0) CodaWidgetMaterializeMediumSpinMode(); // 改小号前先冻结中号旧值,兜底
     NSUserDefaults *d=CodaWidgetDefaults();
-    [d setInteger:(NSInteger[]){0,2,1}[ip.row] forKey:(ip.section==0?@"widgetSpinMode":ip.section==1?@"widgetMediumSpinMode":@"widgetLargeSpinMode")];
+    [d setInteger:(NSInteger[]){0,2,1}[optRow] forKey:(ip.section==0?@"widgetSpinMode":ip.section==1?@"widgetMediumSpinMode":@"widgetLargeSpinMode")];
     [d synchronize];
     CWBReloadWidgetTimelines();
     [t reloadData];
