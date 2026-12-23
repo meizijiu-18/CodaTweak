@@ -956,8 +956,8 @@ extension Image{
 }
 var lastRenderLog=""
 func logRender(family:WidgetFamily,mode:WidgetRenderingMode,redacted:RedactionReasons,entry:Entry){
- let key="\(family)|\(mode)|\(redacted.rawValue)|\(entry.playing)|\(entry.cover != nil)"
- if key != lastRenderLog{ lastRenderLog=key; wlog("view render family=\(family) renderingMode=\(mode) redacted=\(redacted.rawValue) playing=\(entry.playing) cover=\(entry.cover != nil)") }
+ let key="\(family)|\(mode)|\(redacted.rawValue)|\(entry.playing)|\(entry.cover != nil)|\(entry.lyric)|\(entry.lyricOffset)"
+ if key != lastRenderLog{ lastRenderLog=key; wlog("view render family=\(family) renderingMode=\(mode) redacted=\(redacted.rawValue) playing=\(entry.playing) cover=\(entry.cover != nil) lyricActive=\(entry.lyricActive) lyricOffset=\(entry.lyricOffset) lyric=\(entry.lyric)") }
 }
 struct AdaptiveBG:ViewModifier{var bg:Color
  func body(content:Content)->some View{
