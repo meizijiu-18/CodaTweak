@@ -370,8 +370,9 @@ struct Provider:TimelineProvider{
   lines.sort{$0.0<$1.0}
   guard !lines.isEmpty else{return []}
   let medium=family == .systemMedium
-  let fontSize:Double=medium ? 17 : 13
-  let avail:Double=medium ? 160 : 148
+  let large=family == .systemLarge
+  let fontSize:Double=medium ? 17 : large ? 20 : 13
+  let avail:Double=medium ? 160 : large ? 318 : 148
   func estWidth(_ txt:String)->Double{
    var w=0.0
    for ch in txt.unicodeScalars{ w += ch.value>0x2E7F ? fontSize : fontSize*0.55 }
@@ -392,7 +393,7 @@ struct Provider:TimelineProvider{
    // long line: step the offset early so the hidden tail is fully
    // revealed by ~55% of the line (owner: tail was sung before the
    // old 35/60/85% steps reached it). Same 3 steps, earlier.
-   if estWidth(txt)>avail && lineDur>2 && startIn<=20{ // far lines: head only now, steps added by the 22.5s renewal rebuild as the line nears; deferred renewal still shows the line
+   if estWidth(txt)>avail && lineDur>1{ // v2.5: schedule steps for every long line in window; far-line deferral left super-long lines unscrolling when renewal was deferred
     let steps:[(Double,Double)]=[(0.45,0.18),(0.8,0.38),(1.0,0.55)]
     if startIn<=0.05{
      // line already playing when timeline is built: jump straight
@@ -411,9 +412,10 @@ struct Provider:TimelineProvider{
      out.append(Entry(date:now.addingTimeInterval(stepIn),title:e.title,artist:e.artist,album:e.album,elapsed:t+lineDur*at,duration:e.duration,playing:true,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:txt,showLyrics:true,lyricOffset:frac,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode))
     }
    }
-   if out.count>=28{break}
+   if out.count>=36{break}
   }
-  if out.count>28{out=Array(out.prefix(28))}
+  out.sort{$0.date<$1.date}
+  if out.count>36{out=Array(out.prefix(36))}
   if !out.isEmpty{wlog("provider lyric-entries count=\(out.count) window=\(window) elapsed=\(e.elapsed) title=\(e.title) family=\(family)")}
   return out
  }
