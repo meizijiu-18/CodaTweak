@@ -126,7 +126,7 @@ final class ViewLayerCapture {
         excludedViews.forEach { $0.isHidden = true }
 
         // Must follow the exclusion hiding above so excluded subtrees are skipped.
-        let compensation = CaptureCompensation.begin(in: sourceView)
+        let compensation = CaptureCompensation.begin(in: sourceView, region: region)
 
         defer {
             CaptureCompensation.end(compensation)
@@ -180,8 +180,17 @@ final class ViewLayerCapture {
         ctx.translateBy(x: 0, y: CGFloat(pixelHeight))
         ctx.scaleBy(x: renderScale, y: -renderScale)
         ctx.translateBy(x: -region.origin.x, y: -region.origin.y)
-
+        // Clip + prune to the glass region before rendering
+        // (test10, see CapturePruning in BackgroundCaptureDraw).
+        ctx.clip(to: region)
+        let captureStart = ProcessInfo.processInfo.systemUptime
+        let pruned = CapturePruning.hideLayersOutside(region: region, in: sourceView.layer)
         sourceView.layer.render(in: ctx)
+        CapturePruning.restore(pruned)
+        TheseusCaptureStats.lastCaptureMs = Int(
+            (ProcessInfo.processInfo.systemUptime - captureStart) * 1000)
+        TheseusCaptureStats.regionWidth = Int(region.width)
+        TheseusCaptureStats.regionHeight = Int(region.height)
         CaptureEdges.extend(
             baseAddress,
             width: pixelWidth,

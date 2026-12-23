@@ -119,8 +119,44 @@ final class TheseusRenderer: NSObject {
     /// take a large slice of a frame per glass container; at 60fps continuous
     /// the main thread never idles and a background process-exit watchdog
     /// (test8 ips, iOS 16.4) kills the app. Cap the capture duty cycle.
+    ///
+    /// v2.5 test10: test9's per-renderer cap was not enough. Its ips
+    /// (iOS 16.4, scene-update watchdog, background, CPU 70%) proves
+    /// DisplayLinkDriver -> render -> performRender ->
+    /// BackgroundCaptureDraw.captureTexture -> layer.render recursing
+    /// through the SwiftUI tree. Each container rested on its own
+    /// clock, so staggered containers still saturated the main
+    /// thread in aggregate; willResignActive could not be delivered
+    /// and applicationState/scene kept reading foregroundActive, so
+    /// the per-frame foreground guard never tripped. Now: capture is
+    /// pruned to the glass region (CapturePruning), the rest budget
+    /// is global across every renderer (one capture, then a real
+    /// idle window for scene updates / notifications), containers
+    /// rotate through that budget, a single expensive capture buys
+    /// a long rest, and willResignActive / scene willDeactivate /
+    /// didEnterBackground suspend capture immediately until
+    /// didBecomeActive. Glass follow may lag a little; being killed
+    /// in the background is the failure being traded away.
     private var nextRenderAllowedAt: CFTimeInterval = 0
     private var isRenderInFlight: Bool = false
+    private static var globalNextRenderAllowedAt: CFTimeInterval = 0
+    private static var activeRendererAttempts: [ObjectIdentifier: CFTimeInterval] = [:]
+    private static var captureSuspended: Bool = false
+
+    /// True only in a genuinely active foreground scene. A scene
+    /// that is foregroundActive with the app active also clears a
+    /// stale suspension (renderer recreated after the transition).
+    private func foregroundGateOpen() -> Bool {
+        guard UIApplication.shared.applicationState == .active else { return false }
+        let scene = hostView?.window?.windowScene
+            ?? sourceView?.window?.windowScene
+        if let scene = scene {
+            guard scene.activationState == .foregroundActive else { return false }
+            Self.captureSuspended = false
+            return true
+        }
+        return !Self.captureSuspended
+    }
 
     private var lastViewFrame: CGRect = .zero
     private var lastSourceBounds: CGRect = .zero
@@ -158,14 +194,15 @@ final class TheseusRenderer: NSObject {
     }
 
     func startRendering() {
-        // v2.5 test8: background start is the watchdog path; refuse.
-        guard UIApplication.shared.applicationState == .active else { return }
+        // v2.5 test8/test10: background or scene-transition start is
+        // the watchdog path; refuse unless genuinely foregroundActive.
+        guard foregroundGateOpen() else { return }
         guard !isRendering else { return }
 
         currentRefractionQuality = TheseusSettings.shared.effectiveRefractionQuality
 
         displayLink = DisplayLinkDriver.shared.add(
-            framesPerSecond: .fps(min(continuousUpdate ? 30 : currentRefractionQuality.frameRate, 30)),
+            framesPerSecond: .fps(min(continuousUpdate ? 20 : currentRefractionQuality.frameRate, 20)),
             priority: .render
         ) { [weak self] _ in
             self?.render()
@@ -185,7 +222,10 @@ final class TheseusRenderer: NSObject {
         displayLink = nil
         isRendering = false
 
-        if UIApplication.shared.applicationState == .active {
+        // Never wait on the GPU while resigning/backgrounded: that
+        // wait itself can hold the scene update open (test9/test10).
+        if UIApplication.shared.applicationState == .active,
+           !Self.captureSuspended {
             waitForGPUCompletion()
         }
         markAllFramesCompleted()
@@ -255,13 +295,17 @@ final class TheseusRenderer: NSObject {
         // a background process-exit watchdog. Gate every frame, not just
         // start: a link created in the foreground must not capture once the
         // app is inactive/background, whatever restarted or kept it alive.
-        guard UIApplication.shared.applicationState == .active else { return }
-        if let scene = hostView?.window?.windowScene,
-           scene.activationState != .foregroundActive { return }
+        guard foregroundGateOpen() else { return }
         guard !isShuttingDown, !isRenderInFlight else { return }
-        let now = CACurrentMediaTime()
-        guard now >= nextRenderAllowedAt else { return }
         if hostView?.isHidden == true { return }
+        let now = CACurrentMediaTime()
+        // Register before the budget check so waiting containers
+        // count toward the rotation (test10 global budget).
+        Self.activeRendererAttempts = Self.activeRendererAttempts
+            .filter { now - $0.value < 2.0 }
+        Self.activeRendererAttempts[ObjectIdentifier(self)] = now
+        guard now >= nextRenderAllowedAt,
+              now >= Self.globalNextRenderAllowedAt else { return }
         guard shouldRender() else { return }
 
         let framesInFlight = frameCounter - lastCompletedFrame
@@ -281,12 +325,28 @@ final class TheseusRenderer: NSObject {
             performRender(to: drawable, frameValue: thisFrameValue)
         }
         isRenderInFlight = false
-        // Duty-cycle cap: rest at least twice as long as the capture took
-        // (floor 30fps, ceiling 2fps) so the main thread always gets idle
-        // time to service scene updates and process exit.
-        let renderDuration = CACurrentMediaTime() - renderStart
-        nextRenderAllowedAt = CACurrentMediaTime()
-            + min(max(renderDuration * 2, 1.0 / 30.0), 0.5)
+        // Global duty-cycle cap (test10): after ANY container
+        // captures, every container rests at least twice that
+        // capture's duration, so the main thread always gets a
+        // real idle window to deliver willResignActive and finish
+        // the scene update. A single expensive capture buys a
+        // long rest. This renderer's own next slot rotates behind
+        // the other active containers.
+        let renderEnd = CACurrentMediaTime()
+        let renderDuration = renderEnd - renderStart
+        var globalRest = min(max(renderDuration * 2, 1.0 / 30.0), 0.5)
+        if renderDuration > 0.25 {
+            globalRest = max(globalRest, 1.5)
+        } else if renderDuration > 0.1 {
+            globalRest = max(globalRest, 0.75)
+        }
+        let activeCount = max(1, Self.activeRendererAttempts
+            .filter { renderEnd - $0.value < 2.0 }.count)
+        Self.globalNextRenderAllowedAt = renderEnd + globalRest
+        nextRenderAllowedAt = renderStart
+            + Double(activeCount) * (renderDuration + globalRest)
+        TheseusCaptureStats.restMs = Int(globalRest * 1000)
+        TheseusCaptureStats.activeRenderers = activeCount
 
         guard didCommit else {
             frameCounter -= 1
@@ -1077,6 +1137,30 @@ final class TheseusRenderer: NSObject {
             object: nil
         )
 
+        // Scene transition is the earliest signal (test10): stop on
+        // willDeactivate, not only on app-level resign/background,
+        // and resume only on didActivate / didBecomeActive.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppWillResignActive),
+            name: UIScene.willDeactivateNotification,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppWillResignActive),
+            name: UIScene.didEnterBackgroundNotification,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidBecomeActive),
+            name: UIScene.didActivateNotification,
+            object: nil
+        )
+
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleSettingsChange),
@@ -1097,7 +1181,7 @@ final class TheseusRenderer: NSObject {
     private func updateDisplayLinkFrameRate() {
         guard let link = displayLink else { return }
 
-        let targetFPS = min(continuousUpdate ? 30 : currentRefractionQuality.frameRate, 30)
+        let targetFPS = min(continuousUpdate ? 20 : currentRefractionQuality.frameRate, 20)
         link.preferredFramesPerSecond = targetFPS
     }
 
@@ -1109,11 +1193,18 @@ final class TheseusRenderer: NSObject {
     }
 
     @objc private func handleAppWillResignActive() {
+        // Suspend first so stopRendering skips the GPU wait and no
+        // frame can slip through during the transition (test10).
+        Self.captureSuspended = true
         stopRendering()
         texturePool.trimExcess()
     }
 
     @objc private func handleAppDidBecomeActive() {
+        guard UIApplication.shared.applicationState == .active else { return }
+        if let scene = hostView?.window?.windowScene,
+           scene.activationState != .foregroundActive { return }
+        Self.captureSuspended = false
         guard !isPausedExternally, metalLayer?.superlayer != nil else { return }
         if let host = hostView, host.window == nil { return }
         startRendering()

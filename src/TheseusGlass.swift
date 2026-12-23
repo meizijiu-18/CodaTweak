@@ -88,11 +88,16 @@ public final class CodaTheseusGlass: NSObject {
         // continuous capture of the SwiftUI hierarchy, looping CPU
         // until the 10s watchdog killed the app. Foreground return
         // resumes via didBecomeActive / next refresh.
-        if UIApplication.shared.applicationState == .active {
+        // v2.5 test10: resume only in a genuinely foregroundActive
+        // scene; during a transition applicationState can still
+        // read .active while the scene is already deactivating.
+        let sceneActive = theseus.window?.windowScene
+            .map { $0.activationState == .foregroundActive } ?? true
+        if UIApplication.shared.applicationState == .active, sceneActive {
             theseus.resumeRendering()
             theseus.invalidateBackground()
         } else {
-            theseus.pauseRendering()
+            theseus.suspendRenderingForBackground()
         }
     }
 
@@ -137,6 +142,12 @@ public final class CodaTheseusGlass: NSObject {
             + "alpha=\(String(format: "%.2f", theseus.alpha)) "
             + "rendering=\(theseus.isRendering ? 1 : 0) "
             + "continuous=\(theseus.continuousUpdate ? 1 : 0) "
+            + "capMs=\(TheseusCaptureStats.lastCaptureMs) "
+            + "capRegion=\(TheseusCaptureStats.regionWidth)x\(TheseusCaptureStats.regionHeight) "
+            + "capKept=\(TheseusCaptureStats.keptLayers) "
+            + "capPruned=\(TheseusCaptureStats.prunedLayers) "
+            + "capRestMs=\(TheseusCaptureStats.restMs) "
+            + "capRenderers=\(TheseusCaptureStats.activeRenderers) "
             + "capture=\(theseus.configuration.captureMethod) "
             + "source=[\(srcDesc)] \(env)"
     }

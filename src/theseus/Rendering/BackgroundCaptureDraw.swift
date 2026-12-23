@@ -1,6 +1,75 @@
 import Metal
 import UIKit
 
+/// Last-capture evidence for the FG THESEUS probe (test10): proves the
+/// cropped capture ran, how big the region was, how many layers were
+/// pruned, and what rest the global budget imposed. Main thread only.
+enum TheseusCaptureStats {
+    static var lastCaptureMs: Int = 0
+    static var regionWidth: Int = 0
+    static var regionHeight: Int = 0
+    static var keptLayers: Int = 0
+    static var prunedLayers: Int = 0
+    static var restMs: Int = 0
+    static var activeRenderers: Int = 0
+}
+
+/// v2.5 test10 watchdog: `layer.render(in:)` on the whole SwiftUI
+/// hosting view walks (and draws) the entire layer tree even though
+/// the bitmap only covers the small glass region at the bottom.
+/// The test9 ips (iOS 16.4, scene-update watchdog, background)
+/// shows exactly that recursion under BackgroundCaptureDraw, with
+/// several glass containers each capturing the full tree: the main
+/// thread stayed saturated, willResignActive could not be
+/// delivered, applicationState/scene still read foregroundActive,
+/// so every foreground guard kept passing until the watchdog
+/// killed the app. Prune first: hide every sublayer whose frame
+/// (in source coordinates) misses the capture region (plus a
+/// margin for shadows/overflow), render, then restore exactly.
+/// Kept layers render with unchanged semantics; pruned subtrees
+/// are never walked by render at all.
+enum CapturePruning {
+    static let margin: CGFloat = 64
+
+    static func hideLayersOutside(region: CGRect, in root: CALayer) -> [(CALayer, Bool)] {
+        let pruneRect = region.insetBy(dx: -margin, dy: -margin)
+        var hidden: [(CALayer, Bool)] = []
+        var kept = 0
+        var pruned = 0
+        var stack: [CALayer] = root.sublayers ?? []
+        while let layer = stack.popLast() {
+            if layer.isHidden || layer.opacity <= 0.01 { continue }
+            let rect = layer.convert(layer.bounds, to: root)
+            if rect.isNull || rect.isEmpty
+                || !rect.origin.x.isFinite || !rect.origin.y.isFinite
+                || !rect.width.isFinite || !rect.height.isFinite {
+                // Empty/odd container: its children may still draw
+                // into the region, so keep walking.
+                kept += 1
+                stack.append(contentsOf: layer.sublayers ?? [])
+                continue
+            }
+            if rect.intersects(pruneRect) {
+                kept += 1
+                stack.append(contentsOf: layer.sublayers ?? [])
+            } else {
+                hidden.append((layer, layer.isHidden))
+                layer.isHidden = true
+                pruned += 1
+            }
+        }
+        TheseusCaptureStats.keptLayers = kept
+        TheseusCaptureStats.prunedLayers = pruned
+        return hidden
+    }
+
+    static func restore(_ hidden: [(CALayer, Bool)]) {
+        for (layer, wasHidden) in hidden.reversed() {
+            layer.isHidden = wasHidden
+        }
+    }
+}
+
 /// Captures with `layer.render(in:)` into a reused bitmap, copied into one of
 /// three textures so a frame still on the GPU never sees the next one's pixels.
 final class BackgroundCaptureDraw {
@@ -29,7 +98,7 @@ final class BackgroundCaptureDraw {
         excludedViews.forEach { $0.isHidden = true }
 
         // Must follow the exclusion hiding above so excluded subtrees are skipped.
-        let compensation = CaptureCompensation.begin(in: sourceView)
+        let compensation = CaptureCompensation.begin(in: sourceView, region: region)
 
         defer {
             CaptureCompensation.end(compensation)
@@ -66,12 +135,22 @@ final class BackgroundCaptureDraw {
         ctx.translateBy(x: 0, y: CGFloat(height))
         ctx.scaleBy(x: effectiveScale, y: -effectiveScale)
         ctx.translateBy(x: -region.origin.x, y: -region.origin.y)
+        // Clip to the glass region and prune everything outside it
+        // before rendering (test10, see CapturePruning).
+        ctx.clip(to: region)
+        let captureStart = ProcessInfo.processInfo.systemUptime
+        let pruned = CapturePruning.hideLayersOutside(region: region, in: sourceView.layer)
 
         // layer.render(in:), not drawHierarchy: drawHierarchy snapshots the screen,
         // including this glass's own last frame, and feeds the glass back into itself.
         UIGraphicsPushContext(ctx)
         sourceView.layer.render(in: ctx)
         UIGraphicsPopContext()
+        CapturePruning.restore(pruned)
+        TheseusCaptureStats.lastCaptureMs = Int(
+            (ProcessInfo.processInfo.systemUptime - captureStart) * 1000)
+        TheseusCaptureStats.regionWidth = Int(region.width)
+        TheseusCaptureStats.regionHeight = Int(region.height)
         ctx.restoreGState()
         CaptureEdges.extend(
             data,

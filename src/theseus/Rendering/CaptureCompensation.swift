@@ -19,9 +19,13 @@ enum CaptureCompensation {
     }
 
     /// Call immediately ahead of `layer.render(in:)` and always pair with `end`.
-    static func begin(in root: UIView) -> [Entry] {
+    /// With a region, subtrees outside it (plus margin) are not walked
+    /// at all: compensation only matters for what the capture draws,
+    /// and walking the whole SwiftUI tree per container per frame was
+    /// part of the test9 main-thread saturation (test10).
+    static func begin(in root: UIView, region: CGRect? = nil) -> [Entry] {
         var entries: [Entry] = []
-        apply(to: root, entries: &entries)
+        apply(to: root, root: root, region: region, entries: &entries)
         return entries
     }
 
@@ -39,7 +43,7 @@ enum CaptureCompensation {
         }
     }
 
-    private static func apply(to view: UIView, entries: inout [Entry]) {
+    private static func apply(to view: UIView, root: UIView, region: CGRect?, entries: inout [Entry]) {
         guard !view.isHidden, view.alpha > 0.01 else { return }
 
         if let effectView = view as? UIVisualEffectView, effectView.effect != nil {
@@ -99,7 +103,18 @@ enum CaptureCompensation {
         }
 
         for subview in view.subviews {
-            apply(to: subview, entries: &entries)
+            if let region = region, !subview.isHidden {
+                let rect = subview.convert(subview.bounds, to: root)
+                let pruneRect = region.insetBy(
+                    dx: -CapturePruning.margin, dy: -CapturePruning.margin)
+                if !rect.isNull, !rect.isEmpty,
+                   rect.origin.x.isFinite, rect.origin.y.isFinite,
+                   rect.width.isFinite, rect.height.isFinite,
+                   !rect.intersects(pruneRect) {
+                    continue
+                }
+            }
+            apply(to: subview, root: root, region: region, entries: &entries)
         }
     }
 }

@@ -353,6 +353,13 @@ public class TheseusView: UIView {
         renderer?.stopRendering()
     }
 
+    /// Stops rendering for a background/scene transition without
+    /// marking the owner pause, so didBecomeActive can restart it
+    /// on its own (test10; pauseRendering would block that).
+    public func suspendRenderingForBackground() {
+        renderer?.stopRendering()
+    }
+
     /// Resumes Metal rendering; a view outside any window stays idle until it enters one.
     public func resumeRendering() {
         isRenderPausedByOwner = false

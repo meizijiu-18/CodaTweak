@@ -80,13 +80,58 @@ public final class DisplayLinkDriver {
 
     private var displayLink: CADisplayLink?
     private var links: [UUID: WeakLink] = [:]
+    /// v2.5 test10: set on willResignActive / scene willDeactivate /
+    /// didEnterBackground, cleared only on didBecomeActive. While
+    /// set, no tick is delivered and the underlying link is paused,
+    /// so a transition cannot be fed capture frames.
+    private var captureSuspended: Bool = false
     /// Recursive: dropping the last reference to a `Link` under this lock
     /// re-enters `removeLink` from its `deinit`.
     private let lock = NSRecursiveLock()
     private var currentFrameRate: Int = 0
     private var nextSequence: Int = 0
 
-    private init() {}
+    private init() {
+        captureSuspended = UIApplication.shared.applicationState != .active
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIScene.willDeactivateNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleWillResignActive() {
+        lock.lock()
+        captureSuspended = true
+        displayLink?.isPaused = true
+        lock.unlock()
+    }
+
+    @objc private func handleDidBecomeActive() {
+        lock.lock()
+        captureSuspended = false
+        refreshRateAndStateLocked()
+        lock.unlock()
+    }
 
     /// Subscribes `callback` at `framesPerSecond`; the caller must keep the returned `Link`.
     public func add(
@@ -161,7 +206,7 @@ public final class DisplayLinkDriver {
         }
 
         let activeLinks = live.filter { !$0.isPaused }
-        displayLink?.isPaused = activeLinks.isEmpty
+        displayLink?.isPaused = activeLinks.isEmpty || captureSuspended
 
         let maxFPS = activeLinks.map { $0._preferredFramesPerSecond }.max() ?? 60
         if maxFPS != currentFrameRate, let displayLink = displayLink {
@@ -176,9 +221,11 @@ public final class DisplayLinkDriver {
     }
 
     @objc private func handleDisplayLink(_ displayLink: CADisplayLink) {
-        // v2.5 test9: never deliver ticks while inactive/background (audio
-        // keeps the runloop alive in background); foreground resumes alone.
-        guard UIApplication.shared.applicationState == .active else { return }
+        // v2.5 test9/test10: never deliver ticks while inactive,
+        // backgrounded, or in a scene transition (audio keeps the
+        // runloop alive in background); didBecomeActive resumes.
+        guard UIApplication.shared.applicationState == .active,
+              !captureSuspended else { return }
         // Unlock before iterating: a callback may add or remove links.
         lock.lock()
         let activeLinks = liveLinksLocked()
