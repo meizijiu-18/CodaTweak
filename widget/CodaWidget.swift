@@ -797,6 +797,21 @@ struct WidgetView:View{
       VStack(spacing:4){Image(systemName:"music.note").font(.system(size:36)).foregroundColor(.gray).allowsHitTesting(false);Text(entry.displayTitle).font(.system(size:13,weight:.medium)).foregroundColor(fg).lineLimit(1).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:11)).foregroundColor(subFG).lineLimit(1).allowsHitTesting(false);TimeRow(entry:entry,size:12,color:timeColor,playing:playing)}.padding(.horizontal,10).frame(width:w,height:h)
      }
     }
+    if !playing && !medium && entry.cover != nil{
+     if #available(iOS 17.0,*){
+      // v2.5 test (owner 2026-12-23): small paused only. Open-app
+      // region is the same full-width rectangle as playing (above
+      // disc/edge intersection line y=0.399017w), not disc semicircle.
+      // Below rectangle: play (direct toggle alive, open?play=1 gone).
+      // Top rectangle: plain open, playback unchanged. Medium/playing untouched.
+      if entry.tapLink{
+       Link(destination:URL(string:"coda-widget://open?play=1")!){Rectangle().fill(Color.black.opacity(0.001)).frame(width:w,height:h-w*0.399017).contentShape(Rectangle())}.frame(width:w,height:h,alignment:.bottom)
+      }else{
+       Button(intent:TogglePlayIntent()){Rectangle().fill(Color.black.opacity(0.001)).frame(width:w,height:h-w*0.399017).contentShape(Rectangle())}.buttonStyle(.plain).frame(width:w,height:h,alignment:.bottom)
+      }
+      Link(destination:URL(string:"coda-widget://open")!){Rectangle().fill(Color.black.opacity(0.001)).frame(width:w,height:w*0.399017).contentShape(Rectangle())}.frame(width:w,height:h,alignment:.top)
+     }
+    }
     if playing && entry.cover != nil{
      if #available(iOS 17.0,*){
       // v2.3 owner design: while playing, tapping the cover area
