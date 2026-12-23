@@ -72,6 +72,16 @@ extension View{
 }
 // v2.2 test rename only: stored 0=关闭, 2=常规(默认,原慢速), 1=稍快(原常规); periods unchanged.
 struct SpinMod:ViewModifier{let period:Double;@ViewBuilder func body(content:Content)->some View{if period>0{content.clockHandSpin(period:period)}else{content}}}
+// v2.5 test: animatable clip for large rectangular cover morph, so
+// pause<->play shrinks uniformly while cropping closes/opens.
+struct MorphClipShape:Shape{
+ var insetX:CGFloat;var insetY:CGFloat;var radius:CGFloat
+ var animatableData:AnimatablePair<CGFloat,AnimatablePair<CGFloat,CGFloat>>{
+  get{AnimatablePair(insetX,AnimatablePair(insetY,radius))}
+  set{insetX=newValue.first;insetY=newValue.second.first;radius=newValue.second.second}
+ }
+ func path(in rect:CGRect)->Path{RoundedRectangle(cornerRadius:radius,style:.continuous).path(in:rect.insetBy(dx:insetX,dy:insetY))}
+}
 struct TogglePlayIntent:AudioPlaybackIntent{
  static var title:LocalizedStringResource="播放/暂停"
  static var isDiscoverable=false
@@ -735,8 +745,8 @@ struct WidgetView:View{
       // coinciding with the disc; playing rect (spin off) = scaled
       // to the rect cover frame; paused = scale h/w, full-bleed.
       Image(uiImage:img).accentedFullColor().frame(width:w,height:w)
-       .clipShape(RoundedRectangle(cornerRadius:playing ? (largeRect ? largeRectRadius/((w-28)/w) : w/2) : 0,style:.continuous))
-       .scaleEffect(x:playing ? (largeRect ? (w-28)/w : 1.5) : h/w,y:playing ? (largeRect ? largeRectH/w : 1.5) : h/w)
+       .clipShape(largeRect ? MorphClipShape(insetX:playing ? 0 : (w-w*w/h)/2,insetY:playing ? (w-largeRectH*w/(w-28))/2 : 0,radius:playing ? largeRectRadius/((w-28)/w) : 0) : MorphClipShape(insetX:0,insetY:0,radius:playing ? w/2 : 0))
+       .scaleEffect(playing ? (largeRect ? (w-28)/w : 1.5) : h/w)
        .offset(x:0,y:playing ? (largeRect ? (14+largeRectH/2)-h/2 : -h/2) : 0)
        .animation(morph,value:playing)
      }else{
@@ -801,9 +811,8 @@ struct WidgetView:View{
        // medium 18s/rev, small 29s/rev (18 x 1.63 ~= 29), one step slower than speed test,
        // so both edge steps match and both are slower than formal.
        // Nothing else changes: morph, layering, layout, tap, bg.
-       // v2.5 test (owner 2026-12-24): large spin slowed to
-       // regular 120s/rev, faster 60s/rev; small unchanged 58/29.
-       .modifier(SpinMod(period:large ? (entry.largeSpinMode==2 ? 120 : 60) : entry.spinMode==0 ? 0 : entry.spinMode==2 ? 58 : 29))
+       // v2.5 test (owner 2026-12-24): large spin regular only 120s/rev; small unchanged 58/29.
+       .modifier(SpinMod(period:large ? 120 : entry.spinMode==0 ? 0 : entry.spinMode==2 ? 58 : 29))
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:large ? 0 : -w*0.16).allowsHitTesting(false)
