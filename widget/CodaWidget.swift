@@ -673,6 +673,11 @@ struct WidgetView:View{
    let medium=family == .systemMedium
    let large=family == .systemLarge
    let squareCover=medium && entry.mediumSpinMode==0 && entry.squareCover
+   // v2.5 test (owner 2026-12-24): large spin off shows a rectangular
+   // cover (inset 14, rounded, upper area) instead of the disc.
+   let largeRect=large && entry.largeSpinMode==0
+   let largeRectH:CGFloat=max(120,h-122)
+   let largeRectRadius:CGFloat=max(0,(ProcessInfo.processInfo.operatingSystemVersion.majorVersion>=26 ? 28 : 22)-14)
    // v2.3 test fix (owner screenshot): square cover was h*0.92 tall
    // (top/bottom inset ~0.04h, ~7pt at h=170) against a 14pt left
    // inset, radius 16 unrelated to the widget corner. Now inset is
@@ -720,6 +725,19 @@ struct WidgetView:View{
        .clipShape(RoundedRectangle(cornerRadius:playing ? (squareCover ? squareRadius/(mediumCover/(w+4)) : (w+4)/2) : 0,style:.continuous))
        .scaleEffect(playing ? mediumCover/(w+4) : 1.0)
        .offset(x:playing ? (coverInset+mediumCover/2)-w/2 : 0,y:0)
+       .animation(morph,value:playing)
+     }else if large{
+      // v2.5 test ghost fix (owner screenshot 2026-12-24): large is
+      // not square (h>w), so the old w x h morph layer clipped at
+      // radius w/2 was a vertical capsule 1.5h tall, peeking below
+      // the 1.5w disc as a coloured crescent. Morph from a square
+      // w x w layer instead: playing disc = scale 1.5 circle exactly
+      // coinciding with the disc; playing rect (spin off) = scaled
+      // to the rect cover frame; paused = scale h/w, full-bleed.
+      Image(uiImage:img).accentedFullColor().frame(width:w,height:w)
+       .clipShape(RoundedRectangle(cornerRadius:playing ? (largeRect ? largeRectRadius/((w-28)/w) : w/2) : 0,style:.continuous))
+       .scaleEffect(x:playing ? (largeRect ? (w-28)/w : 1.5) : h/w,y:playing ? (largeRect ? largeRectH/w : 1.5) : h/w)
+       .offset(x:0,y:playing ? (largeRect ? (14+largeRectH/2)-h/2 : -h/2) : 0)
        .animation(morph,value:playing)
      }else{
       Image(uiImage:img).accentedFullColor().frame(width:w,height:h)
@@ -769,6 +787,12 @@ struct WidgetView:View{
         .animation(playing ? .easeOut(duration:0.35).delay(0.35) : .easeIn(duration:0.18),value:playing)
       }.padding(.horizontal,14).frame(width:w,height:h)
      }else{
+      if largeRect{
+       Image(uiImage:img).accentedFullColor().frame(width:w-28,height:largeRectH).clipShape(RoundedRectangle(cornerRadius:largeRectRadius,style:.continuous))
+        .position(x:w/2,y:14+largeRectH/2).allowsHitTesting(false)
+        .opacity(playing ? 1 : 0)
+        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
+      }else{
       Image(uiImage:img).accentedFullColor().frame(width:w*1.5,height:w*1.5).clipShape(Circle())
        // Speed-only test on formal v2.0: small disc diameter is
        // 1.5w vs medium 0.92h (about 1.63x at equal widget height),
@@ -777,12 +801,15 @@ struct WidgetView:View{
        // medium 18s/rev, small 29s/rev (18 x 1.63 ~= 29), one step slower than speed test,
        // so both edge steps match and both are slower than formal.
        // Nothing else changes: morph, layering, layout, tap, bg.
-       .modifier(SpinMod(period:(large ? entry.largeSpinMode : entry.spinMode)==0 ? 0 : (large ? entry.largeSpinMode : entry.spinMode)==2 ? 58 : 29))
+       // v2.5 test (owner 2026-12-24): large spin slowed to
+       // regular 120s/rev, faster 60s/rev; small unchanged 58/29.
+       .modifier(SpinMod(period:large ? (entry.largeSpinMode==2 ? 120 : 60) : entry.spinMode==0 ? 0 : entry.spinMode==2 ? 58 : 29))
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
        .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)})
        .position(x:w/2,y:large ? 0 : -w*0.16).allowsHitTesting(false)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
+      }
       VStack(spacing:large ? 6 : 3){Spacer().allowsHitTesting(false);ScrollTitle(entry:entry,size:large ? 20 : 13,weight:.medium,color:fg,avail:w-20,centered:true).allowsHitTesting(false);Text(entry.subtitle).font(.system(size:large ? 15 : 11)).foregroundColor(subFG).lineLimit(1).truncationMode(.tail).frame(width:w-20,alignment:.center).clipped().allowsHitTesting(false);TimeRow(entry:entry,size:large ? 16 : 12,color:timeColor,playing:playing)}.frame(width:w-20).padding(.bottom,large ? 20 : 12).padding(.horizontal,10)
        .blur(radius:playing ? 0 : 8)
        .offset(y:playing ? 0 : 6)
