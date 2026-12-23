@@ -2948,7 +2948,7 @@ static NSInteger CodaWidgetSpinMode(void){ id v=[CodaWidgetDefaults() objectForK
 // widgetMediumSpinMode=中号(默认关闭)。中号未设置时不再跟随
 // 小号/旧值,直接默认关闭;已保存的中号选择优先,不被覆盖。
 static NSInteger CodaWidgetMediumSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSpinMode"]; if(!v) return 0; return MIN(MAX([v integerValue],0),2); }
-static NSInteger CodaWidgetLargeSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLargeSpinMode"]; if(!v) return 2; NSInteger m=MIN(MAX([v integerValue],0),2); return m==1 ? 2 : m; } // v2.5: large faster removed, saved faster maps to regular
+static NSInteger CodaWidgetLargeSpinMode(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLargeSpinMode"]; if(!v) return 2; return MIN(MAX([v integerValue],0),2); }
 static void CodaWidgetMaterializeMediumSpinMode(void){ NSUserDefaults *d=CodaWidgetDefaults(); if(![d objectForKey:@"widgetMediumSpinMode"]){ [d setInteger:0 forKey:@"widgetMediumSpinMode"]; [d synchronize]; } }
 // 中号方形封面默认开;已保存的开关选择优先。
 static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetMediumSquareCover"]; return v ? [v boolValue] : YES; }
@@ -2989,9 +2989,9 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 // v2.3 test: section0=小号组件三项(不动), section1=中号组件三项,
 // 中号选关闭时 section2 出现「中号组件方形封面」开关。
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 3; }
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return sec==2 ? 2 : (sec==1 && CodaWidgetMediumSpinMode()==0) ? 4 : 3; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec { return (sec==1 && CodaWidgetMediumSpinMode()==0) ? 4 : 3; }
 - (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)sec { return sec==0 ? @"小号组件" : sec==1 ? @"中号组件" : @"大号组件"; }
-- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip { BOOL squareRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row==1); NSInteger optRow=squareRow ? -1 : (ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row; return (ip.section<2 && optRow==2) ? 72 : 54; }
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip { BOOL squareRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row==1); NSInteger optRow=squareRow ? -1 : (ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row; return (optRow==2) ? 72 : 54; }
 - (void)squareCoverSwitchChanged:(UISwitch *)sender {
     NSUserDefaults *d=CodaWidgetDefaults(); [d setBool:sender.isOn forKey:@"widgetMediumSquareCover"]; [d synchronize];
     CWBReloadWidgetTimelines();
