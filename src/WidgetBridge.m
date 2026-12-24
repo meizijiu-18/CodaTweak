@@ -1211,7 +1211,7 @@ static void cwbHandleWidgetURL(NSURL *url, NSString *via){
  NSURL *cu=groupURL(@"command.txt");
  if(cu) [[NSString stringWithFormat:@"%.3f 1",stamp] writeToURL:cu atomically:YES encoding:NSUTF8StringEncoding error:nil];
  blog([NSString stringWithFormat:@"url-open pendingPlay cmd-written stamp=%.3f",stamp]);
- dispatch_async(dispatch_get_main_queue(),^{ onToggle(NULL,NULL,NULL,NULL,NULL); }); // v2.5: was +0.3s; cold launch still deferred by launchTime guard + 1s timer retry
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.3*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ onToggle(NULL,NULL,NULL,NULL,NULL); });
 }
 typedef BOOL (*CWBOpenURLIMP)(id,SEL,UIApplication*,NSURL*,NSDictionary*);
 static CWBOpenURLIMP cwbOrigOpenURL=NULL;
