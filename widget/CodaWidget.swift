@@ -145,35 +145,29 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   // verify runs async in the bridge; on MISMATCH it reverts the
   // form and tries opening Coda, logging every step. No ack in
   // 0.7s = app killed/unresponsive: try opening Coda here.
-  // v2.5 test (owner 2026-12-24 phone morph delay): widget form
-  // only changes after perform() returns (skip intent comment /
-  // device-proven), so waiting for ack here delayed every pause/
-  // play morph by Darwin delivery + bridge main-queue + 50ms poll.
-  // Return at once; ack watch runs detached under a background
-  // activity and keeps the exact no-ack revert (dead host -> form
-  // back to paused + Link). Morph timing/geometry unchanged.
   let ackURL=dir?.appendingPathComponent("ack.txt")
-  Task.detached{
-   await { () async in
-    var acked=false
-    for _ in 0..<35{
-     if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
-     try? await Task.sleep(nanoseconds:20_000_000)
-    }
-    wlog("intent ack-watch acked=\(acked) stamp=\(stamp) elapsed=\(el())")
-    if acked{
-     d?.set(false,forKey:"tapLink"); d?.synchronize()
-     return
-    }
-    if let dir=dir{ try? "\(Date().timeIntervalSince1970) 0".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8) }
-    d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying")
-    d?.set(true,forKey:"tapLink")
-    d?.synchronize()
-    WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-    wlog("intent form-reverted playing=false reason=no-ack desired=\(desired) switch-to-link=true stamp=\(stamp) elapsed=\(el())")
-   }
+  var acked=false
+  for _ in 0..<14{
+   if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
+   try? await Task.sleep(nanoseconds:50_000_000)
   }
-  wlog("intent return-immediate stamp=\(stamp) elapsed=\(el())")
+  wlog("intent ack-wait acked=\(acked) stamp=\(stamp) elapsed=\(el())")
+  if acked{
+   d?.set(false,forKey:"tapLink"); d?.synchronize()
+   wlog("intent return-fast stamp=\(stamp) elapsed=\(el())")
+   return .result()
+  }
+  // No ack while playing form shown: app died under a stale playing
+  // entry. Revert form to real (paused) state; next tap is then the
+  // paused-state PlayOpenIntent, which opens Coda. No conditional
+  // foreground attempt here: bridge24 log proved it refused.
+  if let dir=dir{ try? "\(Date().timeIntervalSince1970) 0".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8) }
+  d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying")
+  d?.set(true,forKey:"tapLink") // v2.1: no ack = host dead, next tap opens Coda
+  d?.synchronize()
+  WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
+  wlog("intent form-reverted playing=false reason=no-ack desired=\(desired) switch-to-link=true stamp=\(stamp) elapsed=\(el())")
+  wlog("intent return-noack stamp=\(stamp) elapsed=\(el())")
   return .result()
  }
 }
@@ -359,7 +353,7 @@ struct Provider:TimelineProvider{
  // tap+3s), and by trimming far long-line step entries below.
  // Policy renews at 22.5s (formal), leaving ~21s of entries in
  // hand if a renewal is deferred.
- func lyricEntries(now:Date,e:Entry,family:WidgetFamily,displayWidth:Double=0,window:Double)->[Entry]{
+ func lyricEntries(now:Date,e:Entry,family:WidgetFamily,window:Double)->[Entry]{
   guard e.playing,e.showLyrics,e.duration>0,window>0 else{return []}
   let medium0=family == .systemMedium
   let large0=family == .systemLarge
@@ -370,7 +364,7 @@ struct Provider:TimelineProvider{
   // medium text column ~152) as fitting, so no step entries were
   // ever scheduled for them.
   let font0=UIFont.systemFont(ofSize:medium0 ? 17 : large0 ? 20 : 13,weight:medium0 ? .semibold : .medium)
-  let avail0:Double=medium0 ? 152 : large0 ? (displayWidth>0 ? min(318,displayWidth-20) : 318) : 138
+  let avail0:Double=medium0 ? 152 : large0 ? 318 : 138
   func isLong(_ txt:String)->Bool{(txt as NSString).size(withAttributes:[.font:font0]).width>avail0}
   // No usable whole-song schedule (missing, title/duration
   // mismatch, unparseable): the current line still scrolls.
@@ -464,12 +458,12 @@ struct Provider:TimelineProvider{
  // from its progress through the schedule. Baked into the first
  // timeline entry so a rebuild mid-line renders scrolled at
  // once instead of depending on a near-immediate step entry.
- func currentLyricOffset(e:Entry,family:WidgetFamily,displayWidth:Double=0)->Double{
+ func currentLyricOffset(e:Entry,family:WidgetFamily)->Double{
   guard e.playing,e.showLyrics,!e.lyric.isEmpty else{return 0}
   let medium=family == .systemMedium
   let large=family == .systemLarge
   let font=UIFont.systemFont(ofSize:medium ? 17 : large ? 20 : 13,weight:medium ? .semibold : .medium)
-  let avail:Double=medium ? 152 : large ? (displayWidth>0 ? min(318,displayWidth-20) : 318) : 138
+  let avail:Double=medium ? 152 : large ? 318 : 138
   guard (e.lyric as NSString).size(withAttributes:[.font:font]).width>avail else{return 0}
   let d=UserDefaults(suiteName:groupID)
   guard let json=d?.string(forKey:"lyricSchedule"),!json.isEmpty,
@@ -508,7 +502,7 @@ struct Provider:TimelineProvider{
   func done(_ t:Timeline<Entry>){ completion(t) }
   var e=load(now)
   if e.playing,e.showLyrics,let sl=scheduledLyric(e:e),!sl.isEmpty{e.lyric=sl}
-  if e.playing,e.showLyrics{e.lyricOffset=currentLyricOffset(e:e,family:context.family,displayWidth:Double(context.displaySize.width))}
+  if e.playing,e.showLyrics{e.lyricOffset=currentLyricOffset(e:e,family:context.family)}
   let d=UserDefaults(suiteName:groupID)
   // v2.1 kill fix: while playing, pre-schedule a paused full-cover
   // entry expiryIn seconds out. If the host is killed, its 1s
@@ -539,25 +533,25 @@ struct Provider:TimelineProvider{
      let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
      let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
      wlog("provider timeline entries=4 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,displayWidth:Double(context.displaySize.width),window:lyricWindow)+[expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:lyricWindow)+[expiry,next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
     }else{
      let nextExpiry=pausedEntry(next,at:now.addingTimeInterval(endIn+expiryIn),elapsed:next.duration>0 ? min(next.duration,expiryIn) : expiryIn)
      wlog("provider timeline entries=3 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) nextTitle=\(next.title) nextDur=\(next.duration) nextCover=\(next.cover != nil) family=\(context.family)")
-     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,displayWidth:Double(context.displaySize.width),window:min(max(endIn-0.5,0),lyricWindow))+[next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
+     done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+[next,nextExpiry],policy:.after(now.addingTimeInterval(renewIn))))
     }
     return
    }
    if endIn>expiryIn{
     let expiry=pausedEntry(e,at:now.addingTimeInterval(expiryIn),elapsed:min(e.duration,e.elapsed+expiryIn))
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=heartbeatExpiry renewIn=\(renewIn) endIn=\(endIn) expiryIn=\(expiryIn) next=none family=\(context.family)")
-    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,displayWidth:Double(context.displaySize.width),window:lyricWindow)+[expiry],policy:.after(now.addingTimeInterval(renewIn))))
+    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:lyricWindow)+[expiry],policy:.after(now.addingTimeInterval(renewIn))))
    }else{
     // Song ends before the expiry point: paused-at-end entry as
     // before (tapLink=false; policy wake at end+2 re-renders with
     // the real state, stale-heartbeat load() covers a killed host).
     let endEntry=Entry(date:now.addingTimeInterval(endIn),title:e.title,artist:e.artist,album:e.album,elapsed:e.duration,duration:e.duration,playing:false,cover:e.cover,tapLink:false,bgMode:e.bgMode,spinMode:e.spinMode,lyric:"",showLyrics:e.showLyrics,mediumSpinMode:e.mediumSpinMode,squareCover:e.squareCover,largeSpinMode:e.largeSpinMode)
     wlog("provider timeline entries=2 playing=true title=\(e.title) elapsed=\(e.elapsed) policy=afterSongEnd renewIn=\(renewIn) endIn=\(endIn) endEntry=pausedAtEnd next=none family=\(context.family)")
-    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,displayWidth:Double(context.displaySize.width),window:min(max(endIn-0.5,0),lyricWindow))+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
+    done(Timeline(entries:[e]+lyricEntries(now:now,e:e,family:context.family,window:min(max(endIn-0.5,0),lyricWindow))+[endEntry],policy:.after(now.addingTimeInterval(renewIn))))
    }
   }else if e.playing{
    let renewIn=22.5
