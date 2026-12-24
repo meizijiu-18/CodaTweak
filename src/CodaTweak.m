@@ -3259,9 +3259,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
             NSInteger mode = CodaWidgetSpinMode();
             NSInteger mMode = CodaWidgetMediumSpinMode();
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"小 %@ · 中 %@",
+            NSInteger lMode = CodaWidgetLargeSpinMode();
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"小 %@ · 中 %@ · 大 %@",
                 mode == 0 ? @"关闭" : mode == 2 ? @"常规" : @"稍快",
-                mMode == 0 ? @"关闭" : mMode == 2 ? @"常规" : @"稍快"];
+                mMode == 0 ? @"关闭" : mMode == 2 ? @"常规" : @"稍快",
+                lMode == 0 ? @"关闭" : lMode == 2 ? @"常规" : @"稍快"];
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.accessoryView = nil;
             return cell;
