@@ -145,29 +145,35 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   // verify runs async in the bridge; on MISMATCH it reverts the
   // form and tries opening Coda, logging every step. No ack in
   // 0.7s = app killed/unresponsive: try opening Coda here.
+  // v2.5 test (owner 2026-12-24 phone morph delay): widget form
+  // only changes after perform() returns (skip intent comment /
+  // device-proven), so waiting for ack here delayed every pause/
+  // play morph by Darwin delivery + bridge main-queue + 50ms poll.
+  // Return at once; ack watch runs detached under a background
+  // activity and keeps the exact no-ack revert (dead host -> form
+  // back to paused + Link). Morph timing/geometry unchanged.
   let ackURL=dir?.appendingPathComponent("ack.txt")
-  var acked=false
-  for _ in 0..<14{
-   if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
-   try? await Task.sleep(nanoseconds:50_000_000)
+  Task.detached{
+   await ProcessInfo.processInfo.beginBackgroundActivity(reason:"coda-tap-ack"){
+    var acked=false
+    for _ in 0..<35{
+     if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
+     try? await Task.sleep(nanoseconds:20_000_000)
+    }
+    wlog("intent ack-watch acked=\(acked) stamp=\(stamp) elapsed=\(el())")
+    if acked{
+     d?.set(false,forKey:"tapLink"); d?.synchronize()
+     return
+    }
+    if let dir=dir{ try? "\(Date().timeIntervalSince1970) 0".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8) }
+    d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying")
+    d?.set(true,forKey:"tapLink")
+    d?.synchronize()
+    WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
+    wlog("intent form-reverted playing=false reason=no-ack desired=\(desired) switch-to-link=true stamp=\(stamp) elapsed=\(el())")
+   }
   }
-  wlog("intent ack-wait acked=\(acked) stamp=\(stamp) elapsed=\(el())")
-  if acked{
-   d?.set(false,forKey:"tapLink"); d?.synchronize()
-   wlog("intent return-fast stamp=\(stamp) elapsed=\(el())")
-   return .result()
-  }
-  // No ack while playing form shown: app died under a stale playing
-  // entry. Revert form to real (paused) state; next tap is then the
-  // paused-state PlayOpenIntent, which opens Coda. No conditional
-  // foreground attempt here: bridge24 log proved it refused.
-  if let dir=dir{ try? "\(Date().timeIntervalSince1970) 0".write(to:dir.appendingPathComponent("tap-state.txt"),atomically:true,encoding:.utf8) }
-  d?.set(false,forKey:"playing"); d?.set(false,forKey:"desiredPlaying")
-  d?.set(true,forKey:"tapLink") // v2.1: no ack = host dead, next tap opens Coda
-  d?.synchronize()
-  WidgetCenter.shared.reloadTimelines(ofKind:"CodaPlayerWidget")
-  wlog("intent form-reverted playing=false reason=no-ack desired=\(desired) switch-to-link=true stamp=\(stamp) elapsed=\(el())")
-  wlog("intent return-noack stamp=\(stamp) elapsed=\(el())")
+  wlog("intent return-immediate stamp=\(stamp) elapsed=\(el())")
   return .result()
  }
 }
