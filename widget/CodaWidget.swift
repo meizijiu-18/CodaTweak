@@ -878,7 +878,7 @@ struct WidgetView:View{
        // v2.5 test (owner 2026-12-24): large spin regular 150s/rev, faster 120s/rev; small unchanged 58/29.
        .modifier(SpinMod(period:large ? (entry.largeSpinMode==2 ? 150 : 120) : entry.spinMode==0 ? 0 : entry.spinMode==2 ? 60 : 45))
        .overlay(Circle().stroke(fg.opacity(0.35),lineWidth:1))
-       .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);if !large{Circle().fill(Color.white).frame(width:w*0.08,height:w*0.08)}}) // v2.5 test: large keeps the shadow ring around the centre, only the white hole is removed (owner 2026-12-24); small keeps white hole
+       .overlay(ZStack{Circle().fill(Color.black.opacity(0.35)).frame(width:w*0.22,height:w*0.22);Circle().fill(large ? Color(red:blendRGB.0,green:blendRGB.1,blue:blendRGB.2) : Color.white).frame(width:w*0.08,height:w*0.08)}) // v2.5 test: large keeps the shadow ring around the centre, centre hole filled opaque with the disc cover base colour so no shadow falls inside the hole (owner 2026-12-24); small keeps white hole
        .position(x:w/2,y:large ? -largeLift : -w*0.16).allowsHitTesting(false)
        .opacity(playing ? 1 : 0)
        .animation(playing ? .easeOut(duration:0.2).delay(0.45) : .easeOut(duration:0.18),value:playing)
