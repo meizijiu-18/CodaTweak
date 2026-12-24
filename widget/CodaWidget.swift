@@ -154,7 +154,7 @@ struct TogglePlayIntent:AudioPlaybackIntent{
   // back to paused + Link). Morph timing/geometry unchanged.
   let ackURL=dir?.appendingPathComponent("ack.txt")
   Task.detached{
-   await ProcessInfo.processInfo.beginBackgroundActivity(reason:"coda-tap-ack"){
+   await { () async in
     var acked=false
     for _ in 0..<35{
      if let u=ackURL,let t=try? String(contentsOf:u,encoding:.utf8),abs((Double(t) ?? 0)-stamp)<0.001{ acked=true; break }
