@@ -970,6 +970,11 @@ static NSString * const kCustomBgBlurDefaultsKey = @"CodaTweakCustomBgBlurRadius
 static NSString * const kCustomBgScaleDefaultsKey = @"CodaTweakCustomBgScale";
 static NSString * const kCustomBgCenterXDefaultsKey = @"CodaTweakCustomBgCenterX";
 static NSString * const kCustomBgCenterYDefaultsKey = @"CodaTweakCustomBgCenterY";
+/// v2.6 test3: background image overscan (pt per side). The
+/// image view always covers the window expanded by this much,
+/// so no edge can land inside the screen (user screenshot
+/// 2026-12-26: white band on the right edge, worse with blur).
+static CGFloat const kCustomBgOverscan = 4.0;
 /// v2.6 test2: when YES, +[UIColor systemBackgroundColor]
 /// returns clear so SwiftUI pages whose base is
 /// .background(Color(uiColor: .systemBackground)) (推荐
@@ -3194,8 +3199,10 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     CGSize screen = self.view.bounds.size;
     CGSize img = self.image.size;
     if (screen.width <= 0 || img.width <= 0 || img.height <= 0) return;
-    // Floor: exactly filling the screen, no blank edges.
-    self.fillZoom = MAX(screen.width / img.width, screen.height / img.height);
+    // Floor: filling the screen plus the overscan on every
+    // side (test3), so no edge can sit inside the screen.
+    self.fillZoom = MAX((screen.width + kCustomBgOverscan * 2.0) / img.width,
+                        (screen.height + kCustomBgOverscan * 2.0) / img.height);
     self.scrollView.minimumZoomScale = self.fillZoom;
     self.scrollView.maximumZoomScale = self.fillZoom * 4.0;
     CodaTweakManager *manager = [CodaTweakManager sharedManager];
@@ -3206,15 +3213,42 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     self.scrollView.zoomScale = zoom;
     CGPoint offset = CGPointMake(cx * img.width * zoom - screen.width / 2.0,
                                  cy * img.height * zoom - screen.height / 2.0);
-    offset.x = MIN(MAX(offset.x, 0),
-                   MAX(img.width * zoom - screen.width, 0));
-    offset.y = MIN(MAX(offset.y, 0),
-                   MAX(img.height * zoom - screen.height, 0));
-    self.scrollView.contentOffset = offset;
+    self.scrollView.contentOffset = [self clampedOffset:offset zoom:zoom];
 }
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return self.imageView;
+}
+
+/// Drag/zoom limits against the overscanned screen (test3):
+/// the image edge must stay at least kCustomBgOverscan pt
+/// past every screen edge, matching the home layout clamp.
+- (CGPoint)clampedOffset:(CGPoint)offset zoom:(CGFloat)zoom {
+    CGSize screen = self.view.bounds.size;
+    CGSize img = self.image.size;
+    if (zoom <= 0 || img.width <= 0 || img.height <= 0) return offset;
+    CGFloat minX = kCustomBgOverscan / zoom;
+    CGFloat maxX = img.width - (screen.width + kCustomBgOverscan) / zoom;
+    CGFloat minY = kCustomBgOverscan / zoom;
+    CGFloat maxY = img.height - (screen.height + kCustomBgOverscan) / zoom;
+    offset.x = (maxX >= minX) ? MIN(MAX(offset.x, minX), maxX)
+                              : (minX + maxX) / 2.0;
+    offset.y = (maxY >= minY) ? MIN(MAX(offset.y, minY), maxY)
+                              : (minY + maxY) / 2.0;
+    return offset;
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (self.fillZoom <= 0) return;
+    CGPoint clamped = [self clampedOffset:scrollView.contentOffset
+                                     zoom:scrollView.zoomScale];
+    if (!CGPointEqualToPoint(clamped, scrollView.contentOffset)) {
+        scrollView.contentOffset = clamped;
+    }
+}
+
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    [self scrollViewDidScroll:scrollView];
 }
 
 - (void)cancelTapped {
@@ -5064,7 +5098,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat longest = MAX(size.width, size.height);
     if (longest <= maxDim || longest <= 0) return image;
     CGFloat scale = maxDim / longest;
-    CGSize target = CGSizeMake(size.width * scale, size.height * scale);
+    // Integral target: fractional sizes made the blurred result
+    // a pixel narrower than the frame it fills (test3).
+    CGSize target = CGSizeMake(ceil(size.width * scale),
+                               ceil(size.height * scale));
     UIGraphicsImageRendererFormat *format =
         [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = 1.0;
@@ -5078,34 +5115,93 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// True Gaussian blur, pre-processed once and cached — never a
 /// per-frame whole-screen blur, so scrolling cannot drop frames
 /// because of it. Radius 0 returns the image untouched.
+/// v2.6 test3: edge pixels are extended outward by hand before
+/// blurring and the result is cropped back to the exact input
+/// pixel size. CIAffineClamp (test2) still left a white wash on
+/// whichever image edge landed on a screen edge (right edge in
+/// the user screenshot, blur 34) — the kernel was sampling
+/// outside the image. Manual extension cannot sample outside:
+/// every padded pixel is a real edge pixel.
 - (UIImage *)customBgBlurredImage:(UIImage *)image radius:(CGFloat)radius {
     if (radius < 0.5 || !image) return image;
-    CIImage *input = [CIImage imageWithCGImage:image.CGImage];
+    CGImageRef cgIn = image.CGImage;
+    if (!cgIn) return image;
+    size_t pw = CGImageGetWidth(cgIn), ph = CGImageGetHeight(cgIn);
+    if (pw == 0 || ph == 0) return image;
+    // Pad beyond the kernel's reach (gaussian wash was visible
+    // ~2 radii in); cropped away again after the blur.
+    CGFloat pad = ceil(radius * 3.0) + 2.0;
+    CGSize paddedSize = CGSizeMake(pw + pad * 2.0, ph + pad * 2.0);
+    UIImage *src = [UIImage imageWithCGImage:cgIn scale:1.0
+                                 orientation:UIImageOrientationUp];
+    CGImageRef left = CGImageCreateWithImageInRect(
+        cgIn, CGRectMake(0, 0, 1, ph));
+    CGImageRef right = CGImageCreateWithImageInRect(
+        cgIn, CGRectMake(pw - 1, 0, 1, ph));
+    CGImageRef top = CGImageCreateWithImageInRect(
+        cgIn, CGRectMake(0, 0, pw, 1));
+    CGImageRef bottom = CGImageCreateWithImageInRect(
+        cgIn, CGRectMake(0, ph - 1, pw, 1));
+    CGImageRef tl = CGImageCreateWithImageInRect(cgIn, CGRectMake(0, 0, 1, 1));
+    CGImageRef tr = CGImageCreateWithImageInRect(
+        cgIn, CGRectMake(pw - 1, 0, 1, 1));
+    CGImageRef bl = CGImageCreateWithImageInRect(
+        cgIn, CGRectMake(0, ph - 1, 1, 1));
+    CGImageRef br = CGImageCreateWithImageInRect(
+        cgIn, CGRectMake(pw - 1, ph - 1, 1, 1));
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1.0;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:paddedSize
+                                               format:format];
+    UIImage *padded = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+        // Edge strips stretched outward, corners from corner
+        // pixels, then the image itself in the middle.
+        if (left) [[UIImage imageWithCGImage:left] drawInRect:
+            CGRectMake(0, pad, pad, ph)];
+        if (right) [[UIImage imageWithCGImage:right] drawInRect:
+            CGRectMake(pad + pw, pad, pad, ph)];
+        if (top) [[UIImage imageWithCGImage:top] drawInRect:
+            CGRectMake(pad, 0, pw, pad)];
+        if (bottom) [[UIImage imageWithCGImage:bottom] drawInRect:
+            CGRectMake(pad, pad + ph, pw, pad)];
+        if (tl) [[UIImage imageWithCGImage:tl] drawInRect:
+            CGRectMake(0, 0, pad, pad)];
+        if (tr) [[UIImage imageWithCGImage:tr] drawInRect:
+            CGRectMake(pad + pw, 0, pad, pad)];
+        if (bl) [[UIImage imageWithCGImage:bl] drawInRect:
+            CGRectMake(0, pad + ph, pad, pad)];
+        if (br) [[UIImage imageWithCGImage:br] drawInRect:
+            CGRectMake(pad + pw, pad + ph, pad, pad)];
+        [src drawInRect:CGRectMake(pad, pad, pw, ph)];
+    }];
+    if (left) CGImageRelease(left);
+    if (right) CGImageRelease(right);
+    if (top) CGImageRelease(top);
+    if (bottom) CGImageRelease(bottom);
+    if (tl) CGImageRelease(tl);
+    if (tr) CGImageRelease(tr);
+    if (bl) CGImageRelease(bl);
+    if (br) CGImageRelease(br);
+    CIImage *input = [CIImage imageWithCGImage:padded.CGImage];
     if (!input) return image;
-    // v2.6 test2: clamp edges before blurring. Without this the
-    // kernel samples transparent outside the image and all four
-    // borders wash white (user screenshot, blur 38). CIAffineClamp
-    // extends edge pixels infinitely; cropping back to the
-    // original extent afterwards keeps size and edge colour.
-    CIFilter *clamp = [CIFilter filterWithName:@"CIAffineClamp"];
-    [clamp setValue:input forKey:kCIInputImageKey];
-    [clamp setValue:[NSValue valueWithCGAffineTransform:CGAffineTransformIdentity]
-             forKey:@"inputTransform"];
-    CIImage *clamped = clamp.outputImage ?: input;
     CIFilter *filter = [CIFilter filterWithName:@"CIGaussianBlur"];
-    [filter setValue:clamped forKey:kCIInputImageKey];
+    [filter setValue:input forKey:kCIInputImageKey];
     [filter setValue:@(radius) forKey:kCIInputRadiusKey];
     CIImage *output = filter.outputImage;
     if (!output) return image;
-    // Clamp to the original extent so blurred edges do not fade
-    // to transparent at the screen borders.
-    output = [output imageByCroppingToRect:input.extent];
+    // Crop back to the exact original pixel size (pad is
+    // symmetric, so the centre rect is the original image).
+    CGRect crop = CGRectMake(pad, pad, pw, ph);
+    output = [output imageByCroppingToRect:crop];
     static CIContext *context = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         context = [CIContext contextWithOptions:nil];
     });
-    CGImageRef cg = [context createCGImage:output fromRect:input.extent];
+    CGImageRef cg = [context createCGImage:output fromRect:crop];
     if (!cg) return image;
     UIImage *result = [UIImage imageWithCGImage:cg scale:1.0
                                      orientation:image.imageOrientation];
@@ -5194,21 +5290,29 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 /// Frame the background image view from the saved transform:
 /// displayed size = aspect-fill size x scale, centred on the
-/// saved centre point, clamped so no blank edge can show.
+/// saved centre point. v2.6 test3: fill and centre clamp are
+/// computed against the window expanded by kCustomBgOverscan
+/// on every side, so the image always extends past all four
+/// screen edges — no scale/position/blur can leave a white
+/// band or system base showing. Saved scale/centre keep their
+/// meaning (centre fraction unchanged; fill grows by the
+/// overscan only, ~1-2%), so existing settings do not shift.
 - (void)layoutCustomBgImageViewInWindow:(UIWindow *)window image:(UIImage *)image {
     CGSize win = window.bounds.size;
     CGSize img = image.size;
     if (win.width <= 0 || img.width <= 0 || img.height <= 0) return;
-    CGFloat fill = MAX(win.width / img.width, win.height / img.height);
+    CGFloat coverW = win.width + kCustomBgOverscan * 2.0;
+    CGFloat coverH = win.height + kCustomBgOverscan * 2.0;
+    CGFloat fill = MAX(coverW / img.width, coverH / img.height);
     CGFloat dispW = img.width * fill * MAX(self.customBgScale, 1.0);
     CGFloat dispH = img.height * fill * MAX(self.customBgScale, 1.0);
     CGFloat cx = self.customBgCenterX, cy = self.customBgCenterY;
-    if (dispW > win.width) {
-        CGFloat half = (win.width / 2.0) / dispW;
+    if (dispW > coverW) {
+        CGFloat half = (coverW / 2.0) / dispW;
         cx = MIN(MAX(cx, half), 1.0 - half);
     } else { cx = 0.5; }
-    if (dispH > win.height) {
-        CGFloat half = (win.height / 2.0) / dispH;
+    if (dispH > coverH) {
+        CGFloat half = (coverH / 2.0) / dispH;
         cy = MIN(MAX(cy, half), 1.0 - half);
     } else { cy = 0.5; }
     self.customBgImageView.frame = CGRectMake(
@@ -5570,11 +5674,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         ? self.tabBarController.selectedIndex : -1;
     UIViewController *top = window.rootViewController;
     while (top.presentedViewController) top = top.presentedViewController;
-    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f opacity=%d%% blur=%d",
+    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d",
         reason ?: @"-", CodaShortClassName([top class]), (long)tab,
         trait.userInterfaceStyle == UIUserInterfaceStyleDark ? @"dark" : @"light",
         (long)cleared, (long)visited, (long)suspect,
         image.size.width, image.size.height,
+        self.customBgImageView.frame.origin.x,
+        self.customBgImageView.frame.origin.y,
+        self.customBgImageView.frame.size.width,
+        self.customBgImageView.frame.size.height,
+        winSize.width, winSize.height,
         (int)lround(self.customBgOpacity * 100.0),
         (int)lround(self.customBgBlurRadius)];
     if (suspectDetail.count > 0) {
