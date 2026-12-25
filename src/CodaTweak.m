@@ -3355,7 +3355,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"只在竖屏生效，横屏完全恢复原样。没选图片时打开开关也不会黑屏，会先用系统底色。文字颜色跟随 Coda 设置里的深浅设置，自行调整。";
+        return @"只在竖屏生效，横屏完全恢复原样。没选图片时打开开关也不会黑屏，会先用系统底色。\n文字颜色跟随 Coda 设置里的深浅设置，自行调整。";
     }
     return @"点下面回到主页，浮动面板里拖透明度和模糊，主页背景实时变化。";
 }
