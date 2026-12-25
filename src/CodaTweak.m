@@ -2260,6 +2260,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) CFAbsoluteTime customBgLastApplyTime;
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
 @property (nonatomic, assign) BOOL customBgBlurRegenScheduled;
+@property (nonatomic, strong) UIVisualEffectView *customBgPanel;
 @property (nonatomic, copy) NSString *cachedSongTitle;
 @property (nonatomic, copy) NSString *cachedSongArtist;
 @property (nonatomic, copy) NSString *cachedSongAlbum;
@@ -2805,6 +2806,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy;
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason;
+- (void)beginCustomBgHomeAdjust;
+- (void)presentCustomBgSettingsModally;
 - (BOOL)focusExploreSearchField:(NSString *)source;
 - (void)scheduleAutoPlayForEntry:(NSString *)reason;
 - (void)handlePlayPauseTapWithSource:(NSString *)source;
@@ -3270,19 +3273,19 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 5 : 2;
+    return section == 0 ? 5 : 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         return @"只在竖屏生效，横屏完全恢复原样。浅色和深色共用同一张图片，换掉页面那层白底/黑底。没选图片时打开开关也不会黑屏，会先用系统底色。";
     }
-    return @"透明度调低时图片变淡，底下衬系统白底/黑底。模糊是预先处理好的图片，不影响滚动流畅度。";
+    return @"点下面回到主页，浮动面板里拖透明度和模糊，主页背景实时变化。";
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 1) return 190; // preview
-    if (indexPath.section == 1) return 76; // label + slider
+    if (indexPath.section == 1) return 56;
     return 56;
 }
 
@@ -3393,58 +3396,23 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         cell.textLabel.textColor = [UIColor systemRedColor];
         return cell;
     }
-    // Section 1: opacity / blur sliders with live value labels.
-    BOOL isOpacity = (indexPath.row == 0);
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    UILabel *title = [[UILabel alloc] init];
-    title.tag = 9110;
-    title.text = isOpacity ? @"透明度" : @"高斯模糊";
-    title.font = [UIFont systemFontOfSize:17];
-    title.textColor = [UIColor labelColor];
-    title.translatesAutoresizingMaskIntoConstraints = NO;
-    [cell.contentView addSubview:title];
-    UILabel *value = [[UILabel alloc] init];
-    value.tag = isOpacity ? 9111 : 9112;
-    value.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightRegular];
-    value.textColor = [UIColor secondaryLabelColor];
-    value.textAlignment = NSTextAlignmentRight;
-    value.text = isOpacity
-        ? [NSString stringWithFormat:@"%d%%", (int)lround(manager.customBgOpacity * 100.0)]
-        : [NSString stringWithFormat:@"%d", (int)lround(manager.customBgBlurRadius)];
-    value.translatesAutoresizingMaskIntoConstraints = NO;
-    [cell.contentView addSubview:value];
-    UISlider *slider = [[UISlider alloc] init];
-    slider.tag = isOpacity ? 9113 : 9114;
-    slider.minimumValue = isOpacity ? 0.0f : 0.0f;
-    slider.maximumValue = isOpacity ? 1.0f : 40.0f;
-    slider.value = isOpacity ? (float)manager.customBgOpacity
-                             : (float)manager.customBgBlurRadius;
-    slider.continuous = YES;
-    [slider addTarget:self
-               action:isOpacity ? @selector(customBgOpacityChanged:)
-                                : @selector(customBgBlurChanged:)
-     forControlEvents:UIControlEventValueChanged];
-    [slider addTarget:self
-               action:isOpacity ? @selector(customBgOpacityEnded:)
-                                : @selector(customBgBlurEnded:)
-     forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
-                      UIControlEventTouchCancel];
-    slider.translatesAutoresizingMaskIntoConstraints = NO;
-    [cell.contentView addSubview:slider];
-    [NSLayoutConstraint activateConstraints:@[
-        [title.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
-        [title.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
-        [value.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
-        [value.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
-        [slider.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
-        [slider.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
-        [slider.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:6],
-    ]];
+    // Section 1: one entry row — opacity/blur are adjusted on
+    // the home page with a floating panel (what you see is
+    // what you get), not blindly inside settings.
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.textLabel.text = @"调整透明度与模糊";
+    cell.textLabel.textAlignment = NSTextAlignmentCenter;
+    cell.textLabel.textColor = [manager customBgHasImage]
+        ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 1 && indexPath.row == 0) {
+        [[CodaTweakManager sharedManager] beginCustomBgHomeAdjust];
+        return;
+    }
     if (indexPath.section == 0 && indexPath.row == 2) {
         PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
         config.selectionLimit = 1;
@@ -3505,43 +3473,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)customBgSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setCustomBgEnabled:sender.isOn];
-}
-
-- (UILabel *)valueLabelWithTag:(NSInteger)tag {
-    for (UITableViewCell *cell in self.tableView.visibleCells) {
-        UIView *found = [cell.contentView viewWithTag:tag];
-        if ([found isKindOfClass:[UILabel class]]) return (UILabel *)found;
-    }
-    return nil;
-}
-
-- (void)customBgOpacityChanged:(UISlider *)sender {
-    [self valueLabelWithTag:9111].text =
-        [NSString stringWithFormat:@"%d%%", (int)lround(sender.value * 100.0f)];
-    // Live alpha only — no tree scan while dragging.
-    [[CodaTweakManager sharedManager] setCustomBgOpacity:sender.value persist:NO];
-}
-
-- (void)customBgOpacityEnded:(UISlider *)sender {
-    [[CodaTweakManager sharedManager] setCustomBgOpacity:sender.value persist:YES];
-}
-
-- (void)customBgBlurChanged:(UISlider *)sender {
-    [self valueLabelWithTag:9112].text =
-        [NSString stringWithFormat:@"%d", (int)lround(sender.value)];
-    // Debounced inside the manager; regeneration runs off-main.
-    [[CodaTweakManager sharedManager] setCustomBgBlurRadius:sender.value persist:NO];
-}
-
-- (void)customBgBlurEnded:(UISlider *)sender {
-    [[CodaTweakManager sharedManager] setCustomBgBlurRadius:sender.value persist:YES];
-    // Refresh the preview with the processed image once settled.
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf) [strongSelf.tableView reloadData];
-    });
 }
 
 @end
@@ -5380,6 +5311,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self.customBgClearedViews removeAllObjects];
     }
     [self.customBgImageView removeFromSuperview];
+    if ([reason hasPrefix:@"landscape"]) {
+        [self.customBgPanel removeFromSuperview];
+        self.customBgPanel = nil;
+    }
     if (self.customBgWindow) {
         self.customBgWindow.backgroundColor =
             self.customBgWindowOriginalColor;
@@ -5552,6 +5487,196 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (int)lround(self.customBgBlurRadius)];
 }
 
+
+
+/// Re-open plugin settings straight at the 自定义背景 page
+/// (the floating panel's 完成 button returns here).
+- (void)presentCustomBgSettingsModally {
+    CodaPluginSettingsViewController *vc =
+        [[CodaPluginSettingsViewController alloc] init];
+    vc.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:vc
+                                                      action:@selector(dismissSettingsPage)];
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:vc];
+    CodaCustomBgViewController *customBg =
+        [[CodaCustomBgViewController alloc] init];
+    [nav pushViewController:customBg animated:NO];
+    UIViewController *top = [self topViewController];
+    if (top) [top presentViewController:nav animated:YES completion:nil];
+}
+
+/// Opacity/blur are adjusted on the home page itself: go to
+/// 推荐， float a small translucent panel near the bottom, and
+/// drag against the real background. Values save live; 完成
+/// closes the panel and returns to settings.
+- (void)beginCustomBgHomeAdjust {
+    if (![self customBgHasImage]) {
+        [self diagLog:@"FG custom-bg panel skipped why=no-image"];
+        return;
+    }
+    if (!self.customBgEnabled) [self setCustomBgEnabled:YES];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UIWindow *window = [strongSelf hostWindow] ?: [strongSelf keyWindow];
+        UIViewController *root = window.rootViewController;
+        if (root.presentedViewController) {
+            [root dismissViewControllerAnimated:NO completion:nil];
+        }
+        UITabBarController *tabs = strongSelf.tabBarController;
+        if (tabs) {
+            for (UIViewController *child in tabs.viewControllers) {
+                if ([child isKindOfClass:[UINavigationController class]]) {
+                    [(UINavigationController *)child
+                        popToRootViewControllerAnimated:NO];
+                }
+            }
+            tabs.selectedIndex = 0; // 推荐 home
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [strongSelf showCustomBgAdjustPanel];
+        });
+    });
+}
+
+- (void)showCustomBgAdjustPanel {
+    if (![self isPortraitInterface]) return;
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    if (!window) return;
+    [self.customBgPanel removeFromSuperview];
+    [self scheduleCustomBackgroundApply:@"panel" force:YES];
+
+    UIVisualEffectView *panel = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemThinMaterial]];
+    panel.layer.cornerRadius = 20;
+    panel.layer.masksToBounds = YES;
+    panel.layer.shadowColor = [UIColor blackColor].CGColor;
+    panel.layer.shadowOpacity = 0.18;
+    panel.layer.shadowRadius = 12;
+    panel.layer.shadowOffset = CGSizeMake(0, 4);
+    panel.translatesAutoresizingMaskIntoConstraints = NO;
+    [window addSubview:panel];
+    self.customBgPanel = panel;
+
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"自定义背景";
+    title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    title.textColor = [UIColor labelColor];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [panel.contentView addSubview:title];
+    UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
+    [done setTitle:@"完成" forState:UIControlStateNormal];
+    done.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [done addTarget:self action:@selector(customBgPanelDone)
+   forControlEvents:UIControlEventTouchUpInside];
+    done.translatesAutoresizingMaskIntoConstraints = NO;
+    [panel.contentView addSubview:done];
+
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
+        [panel.leadingAnchor constraintEqualToAnchor:window.leadingAnchor constant:16],
+        [panel.trailingAnchor constraintEqualToAnchor:window.trailingAnchor constant:-16],
+        [panel.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-96],
+        [title.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
+        [title.topAnchor constraintEqualToAnchor:panel.contentView.topAnchor constant:14],
+        [done.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
+        [done.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+    ]];
+    UIView *anchor = title;
+    NSArray<NSString *> *names = @[@"透明度", @"高斯模糊"];
+    for (NSInteger i = 0; i < 2; i++) {
+        BOOL isOpacity = (i == 0);
+        UILabel *name = [[UILabel alloc] init];
+        name.text = names[i];
+        name.font = [UIFont systemFontOfSize:15];
+        name.textColor = [UIColor labelColor];
+        name.translatesAutoresizingMaskIntoConstraints = NO;
+        [panel.contentView addSubview:name];
+        UILabel *value = [[UILabel alloc] init];
+        value.tag = isOpacity ? 9211 : 9212;
+        value.font = [UIFont monospacedDigitSystemFontOfSize:14
+                                                      weight:UIFontWeightRegular];
+        value.textColor = [UIColor secondaryLabelColor];
+        value.textAlignment = NSTextAlignmentRight;
+        value.text = isOpacity
+            ? [NSString stringWithFormat:@"%d%%", (int)lround(self.customBgOpacity * 100.0)]
+            : [NSString stringWithFormat:@"%d", (int)lround(self.customBgBlurRadius)];
+        value.translatesAutoresizingMaskIntoConstraints = NO;
+        [panel.contentView addSubview:value];
+        UISlider *slider = [[UISlider alloc] init];
+        slider.minimumValue = 0.0f;
+        slider.maximumValue = isOpacity ? 1.0f : 40.0f;
+        slider.value = isOpacity ? (float)self.customBgOpacity
+                                 : (float)self.customBgBlurRadius;
+        slider.continuous = YES;
+        [slider addTarget:self
+                   action:isOpacity ? @selector(customBgPanelOpacityChanged:)
+                                    : @selector(customBgPanelBlurChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        [slider addTarget:self
+                   action:isOpacity ? @selector(customBgPanelOpacityEnded:)
+                                    : @selector(customBgPanelBlurEnded:)
+         forControlEvents:UIControlEventTouchUpInside |
+                          UIControlEventTouchUpOutside |
+                          UIControlEventTouchCancel];
+        slider.translatesAutoresizingMaskIntoConstraints = NO;
+        [panel.contentView addSubview:slider];
+        [constraints addObjectsFromArray:@[
+            [name.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
+            [name.topAnchor constraintEqualToAnchor:anchor.bottomAnchor constant:14],
+            [value.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
+            [value.centerYAnchor constraintEqualToAnchor:name.centerYAnchor],
+            [slider.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
+            [slider.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
+            [slider.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:4],
+        ]];
+        anchor = slider;
+    }
+    [constraints addObject:
+        [panel.bottomAnchor constraintEqualToAnchor:anchor.bottomAnchor constant:16]];
+    [NSLayoutConstraint activateConstraints:constraints];
+    [self diagLog:@"FG custom-bg panel shown opacity=%d%% blur=%d",
+        (int)lround(self.customBgOpacity * 100.0),
+        (int)lround(self.customBgBlurRadius)];
+}
+
+- (UILabel *)customBgPanelValueLabel:(NSInteger)tag {
+    UIView *found = [self.customBgPanel.contentView viewWithTag:tag];
+    return [found isKindOfClass:[UILabel class]] ? (UILabel *)found : nil;
+}
+
+- (void)customBgPanelOpacityChanged:(UISlider *)sender {
+    [self customBgPanelValueLabel:9211].text =
+        [NSString stringWithFormat:@"%d%%", (int)lround(sender.value * 100.0f)];
+    [self setCustomBgOpacity:sender.value persist:NO];
+}
+
+- (void)customBgPanelOpacityEnded:(UISlider *)sender {
+    [self setCustomBgOpacity:sender.value persist:YES];
+}
+
+- (void)customBgPanelBlurChanged:(UISlider *)sender {
+    [self customBgPanelValueLabel:9212].text =
+        [NSString stringWithFormat:@"%d", (int)lround(sender.value)];
+    [self setCustomBgBlurRadius:sender.value persist:NO];
+}
+
+- (void)customBgPanelBlurEnded:(UISlider *)sender {
+    [self setCustomBgBlurRadius:sender.value persist:YES];
+}
+
+- (void)customBgPanelDone {
+    [self.customBgPanel removeFromSuperview];
+    self.customBgPanel = nil;
+    [self diagLog:@"FG custom-bg panel done opacity=%d%% blur=%d",
+        (int)lround(self.customBgOpacity * 100.0),
+        (int)lround(self.customBgBlurRadius)];
+    [self presentCustomBgSettingsModally];
+}
 
 /// v1.35 test: focus the Explore page search input. SwiftUI
 /// search fields surface as a UISearchBar or a UITextField
