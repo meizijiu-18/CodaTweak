@@ -970,6 +970,13 @@ static NSString * const kCustomBgBlurDefaultsKey = @"CodaTweakCustomBgBlurRadius
 static NSString * const kCustomBgScaleDefaultsKey = @"CodaTweakCustomBgScale";
 static NSString * const kCustomBgCenterXDefaultsKey = @"CodaTweakCustomBgCenterX";
 static NSString * const kCustomBgCenterYDefaultsKey = @"CodaTweakCustomBgCenterY";
+/// v2.6 test2: when YES, +[UIColor systemBackgroundColor]
+/// returns clear so SwiftUI pages whose base is
+/// .background(Color(uiColor: .systemBackground)) (推荐
+/// AggregateHomeView, 音乐库 content) let the image through.
+/// Plain flag read by the UIColor swizzle — no manager access
+/// from a colour getter. Set only while enabled+portrait+image.
+static BOOL CodaCustomBgClearSystemBase = NO;
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -3256,6 +3263,9 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // v2.6 test2: settings pages stay opaque (user direction).
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     [self.tableView registerClass:[UITableViewCell class]
            forCellReuseIdentifier:@"CodaCustomBgCell"];
     self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
@@ -3267,6 +3277,14 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // v2.6 test2: opaque settings, nav bar included.
+    UINavigationBarAppearance *app = [[UINavigationBarAppearance alloc] init];
+    [app configureWithOpaqueBackground];
+    app.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationController.navigationBar.standardAppearance = app;
+    self.navigationController.navigationBar.scrollEdgeAppearance = app;
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     [self.tableView reloadData];
 }
 
@@ -3510,6 +3528,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // v2.6 test2: settings pages stay opaque (user direction).
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaStyleCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagClearCell"];
@@ -5061,8 +5082,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (radius < 0.5 || !image) return image;
     CIImage *input = [CIImage imageWithCGImage:image.CGImage];
     if (!input) return image;
+    // v2.6 test2: clamp edges before blurring. Without this the
+    // kernel samples transparent outside the image and all four
+    // borders wash white (user screenshot, blur 38). CIAffineClamp
+    // extends edge pixels infinitely; cropping back to the
+    // original extent afterwards keeps size and edge colour.
+    CIFilter *clamp = [CIFilter filterWithName:@"CIAffineClamp"];
+    [clamp setValue:input forKey:kCIInputImageKey];
+    [clamp setValue:[NSValue valueWithCGAffineTransform:CGAffineTransformIdentity]
+             forKey:@"inputTransform"];
+    CIImage *clamped = clamp.outputImage ?: input;
     CIFilter *filter = [CIFilter filterWithName:@"CIGaussianBlur"];
-    [filter setValue:input forKey:kCIInputImageKey];
+    [filter setValue:clamped forKey:kCIInputImageKey];
     [filter setValue:@(radius) forKey:kCIInputRadiusKey];
     CIImage *output = filter.outputImage;
     if (!output) return image;
@@ -5213,8 +5244,23 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         enabled ? @"on" : @"off", (int)[self customBgHasImage],
         (int)lround(self.customBgOpacity * 100.0),
         (int)lround(self.customBgBlurRadius)];
+    if (suspectDetail.count > 0) {
+        [self diagLog:@"FG custom-bg suspect %@",
+            [suspectDetail componentsJoinedByString:@" | "]];
+    }
     if (enabled) {
         [self scheduleCustomBackgroundApply:@"switch-on" force:YES];
+        // SwiftUI page bases pick up the clear systemBackground
+        // on their next render; one settled re-apply catches
+        // pages that rendered before the flag flipped.
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf && strongSelf.customBgEnabled) {
+                [strongSelf scheduleCustomBackgroundApply:@"switch-on-settled" force:YES];
+            }
+        });
     } else {
         [self restoreCustomBackgroundWithReason:@"switch-off"];
     }
@@ -5296,6 +5342,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// the image, and put the window colour back. Idempotent and
 /// quiet when nothing is applied (landscape calls it often).
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason {
+    CodaCustomBgClearSystemBase = NO;
     BOOL hadImage = self.customBgImageView.superview != nil;
     NSUInteger restored = 0;
     if (self.customBgClearedViews) {
@@ -5397,7 +5444,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.customBgWindow = window;
         self.customBgWindowOriginalColor = window.backgroundColor;
     }
-    window.backgroundColor = [UIColor systemBackgroundColor];
+    // From here +systemBackgroundColor returns clear (SwiftUI
+    // page bases); the window itself keeps an explicit opaque
+    // white/black base under the image for the opacity tint.
+    CodaCustomBgClearSystemBase = YES;
+    window.backgroundColor =
+        window.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor blackColor] : [UIColor whiteColor];
     self.customBgImageView.image = image;
     self.customBgImageView.alpha = self.customBgOpacity;
     [self layoutCustomBgImageViewInWindow:window image:image];
@@ -5414,6 +5467,35 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UITraitCollection *trait = window.traitCollection;
     CGSize winSize = window.bounds.size;
     NSInteger visited = 0, cleared = 0, suspect = 0;
+    // v2.6 test2: presented pages (plugin settings, Coda settings,
+    // sheets) stay opaque — never clear inside a presented
+    // subtree, and restore anything an earlier apply cleared
+    // there. Main tab pages are not presented, so they still
+    // clear. Exiting settings re-applies and the image is back.
+    NSMutableArray<UIView *> *presentedRoots = [NSMutableArray array];
+    for (UIViewController *vc = window.rootViewController.presentedViewController;
+         vc; vc = vc.presentedViewController) {
+        if (vc.view) [presentedRoots addObject:vc.view];
+    }
+    if (presentedRoots.count > 0 && self.customBgClearedViews) {
+        for (UIView *view in [self.customBgClearedViews keyEnumerator].allObjects) {
+            BOOL inPresented = NO;
+            for (UIView *root in presentedRoots) {
+                if (view == root || [view isDescendantOfView:root]) {
+                    inPresented = YES; break;
+                }
+            }
+            if (!inPresented) continue;
+            NSDictionary *original = [self.customBgClearedViews objectForKey:view];
+            id bg = original[@"bg"];
+            id layerBg = original[@"layer"];
+            view.backgroundColor = (bg == [NSNull null]) ? nil : bg;
+            view.layer.backgroundColor =
+                (layerBg == [NSNull null]) ? NULL : [layerBg CGColor];
+            [self.customBgClearedViews removeObjectForKey:view];
+        }
+    }
+    NSMutableArray<NSString *> *suspectDetail = [NSMutableArray array];
     // Iterative walk with a hard cap; page-sized layers only.
     NSMutableArray<UIView *> *stack =
         [NSMutableArray arrayWithArray:window.subviews];
@@ -5421,6 +5503,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
         if (view == self.customBgImageView) continue;
+        if ([presentedRoots containsObject:view]) continue;
         visited++;
         NSString *cls = NSStringFromClass([view class]);
         // Never touch: plugin hosts, tab/nav/tool bars, alerts,
@@ -5441,9 +5524,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             continue;
         }
         CGRect frame = view.frame;
-        BOOL pageSized = frame.size.width >= winSize.width * 0.7 &&
-                         frame.size.height >= winSize.height * 0.5;
-        BOOL isScroll = [view isKindOfClass:[UIScrollView class]];
+        // v2.6 test2: wider net. 音乐库 middle content and 推荐
+        // scroll area start below the title, so the old
+        // height>=50% gate missed them; any near-full-width
+        // layer at least 80pt tall, and any full-width scroll
+        // view, is a page-base candidate. Cells/controls/labels
+        // are still excluded above.
+        BOOL pageSized = frame.size.width >= winSize.width * 0.85 &&
+                         frame.size.height >= 80;
+        BOOL isScroll = [view isKindOfClass:[UIScrollView class]] &&
+                        frame.size.width >= winSize.width * 0.85;
         BOOL isRoot = (view == window.rootViewController.view) ||
                       (view.superview == window);
         if (pageSized || isScroll || isRoot) {
@@ -5468,6 +5558,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 // UIKit; counted so the log shows which page
                 // likely still covers the image.
                 suspect++;
+                if (suspectDetail.count < 5) {
+                    [suspectDetail addObject:[NSString stringWithFormat:
+                        @"%@ %.0fx%.0f@%.0f,%.0f", cls,
+                        frame.size.width, frame.size.height,
+                        frame.origin.x, frame.origin.y]];
+                }
             }
         }
         for (UIView *sub in view.subviews) {
@@ -16492,6 +16588,36 @@ static void CodaInstallNowPlayingInfoSwizzle(void) {
 }
 
 
+/// v2.6 test2: SwiftUI page bases drawn as
+/// .background(Color(uiColor: .systemBackground)) never appear
+/// as a UIKit backgroundColor to clear — the white is painted
+/// inside the SwiftUI drawing layer （推荐 whole page, 音乐库
+/// middle). Returning clear for systemBackground while the
+/// custom background is active makes those bases transparent
+/// on their next render; grouped/secondary colours (settings
+/// cards, list rows) are untouched, and presented settings
+/// keep their explicit grouped background.
+@interface UIColor (CodaTweakCustomBg)
++ (UIColor *)codaTweak_systemBackgroundColor;
+@end
+
+@implementation UIColor (CodaTweakCustomBg)
++ (UIColor *)codaTweak_systemBackgroundColor {
+    if (CodaCustomBgClearSystemBase) return [UIColor clearColor];
+    return [self codaTweak_systemBackgroundColor];
+}
+@end
+
+static void CodaInstallCustomBgColorSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UIColor class];
+        Method orig = class_getClassMethod(cls, @selector(systemBackgroundColor));
+        Method repl = class_getClassMethod(cls, @selector(codaTweak_systemBackgroundColor));
+        if (orig && repl) method_exchangeImplementations(orig, repl);
+    });
+}
+
 #pragma mark - Constructor (entry point)
 
 __attribute__((constructor)) static void CodaTweakInit(void) {
@@ -16565,6 +16691,7 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             CodaInstallPresentViewControllerSwizzle();
             CodaInstallSelectedIndexSwizzle();
             CodaInstallTraitChangeSwizzle();
+            CodaInstallCustomBgColorSwizzle();
             // TRACE BUILD: start the trace now if the diagnostic
             // log was already ON (it persists across launches);
             // otherwise traceStart runs when the switch is flipped.
