@@ -5244,10 +5244,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         enabled ? @"on" : @"off", (int)[self customBgHasImage],
         (int)lround(self.customBgOpacity * 100.0),
         (int)lround(self.customBgBlurRadius)];
-    if (suspectDetail.count > 0) {
-        [self diagLog:@"FG custom-bg suspect %@",
-            [suspectDetail componentsJoinedByString:@" | "]];
-    }
     if (enabled) {
         [self scheduleCustomBackgroundApply:@"switch-on" force:YES];
         // SwiftUI page bases pick up the clear systemBackground
@@ -5581,6 +5577,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         image.size.width, image.size.height,
         (int)lround(self.customBgOpacity * 100.0),
         (int)lround(self.customBgBlurRadius)];
+    if (suspectDetail.count > 0) {
+        [self diagLog:@"FG custom-bg suspect %@",
+            [suspectDetail componentsJoinedByString:@" | "]];
+    }
 }
 
 
