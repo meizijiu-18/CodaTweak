@@ -2282,6 +2282,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) CFAbsoluteTime customBgLastApplyTime;
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
 @property (nonatomic, assign) BOOL customBgBlurRegenScheduled;
+@property (nonatomic, assign) CFAbsoluteTime customBgLaunchT0;
+@property (nonatomic, assign) BOOL customBgFirstApplyLogged;
 @property (nonatomic, strong) UIVisualEffectView *customBgPanel;
 @property (nonatomic, copy) NSString *cachedSongTitle;
 @property (nonatomic, copy) NSString *cachedSongArtist;
@@ -2827,6 +2829,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (UIImage *)customBgStoredImage;
 - (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy;
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
+- (void)prepareCustomBgForLaunch;
+- (void)customBgEarlyApply:(NSNotification *)note;
 - (void)customBgPresentedWillAppear:(BOOL)presented;
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason;
 - (void)beginCustomBgHomeAdjust;
@@ -5578,6 +5582,84 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
+
+/// v2.6 test4: cold-start first frame. User video 2026-12-26:
+/// launch shows one frame (in fact several) of the stock
+/// white base, then the custom image cuts in. Cause, from the
+/// code: CodaCustomBgClearSystemBase only flipped inside
+/// applyCustomBackground, which only ran via installIfNeeded
+/// after the tab bar controller was found (DidBecomeActive /
+/// window-visible / 1s retry) — SwiftUI's first frames had
+/// already painted .systemBackground opaque, and the image
+/// layer did not exist yet. Fix: in the constructor (dyld
+/// load, before UIApplicationMain renders anything) install
+/// the colour swizzle, flip the clear-base flag, decide the
+/// text colour and preload the processed image synchronously,
+/// so SwiftUI's very first render is already transparent over
+/// an image that is ready to insert the moment a window
+/// exists (customBgEarlyApply on window-visible, not gated on
+/// the tab bar controller). Preload cost is one decode +
+/// downscale + blur of the already-compressed stored image
+/// (max 1200px); the launch-prepare log line carries the
+/// measured ms so the cost is visible, not guessed.
+- (void)prepareCustomBgForLaunch {
+    self.customBgLaunchT0 = CFAbsoluteTimeGetCurrent();
+    if (!self.customBgEnabled || ![self customBgHasImage]) {
+        [self diagLog:@"FG custom-bg launch-prepare skipped enabled=%d hasImage=%d",
+            (int)self.customBgEnabled, (int)[self customBgHasImage]];
+        return;
+    }
+    UIInterfaceOrientation sb =
+        [UIApplication sharedApplication].statusBarOrientation;
+    if (sb == UIInterfaceOrientationLandscapeLeft ||
+        sb == UIInterfaceOrientationLandscapeRight) {
+        [self diagLog:@"FG custom-bg launch-prepare skipped why=landscape"];
+        return;
+    }
+    CodaCustomBgClearSystemBase = YES;
+    UIImage *image = [self customBgProcessedImage];
+    if (!image) {
+        CodaCustomBgClearSystemBase = NO;
+        [self diagLog:@"FG custom-bg launch-prepare fallback why=corrupt"];
+        return;
+    }
+    CGFloat lum = [self customBgAverageLuminanceOfImage:image];
+    BOOL dark = [UITraitCollection currentTraitCollection]
+        .userInterfaceStyle == UIUserInterfaceStyleDark;
+    CGFloat eff = self.customBgOpacity * lum +
+                  (1.0 - self.customBgOpacity) * (dark ? 0.0 : 1.0);
+    CodaCustomBgTextOnDark = eff < 0.45;
+    CodaCustomBgTextColorActive = YES;
+    [self diagLog:@"FG custom-bg launch-prepare ok preloadMs=%.1f img=%.0fx%.0f blur=%d opacity=%d%% text=%@ lum=%.2f",
+        (CFAbsoluteTimeGetCurrent() - self.customBgLaunchT0) * 1000.0,
+        image.size.width, image.size.height,
+        (int)lround(self.customBgBlurRadius),
+        (int)lround(self.customBgOpacity * 100.0),
+        CodaCustomBgTextOnDark ? @"white" : @"black", lum];
+}
+
+/// Window-visible / did-become-active, registered before the
+/// installIfNeeded observers so the image layer goes in at
+/// the first moment a window exists — no tab-bar-controller
+/// gate, no throttle. Later applies (install, page-appear)
+/// still walk and clear the page layers as before.
+- (void)customBgEarlyApply:(NSNotification *)note {
+    if (!self.customBgEnabled || ![self customBgHasImage]) return;
+    // Launch only: once the image is in and the first apply
+    // has run, the normal triggers (install / page-appear /
+    // foreground) own re-applies — no extra tree walks on
+    // every activation or alert-window appearance.
+    if (self.customBgFirstApplyLogged &&
+        self.customBgImageView.superview) return;
+    if (![self isPortraitInterface]) {
+        [self restoreCustomBackgroundWithReason:@"landscape"];
+        return;
+    }
+    [self applyCustomBackgroundWithReason:
+        [note.name isEqualToString:UIWindowDidBecomeVisibleNotification]
+            ? @"window-visible" : @"did-become-active"];
+}
+
 /// Throttled entry point. Triggers: switch/image change (force),
 /// page appear, tab switch, trait change, foreground return,
 /// rotation back to portrait. Never called from scrolling or
@@ -5803,6 +5885,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (suspectDetail.count > 0) {
         [self diagLog:@"FG custom-bg suspect %@",
             [suspectDetail componentsJoinedByString:@" | "]];
+    }
+    if (!self.customBgFirstApplyLogged && self.customBgLaunchT0 > 0) {
+        self.customBgFirstApplyLogged = YES;
+        [self diagLog:@"FG custom-bg first-apply reason=%@ launchMs=%.1f",
+            reason ?: @"-",
+            (CFAbsoluteTimeGetCurrent() - self.customBgLaunchT0) * 1000.0];
     }
 }
 
@@ -16926,6 +17014,13 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // playback still works) in builds other than build 15.
         if (![manager checkTargetApp]) return;
         manager.enabled = YES;
+        // v2.6 test4: custom background must be armed before
+        // the first frame renders — colour swizzle + clear-base
+        // flag + image preload here in the constructor, not in
+        // the main-queue block below (user video 2026-12-26:
+        // stock white base flashed before the custom image).
+        CodaInstallCustomBgColorSwizzle();
+        [manager prepareCustomBgForLaunch];
         // v1.33 test (lyrics toggle): hook Now Playing writes
         // now, synchronously at load, so the first track-start
         // write is seen and cached.
@@ -16943,6 +17038,17 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         if (lastAcc) [manager diagLogBreadcrumb:@"CRUMB last accessory: %@", lastAcc];
 
         NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        // v2.6 test4: earliest window moment, registered before
+        // installIfNeeded so the image layer is inserted before
+        // the tab-bar-gated install path runs.
+        [center addObserver:manager
+                   selector:@selector(customBgEarlyApply:)
+                       name:UIWindowDidBecomeVisibleNotification
+                     object:nil];
+        [center addObserver:manager
+                   selector:@selector(customBgEarlyApply:)
+                       name:UIApplicationDidBecomeActiveNotification
+                     object:nil];
         // Install (or re-install) once the app is up and the window exists.
         [center addObserver:manager
                    selector:@selector(installIfNeeded)
@@ -16994,6 +17100,13 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             // otherwise traceStart runs when the switch is flipped.
             if (manager.diagLogEnabled) { [manager traceStart]; }
             [manager startInstallRetryTimer];
+            // v2.6 test4: if a window already exists, put the
+            // image in now instead of waiting for the tab bar
+            // controller to be found by installIfNeeded.
+            if (manager.customBgEnabled && [manager customBgHasImage] &&
+                [manager isPortraitInterface]) {
+                [manager applyCustomBackgroundWithReason:@"launch-early"];
+            }
             [manager installIfNeeded];
             // Test (autoplay mode): launch entry auto-play
             // for 首次进入 / 每次打开, once per launch.
