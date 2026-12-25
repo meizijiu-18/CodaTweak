@@ -3329,6 +3329,10 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
            forCellReuseIdentifier:@"CodaCustomBgCell"];
     self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
     self.tableView.rowHeight = 54;
+    // v2.6 test8: let the section 0 footer self-size from its
+    // label constraints; a hand-computed height truncated the
+    // red last line on device.
+    self.tableView.estimatedSectionFooterHeight = 80;
     if (@available(iOS 15.0, *)) {
         self.tableView.sectionHeaderTopPadding = 18;
     }
@@ -3366,6 +3370,9 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     UIView *footer = [[UIView alloc] init];
     UILabel *label = [[UILabel alloc] init];
     label.numberOfLines = 0;
+    label.lineBreakMode = NSLineBreakByWordWrapping;
+    [label setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                           forAxis:UILayoutConstraintAxisVertical];
     label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
         initWithString:@"只在竖屏生效，横屏完全恢复原样。没选图片时打开开关也不会黑屏，会先用系统底色。\n"
@@ -3378,22 +3385,18 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     [footer addSubview:label];
     [NSLayoutConstraint activateConstraints:@[
         [label.topAnchor constraintEqualToAnchor:footer.topAnchor constant:6],
-        [label.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:36],
-        [label.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-36],
+        [label.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:20],
+        [label.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-20],
         [label.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-8],
     ]];
     return footer;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
-    if (section != 0) return UITableViewAutomaticDimension;
-    NSString *text = @"只在竖屏生效，横屏完全恢复原样。没选图片时打开开关也不会黑屏，会先用系统底色。\n文字颜色跟随 Coda 设置里的深浅设置，自行调整。";
-    CGFloat width = tableView.bounds.size.width - 72;
-    CGRect rect = [text boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX)
-                                     options:NSStringDrawingUsesLineFragmentOrigin
-                                  attributes:@{NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote]}
-                                     context:nil];
-    return ceil(rect.size.height) + 14;
+    // v2.6 test8: automatic height from the footer label's
+    // constraints, so the red sentence wraps in full instead
+    // of truncating (hand-computed height was too short).
+    return UITableViewAutomaticDimension;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
