@@ -2285,10 +2285,6 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) CFAbsoluteTime customBgLaunchT0;
 @property (nonatomic, assign) BOOL customBgFirstApplyLogged;
 @property (nonatomic, strong) UIVisualEffectView *customBgPanel;
-// v2.6 test5: YES while we hold an overrideUserInterfaceStyle
-// on the native tab bar (original style, custom bg ordinary
-// page) so restore only clears our own override.
-@property (nonatomic, assign) BOOL customBgBarOverrideApplied;
 @property (nonatomic, copy) NSString *cachedSongTitle;
 @property (nonatomic, copy) NSString *cachedSongArtist;
 @property (nonatomic, copy) NSString *cachedSongAlbum;
@@ -5555,17 +5551,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason {
     CodaCustomBgClearSystemBase = NO;
     CodaCustomBgTextColorActive = NO;
-    // v2.6 test5: drop the original-style tab bar override we
-    // may hold; stock bar follows Coda again exactly as before.
-    if (self.customBgBarOverrideApplied) {
-        self.customBgBarOverrideApplied = NO;
-        if (self.tabBarController) {
-            self.tabBarController.tabBar.overrideUserInterfaceStyle =
-                UIUserInterfaceStyleUnspecified;
-        }
-        [self diagLog:@"FG appearance bar-verdict src=coda-setting "
-            "result=stock reason=%@", reason ?: @"-"];
-    }
     BOOL hadImage = self.customBgImageView.superview != nil;
     NSUInteger restored = 0;
     if (self.customBgClearedViews) {
@@ -5780,35 +5765,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     [self updateCustomBgTextColorWithImage:image window:window
                                  presented:presentedRoots.count > 0];
-    // v2.6 test5 (user 2026-12-26): with custom bg on, the bar
-    // on ordinary pages (tab roots, nothing presented) follows
-    // Coda's own light/dark setting only, never the image
-    // luminance. Safari/drawn bars get this in the shared
-    // verdict resolver; the original style's native tab bar
-    // has no plugin verdict, and iOS 26 chrome adapts to the
-    // content luminance under it (the custom image), so hold
-    // an explicit override at Coda's style on ordinary pages
-    // and clear it on pushed detail pages / presented pages
-    // (player, settings) so their stock verdict is untouched.
-    {
-        NSInteger depthBg = [self appearanceCurrentNavDepth];
-        BOOL ordinaryBg = presentedRoots.count == 0 && depthBg <= 1;
-        if ([[self readStyle] isEqualToString:kStyleOriginal] &&
-            self.tabBarController) {
-            UIUserInterfaceStyle wantBg = ordinaryBg
-                ? trait.userInterfaceStyle
-                : UIUserInterfaceStyleUnspecified;
-            if (self.tabBarController.tabBar.overrideUserInterfaceStyle != wantBg) {
-                self.tabBarController.tabBar.overrideUserInterfaceStyle = wantBg;
-                [self diagLog:@"FG appearance bar-verdict src=%@ "
-                    "result=%ld style=original depth=%ld presented=%lu",
-                    ordinaryBg ? @"coda-setting" : @"page-verdict",
-                    (long)wantBg, (long)depthBg,
-                    (unsigned long)presentedRoots.count];
-            }
-            self.customBgBarOverrideApplied = ordinaryBg;
-        }
-    }
     if (presentedRoots.count > 0 && self.customBgClearedViews) {
         for (UIView *view in [self.customBgClearedViews keyEnumerator].allObjects) {
             BOOL inPresented = NO;
@@ -11782,7 +11738,10 @@ static void collectAccessibleElementsInView(UIView *view,
     // bar. Page text colour is NOT changed here (user closed
     // that: she adjusts it in Coda settings). Pushed detail
     // pages (depth > 1, e.g. album/playlist artwork pages)
-    // keep the original luminance verdict below.
+    // keep the original luminance verdict below. Original
+    // style is never touched (native bar stays stock); with
+    // custom bg off / no image this gate never fires and the
+    // resolver below is byte-for-byte the test4 path.
     if (self.customBgEnabled && [self customBgHasImage] &&
         [self isPortraitInterface] &&
         winStyle != UIUserInterfaceStyleUnspecified &&
