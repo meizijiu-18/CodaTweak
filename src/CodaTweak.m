@@ -967,6 +967,9 @@ static NSString * const kExploreTopSearchDefaultsKey = @"CodaTweakExploreTopSear
 static NSString * const kCustomBgEnabledDefaultsKey = @"CodaTweakCustomBgEnabled";
 static NSString * const kCustomBgOpacityDefaultsKey = @"CodaTweakCustomBgOpacity";
 static NSString * const kCustomBgBlurDefaultsKey = @"CodaTweakCustomBgBlurRadius";
+static NSString * const kCustomBgScaleDefaultsKey = @"CodaTweakCustomBgScale";
+static NSString * const kCustomBgCenterXDefaultsKey = @"CodaTweakCustomBgCenterX";
+static NSString * const kCustomBgCenterYDefaultsKey = @"CodaTweakCustomBgCenterY";
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -2241,6 +2244,12 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) BOOL customBgEnabled;
 @property (nonatomic, assign) CGFloat customBgOpacity;
 @property (nonatomic, assign) CGFloat customBgBlurRadius;
+// Wallpaper-style transform: scale relative to exactly
+// filling the screen (>=1), centre of the visible rect in
+// image coordinates (0..1). Saved, survives restarts.
+@property (nonatomic, assign) CGFloat customBgScale;
+@property (nonatomic, assign) CGFloat customBgCenterX;
+@property (nonatomic, assign) CGFloat customBgCenterY;
 @property (nonatomic, strong) UIImageView *customBgImageView;
 @property (nonatomic, strong) NSMapTable *customBgClearedViews;
 @property (nonatomic, weak) UIWindow *customBgWindow;
@@ -2792,6 +2801,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (UIImage *)customBgPreviewImage;
 - (void)saveCustomBgImage:(UIImage *)image;
 - (void)clearCustomBgImage;
+- (UIImage *)customBgStoredImage;
+- (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy;
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason;
 - (BOOL)focusExploreSearchField:(NSString *)source;
@@ -3076,6 +3087,153 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 // the section's top corners were square). Registering this subclass makes
 // the dequeued cell itself Value1, so the returned cell is the dequeued
 // cell, exactly as every working row behaves.
+// v2.6 test: wallpaper-style adjust page. Full-screen preview,
+// pinch to zoom (floor = exactly filling the screen, no blank
+// edges), drag to position (clamped to the image edges),
+// 确定 saves scale+centre, 取消 saves nothing. Used both right
+// after choosing an image and when re-adjusting the saved one.
+@interface CodaCustomBgAdjustViewController : UIViewController <UIScrollViewDelegate>
+@property (nonatomic, strong) UIImage *image;
+@property (nonatomic, assign) BOOL isNewImage;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIImageView *imageView;
+@property (nonatomic, assign) CGFloat fillZoom;
+@end
+
+@implementation CodaCustomBgAdjustViewController
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskPortrait;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+    self.scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    self.scrollView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.scrollView.delegate = self;
+    self.scrollView.showsHorizontalScrollIndicator = NO;
+    self.scrollView.showsVerticalScrollIndicator = NO;
+    self.scrollView.bounces = NO;
+    self.scrollView.bouncesZoom = NO;
+    self.scrollView.contentInsetAdjustmentBehavior =
+        UIScrollViewContentInsetAdjustmentNever;
+    [self.view addSubview:self.scrollView];
+
+    self.imageView = [[UIImageView alloc] initWithImage:self.image];
+    self.imageView.frame = CGRectMake(0, 0,
+        self.image.size.width, self.image.size.height);
+    self.scrollView.contentSize = self.image.size;
+    [self.scrollView addSubview:self.imageView];
+
+    // Top bar: 取消 / title / 确定 over a dark blur.
+    UIVisualEffectView *bar = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:bar];
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"取消" forState:UIControlStateNormal];
+    [cancel setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    cancel.titleLabel.font = [UIFont systemFontOfSize:17];
+    [cancel addTarget:self action:@selector(cancelTapped)
+     forControlEvents:UIControlEventTouchUpInside];
+    cancel.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar.contentView addSubview:cancel];
+    UIButton *confirm = [UIButton buttonWithType:UIButtonTypeSystem];
+    [confirm setTitle:@"确定" forState:UIControlStateNormal];
+    [confirm setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    confirm.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    [confirm addTarget:self action:@selector(confirmTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+    confirm.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar.contentView addSubview:confirm];
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"调整图片";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    title.textAlignment = NSTextAlignmentCenter;
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar.contentView addSubview:title];
+    UILabel *hint = [[UILabel alloc] init];
+    hint.text = @"双指缩放，单指拖动位置";
+    hint.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.85];
+    hint.font = [UIFont systemFontOfSize:14];
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:hint];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [bar.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:52],
+        [cancel.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:16],
+        [cancel.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-12],
+        [confirm.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-16],
+        [confirm.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-12],
+        [title.centerXAnchor constraintEqualToAnchor:bar.contentView.centerXAnchor],
+        [title.centerYAnchor constraintEqualToAnchor:cancel.centerYAnchor],
+        [hint.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [hint.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-20],
+    ]];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (self.fillZoom > 0) return; // set once, keep user zoom
+    CGSize screen = self.view.bounds.size;
+    CGSize img = self.image.size;
+    if (screen.width <= 0 || img.width <= 0 || img.height <= 0) return;
+    // Floor: exactly filling the screen, no blank edges.
+    self.fillZoom = MAX(screen.width / img.width, screen.height / img.height);
+    self.scrollView.minimumZoomScale = self.fillZoom;
+    self.scrollView.maximumZoomScale = self.fillZoom * 4.0;
+    CodaTweakManager *manager = [CodaTweakManager sharedManager];
+    CGFloat scale = self.isNewImage ? 1.0 : MAX(manager.customBgScale, 1.0);
+    CGFloat cx = self.isNewImage ? 0.5 : manager.customBgCenterX;
+    CGFloat cy = self.isNewImage ? 0.5 : manager.customBgCenterY;
+    CGFloat zoom = self.fillZoom * scale;
+    self.scrollView.zoomScale = zoom;
+    CGPoint offset = CGPointMake(cx * img.width * zoom - screen.width / 2.0,
+                                 cy * img.height * zoom - screen.height / 2.0);
+    offset.x = MIN(MAX(offset.x, 0),
+                   MAX(img.width * zoom - screen.width, 0));
+    offset.y = MIN(MAX(offset.y, 0),
+                   MAX(img.height * zoom - screen.height, 0));
+    self.scrollView.contentOffset = offset;
+}
+
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    return self.imageView;
+}
+
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)confirmTapped {
+    CGSize screen = self.view.bounds.size;
+    CGSize img = self.image.size;
+    CGFloat zoom = self.scrollView.zoomScale;
+    CGFloat scale = self.fillZoom > 0 ? zoom / self.fillZoom : 1.0;
+    CGFloat cx = img.width > 0
+        ? ((self.scrollView.contentOffset.x + screen.width / 2.0) / zoom) / img.width
+        : 0.5;
+    CGFloat cy = img.height > 0
+        ? ((self.scrollView.contentOffset.y + screen.height / 2.0) / zoom) / img.height
+        : 0.5;
+    CodaTweakManager *manager = [CodaTweakManager sharedManager];
+    if (self.isNewImage) {
+        // Save the image first (this also turns the feature on),
+        // then the transform, then re-apply with both.
+        [manager saveCustomBgImage:self.image];
+    }
+    [manager setCustomBgTransformScale:scale centerX:cx centerY:cy];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
 // v2.6 test: 自定义背景 settings page. Switch (default OFF),
 // preview, choose via PHPicker (no photo permission needed),
 // clear, opacity slider (image alpha over the system base) and
@@ -3112,7 +3270,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 4 : 2;
+    return section == 0 ? 5 : 2;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -3222,6 +3380,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (indexPath.section == 0 && indexPath.row == 3) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = @"调整图片";
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [manager customBgHasImage]
+            ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
+        return cell;
+    }
+    if (indexPath.section == 0 && indexPath.row == 4) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = @"清除图片";
         cell.textLabel.textAlignment = NSTextAlignmentCenter;
         cell.textLabel.textColor = [UIColor systemRedColor];
@@ -3289,7 +3455,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self presentViewController:picker animated:YES completion:nil];
         return;
     }
-    if (indexPath.section == 0 && indexPath.row == 3) {
+    if ((indexPath.section == 0 && indexPath.row == 1) ||
+        (indexPath.section == 0 && indexPath.row == 3)) {
+        // Tap preview or 调整图片: re-enter the wallpaper-style
+        // adjust page with the saved image and transform.
+        UIImage *stored = [[CodaTweakManager sharedManager] customBgStoredImage];
+        if (!stored) return;
+        CodaCustomBgAdjustViewController *adjust =
+            [[CodaCustomBgAdjustViewController alloc] init];
+        adjust.image = stored;
+        adjust.isNewImage = NO;
+        adjust.modalPresentationStyle = UIModalPresentationFullScreen;
+        [self presentViewController:adjust animated:YES completion:nil];
+        return;
+    }
+    if (indexPath.section == 0 && indexPath.row == 4) {
         [[CodaTweakManager sharedManager] clearCustomBgImage];
         [self.tableView reloadData];
         return;
@@ -3309,7 +3489,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             if ([object isKindOfClass:[UIImage class]]) {
-                [[CodaTweakManager sharedManager] saveCustomBgImage:(UIImage *)object];
+                // Wallpaper-style: adjust first, 确定 saves,
+                // 取消 keeps whatever was there before.
+                CodaCustomBgAdjustViewController *adjust =
+                    [[CodaCustomBgAdjustViewController alloc] init];
+                adjust.image = (UIImage *)object;
+                adjust.isNewImage = YES;
+                adjust.modalPresentationStyle = UIModalPresentationFullScreen;
+                [strongSelf presentViewController:adjust animated:YES completion:nil];
             }
             [strongSelf.tableView reloadData];
         });
@@ -4327,6 +4514,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         id customBgBlur = [[NSUserDefaults standardUserDefaults] objectForKey:kCustomBgBlurDefaultsKey];
         manager.customBgBlurRadius = customBgBlur
             ? MIN(MAX([customBgBlur doubleValue], 0.0), 40.0) : 0.0;
+        id customBgScale = [[NSUserDefaults standardUserDefaults] objectForKey:kCustomBgScaleDefaultsKey];
+        manager.customBgScale = customBgScale
+            ? MIN(MAX([customBgScale doubleValue], 1.0), 4.0) : 1.0;
+        id customBgCX = [[NSUserDefaults standardUserDefaults] objectForKey:kCustomBgCenterXDefaultsKey];
+        manager.customBgCenterX = customBgCX
+            ? MIN(MAX([customBgCX doubleValue], 0.0), 1.0) : 0.5;
+        id customBgCY = [[NSUserDefaults standardUserDefaults] objectForKey:kCustomBgCenterYDefaultsKey];
+        manager.customBgCenterY = customBgCY
+            ? MIN(MAX([customBgCY doubleValue], 0.0), 1.0) : 0.5;
         manager.lastInfoElapsed = -1;
         manager.realPlaybackAnchorElapsed = -1;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
@@ -5011,10 +5207,63 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
+/// The stored (unblurred) image for the adjust page.
+- (UIImage *)customBgStoredImage {
+    NSData *data = [NSData dataWithContentsOfFile:[self customBgImagePath]];
+    UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
+    return image ? [self customBgDownscaledImage:image maxDim:1400] : nil;
+}
+
+- (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy {
+    _customBgScale = MIN(MAX(scale, 1.0), 4.0);
+    _customBgCenterX = MIN(MAX(cx, 0.0), 1.0);
+    _customBgCenterY = MIN(MAX(cy, 0.0), 1.0);
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setDouble:_customBgScale forKey:kCustomBgScaleDefaultsKey];
+    [d setDouble:_customBgCenterX forKey:kCustomBgCenterXDefaultsKey];
+    [d setDouble:_customBgCenterY forKey:kCustomBgCenterYDefaultsKey];
+    [d synchronize];
+    [self diagLog:@"FG custom-bg transform scale=%.2f centre=%.2f,%.2f",
+        _customBgScale, _customBgCenterX, _customBgCenterY];
+    if (self.customBgEnabled) {
+        [self scheduleCustomBackgroundApply:@"transform" force:YES];
+    }
+}
+
+/// Frame the background image view from the saved transform:
+/// displayed size = aspect-fill size x scale, centred on the
+/// saved centre point, clamped so no blank edge can show.
+- (void)layoutCustomBgImageViewInWindow:(UIWindow *)window image:(UIImage *)image {
+    CGSize win = window.bounds.size;
+    CGSize img = image.size;
+    if (win.width <= 0 || img.width <= 0 || img.height <= 0) return;
+    CGFloat fill = MAX(win.width / img.width, win.height / img.height);
+    CGFloat dispW = img.width * fill * MAX(self.customBgScale, 1.0);
+    CGFloat dispH = img.height * fill * MAX(self.customBgScale, 1.0);
+    CGFloat cx = self.customBgCenterX, cy = self.customBgCenterY;
+    if (dispW > win.width) {
+        CGFloat half = (win.width / 2.0) / dispW;
+        cx = MIN(MAX(cx, half), 1.0 - half);
+    } else { cx = 0.5; }
+    if (dispH > win.height) {
+        CGFloat half = (win.height / 2.0) / dispH;
+        cy = MIN(MAX(cy, half), 1.0 - half);
+    } else { cy = 0.5; }
+    self.customBgImageView.frame = CGRectMake(
+        win.width / 2.0 - cx * dispW,
+        win.height / 2.0 - cy * dispH, dispW, dispH);
+}
+
 - (void)clearCustomBgImage {
     [[NSFileManager defaultManager]
         removeItemAtPath:[self customBgImagePath] error:nil];
     self.customBgCachedImage = nil;
+    _customBgScale = 1.0; _customBgCenterX = 0.5; _customBgCenterY = 0.5;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d removeObjectForKey:kCustomBgScaleDefaultsKey];
+    [d removeObjectForKey:kCustomBgCenterXDefaultsKey];
+    [d removeObjectForKey:kCustomBgCenterYDefaultsKey];
+    [d synchronize];
     [self diagLog:@"FG custom-bg cleared"];
     // Back to the system white/black base at once.
     if (self.customBgEnabled) {
@@ -5204,11 +5453,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // so a lowered opacity tints naturally in light and dark.
     if (!self.customBgImageView) {
         self.customBgImageView = [[UIImageView alloc] init];
-        self.customBgImageView.contentMode = UIViewContentModeScaleAspectFill;
+        self.customBgImageView.contentMode = UIViewContentModeScaleToFill;
         self.customBgImageView.clipsToBounds = YES;
         self.customBgImageView.userInteractionEnabled = NO;
-        self.customBgImageView.autoresizingMask =
-            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.customBgImageView.autoresizingMask = UIViewAutoresizingNone;
     }
     if (self.customBgWindow != window) {
         self.customBgWindow = window;
@@ -5217,7 +5465,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     window.backgroundColor = [UIColor systemBackgroundColor];
     self.customBgImageView.image = image;
     self.customBgImageView.alpha = self.customBgOpacity;
-    self.customBgImageView.frame = window.bounds;
+    [self layoutCustomBgImageViewInWindow:window image:image];
     if (self.customBgImageView.superview != window) {
         [window insertSubview:self.customBgImageView atIndex:0];
     } else {
