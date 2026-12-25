@@ -29,7 +29,7 @@ jobs:
             -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaTweak.dylib \
             -framework UIKit -framework Foundation \
             -framework CoreGraphics -framework QuartzCore \
-            -framework MediaPlayer -framework AVFoundation -framework WidgetKit
+            -framework MediaPlayer -framework AVFoundation -framework WidgetKit -framework PhotosUI -framework CoreImage
           file CodaTweak.dylib
           otool -L CodaTweak.dylib
 

@@ -908,6 +908,8 @@
 //
 
 #import <UIKit/UIKit.h>
+#import <PhotosUI/PhotosUI.h>
+#import <CoreImage/CoreImage.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -960,6 +962,11 @@ static NSString * const kAutoPlayModeDefaultsKey = @"CodaTweakAutoPlayMode";
 static NSString * const kAutoPlayOnLaunchDefaultsKey = @"CodaTweakAutoPlayOnLaunchEnabled";
 // v1.35 test: 探索页已在顶部时点底部探索弹出搜索输入, default OFF.
 static NSString * const kExploreTopSearchDefaultsKey = @"CodaTweakExploreTopSearchEnabled";
+// v2.6 test: 自定义背景 (whole-app page base image, one image
+// shared by light/dark). Default OFF, opacity 100%, blur 0.
+static NSString * const kCustomBgEnabledDefaultsKey = @"CodaTweakCustomBgEnabled";
+static NSString * const kCustomBgOpacityDefaultsKey = @"CodaTweakCustomBgOpacity";
+static NSString * const kCustomBgBlurDefaultsKey = @"CodaTweakCustomBgBlurRadius";
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -2228,6 +2235,22 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) BOOL autoPlayForceNextAttempt;
 // v1.35 test: default OFF.
 @property (nonatomic, assign) BOOL exploreTopSearchEnabled;
+// v2.6 test: 自定义背景 state. customBgClearedViews maps a
+// cleared view (weak key) to its original bg/layer colours so
+// turning the switch off restores the system base exactly.
+@property (nonatomic, assign) BOOL customBgEnabled;
+@property (nonatomic, assign) CGFloat customBgOpacity;
+@property (nonatomic, assign) CGFloat customBgBlurRadius;
+@property (nonatomic, strong) UIImageView *customBgImageView;
+@property (nonatomic, strong) NSMapTable *customBgClearedViews;
+@property (nonatomic, weak) UIWindow *customBgWindow;
+@property (nonatomic, strong) UIColor *customBgWindowOriginalColor;
+@property (nonatomic, strong) UIImage *customBgCachedImage;
+@property (nonatomic, assign) CGFloat customBgCachedBlur;
+@property (nonatomic, assign) CFAbsoluteTime customBgCachedMtime;
+@property (nonatomic, assign) CFAbsoluteTime customBgLastApplyTime;
+@property (nonatomic, assign) BOOL customBgApplyScheduled;
+@property (nonatomic, assign) BOOL customBgBlurRegenScheduled;
 @property (nonatomic, copy) NSString *cachedSongTitle;
 @property (nonatomic, copy) NSString *cachedSongArtist;
 @property (nonatomic, copy) NSString *cachedSongAlbum;
@@ -2761,6 +2784,16 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)setBarLyricsEnabled:(BOOL)enabled;
 - (void)setAutoPlayMode:(NSInteger)mode;
 - (void)setExploreTopSearchEnabled:(BOOL)enabled;
+// v2.6 test: 自定义背景 (additive module; bar/widget untouched).
+- (void)setCustomBgEnabled:(BOOL)enabled;
+- (void)setCustomBgOpacity:(CGFloat)opacity persist:(BOOL)persist;
+- (void)setCustomBgBlurRadius:(CGFloat)radius persist:(BOOL)persist;
+- (BOOL)customBgHasImage;
+- (UIImage *)customBgPreviewImage;
+- (void)saveCustomBgImage:(UIImage *)image;
+- (void)clearCustomBgImage;
+- (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
+- (void)restoreCustomBackgroundWithReason:(NSString *)reason;
 - (BOOL)focusExploreSearchField:(NSString *)source;
 - (void)scheduleAutoPlayForEntry:(NSString *)reason;
 - (void)handlePlayPauseTapWithSource:(NSString *)source;
@@ -3043,6 +3076,289 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 // the section's top corners were square). Registering this subclass makes
 // the dequeued cell itself Value1, so the returned cell is the dequeued
 // cell, exactly as every working row behaves.
+// v2.6 test: 自定义背景 settings page. Switch (default OFF),
+// preview, choose via PHPicker (no photo permission needed),
+// clear, opacity slider (image alpha over the system base) and
+// Gaussian blur slider (pre-processed image, never per-frame).
+// One image shared by light and dark.
+@interface CodaCustomBgViewController : UITableViewController <PHPickerViewControllerDelegate>
+@end
+
+@implementation CodaCustomBgViewController
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (!self) return nil;
+    self.title = @"自定义背景";
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self.tableView registerClass:[UITableViewCell class]
+           forCellReuseIdentifier:@"CodaCustomBgCell"];
+    self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
+    self.tableView.rowHeight = 54;
+    if (@available(iOS 15.0, *)) {
+        self.tableView.sectionHeaderTopPadding = 18;
+    }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? 4 : 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return @"只在竖屏生效，横屏完全恢复原样。浅色和深色共用同一张图片，换掉页面那层白底/黑底。没选图片时打开开关也不会黑屏，会先用系统底色。";
+    }
+    return @"透明度调低时图片变淡，底下衬系统白底/黑底。模糊是预先处理好的图片，不影响滚动流畅度。";
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0 && indexPath.row == 1) return 190; // preview
+    if (indexPath.section == 1) return 76; // label + slider
+    return 56;
+}
+
+// Same large-radius card look as the main plugin settings page.
+- (void)tableView:(UITableView *)tableView
+  willDisplayCell:(UITableViewCell *)cell
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSInteger rows = [tableView numberOfRowsInSection:indexPath.section];
+    CACornerMask corners = 0;
+    if (indexPath.row == 0) corners |= kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    if (indexPath.row == rows - 1) corners |= kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 24;
+    card.layer.maskedCorners = corners;
+    card.layer.masksToBounds = YES;
+    cell.backgroundView = card;
+    UIView *selected = [[UIView alloc] init];
+    selected.backgroundColor = [UIColor tertiarySystemFillColor];
+    selected.layer.cornerRadius = 24;
+    selected.layer.maskedCorners = corners;
+    selected.layer.masksToBounds = YES;
+    cell.selectedBackgroundView = selected;
+    cell.backgroundColor = [UIColor clearColor];
+    cell.contentView.backgroundColor = [UIColor clearColor];
+    cell.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
+    cell.layoutMargins = UIEdgeInsetsMake(0, 20, 0, 20);
+    cell.preservesSuperviewLayoutMargins = NO;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaCustomBgCell"
+                                                            forIndexPath:indexPath];
+    // Strip tagged subviews from a previous use of this cell.
+    for (UIView *sub in [cell.contentView.subviews copy]) {
+        if (sub.tag >= 9100) [sub removeFromSuperview];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.textLabel.text = nil;
+    cell.detailTextLabel.text = nil;
+    CodaTweakManager *manager = [CodaTweakManager sharedManager];
+
+    if (indexPath.section == 0 && indexPath.row == 0) {
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = @"自定义背景";
+        cell.textLabel.textAlignment = NSTextAlignmentLeft;
+        cell.textLabel.textColor = [UIColor labelColor];
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = manager.customBgEnabled;
+        [sw addTarget:self action:@selector(customBgSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+        return cell;
+    }
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UIImage *preview = [manager customBgPreviewImage];
+        UIImageView *iv = [[UIImageView alloc] initWithImage:preview];
+        iv.tag = 9101;
+        iv.contentMode = UIViewContentModeScaleAspectFill;
+        iv.clipsToBounds = YES;
+        iv.layer.cornerRadius = 16;
+        iv.backgroundColor = [UIColor tertiarySystemFillColor];
+        iv.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:iv];
+        [NSLayoutConstraint activateConstraints:@[
+            [iv.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+            [iv.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+            [iv.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12],
+            [iv.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12],
+        ]];
+        if (!preview) {
+            UILabel *label = [[UILabel alloc] init];
+            label.tag = 9102;
+            label.text = @"还没有选图片";
+            label.textAlignment = NSTextAlignmentCenter;
+            label.textColor = [UIColor secondaryLabelColor];
+            label.font = [UIFont systemFontOfSize:15];
+            label.translatesAutoresizingMaskIntoConstraints = NO;
+            [cell.contentView addSubview:label];
+            [NSLayoutConstraint activateConstraints:@[
+                [label.centerXAnchor constraintEqualToAnchor:cell.contentView.centerXAnchor],
+                [label.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            ]];
+        }
+        return cell;
+    }
+    if (indexPath.section == 0 && indexPath.row == 2) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = @"选择图片";
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        return cell;
+    }
+    if (indexPath.section == 0 && indexPath.row == 3) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = @"清除图片";
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor systemRedColor];
+        return cell;
+    }
+    // Section 1: opacity / blur sliders with live value labels.
+    BOOL isOpacity = (indexPath.row == 0);
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UILabel *title = [[UILabel alloc] init];
+    title.tag = 9110;
+    title.text = isOpacity ? @"透明度" : @"高斯模糊";
+    title.font = [UIFont systemFontOfSize:17];
+    title.textColor = [UIColor labelColor];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:title];
+    UILabel *value = [[UILabel alloc] init];
+    value.tag = isOpacity ? 9111 : 9112;
+    value.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightRegular];
+    value.textColor = [UIColor secondaryLabelColor];
+    value.textAlignment = NSTextAlignmentRight;
+    value.text = isOpacity
+        ? [NSString stringWithFormat:@"%d%%", (int)lround(manager.customBgOpacity * 100.0)]
+        : [NSString stringWithFormat:@"%d", (int)lround(manager.customBgBlurRadius)];
+    value.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:value];
+    UISlider *slider = [[UISlider alloc] init];
+    slider.tag = isOpacity ? 9113 : 9114;
+    slider.minimumValue = isOpacity ? 0.0f : 0.0f;
+    slider.maximumValue = isOpacity ? 1.0f : 40.0f;
+    slider.value = isOpacity ? (float)manager.customBgOpacity
+                             : (float)manager.customBgBlurRadius;
+    slider.continuous = YES;
+    [slider addTarget:self
+               action:isOpacity ? @selector(customBgOpacityChanged:)
+                                : @selector(customBgBlurChanged:)
+     forControlEvents:UIControlEventValueChanged];
+    [slider addTarget:self
+               action:isOpacity ? @selector(customBgOpacityEnded:)
+                                : @selector(customBgBlurEnded:)
+     forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                      UIControlEventTouchCancel];
+    slider.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:slider];
+    [NSLayoutConstraint activateConstraints:@[
+        [title.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+        [title.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
+        [value.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+        [value.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [slider.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+        [slider.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+        [slider.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:6],
+    ]];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0 && indexPath.row == 2) {
+        PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+        config.selectionLimit = 1;
+        config.filter = [PHPickerFilter imagesFilter];
+        PHPickerViewController *picker =
+            [[PHPickerViewController alloc] initWithConfiguration:config];
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
+        return;
+    }
+    if (indexPath.section == 0 && indexPath.row == 3) {
+        [[CodaTweakManager sharedManager] clearCustomBgImage];
+        [self.tableView reloadData];
+        return;
+    }
+}
+
+- (void)picker:(PHPickerViewController *)picker
+    didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    PHPickerResult *result = results.firstObject;
+    if (!result) return;
+    if (![result.itemProvider canLoadObjectOfClass:[UIImage class]]) return;
+    __weak typeof(self) weakSelf = self;
+    [result.itemProvider loadObjectOfClass:[UIImage class]
+                         completionHandler:^(id<NSItemProviderReading> object, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if ([object isKindOfClass:[UIImage class]]) {
+                [[CodaTweakManager sharedManager] saveCustomBgImage:(UIImage *)object];
+            }
+            [strongSelf.tableView reloadData];
+        });
+    }];
+}
+
+- (void)customBgSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setCustomBgEnabled:sender.isOn];
+}
+
+- (UILabel *)valueLabelWithTag:(NSInteger)tag {
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        UIView *found = [cell.contentView viewWithTag:tag];
+        if ([found isKindOfClass:[UILabel class]]) return (UILabel *)found;
+    }
+    return nil;
+}
+
+- (void)customBgOpacityChanged:(UISlider *)sender {
+    [self valueLabelWithTag:9111].text =
+        [NSString stringWithFormat:@"%d%%", (int)lround(sender.value * 100.0f)];
+    // Live alpha only — no tree scan while dragging.
+    [[CodaTweakManager sharedManager] setCustomBgOpacity:sender.value persist:NO];
+}
+
+- (void)customBgOpacityEnded:(UISlider *)sender {
+    [[CodaTweakManager sharedManager] setCustomBgOpacity:sender.value persist:YES];
+}
+
+- (void)customBgBlurChanged:(UISlider *)sender {
+    [self valueLabelWithTag:9112].text =
+        [NSString stringWithFormat:@"%d", (int)lround(sender.value)];
+    // Debounced inside the manager; regeneration runs off-main.
+    [[CodaTweakManager sharedManager] setCustomBgBlurRadius:sender.value persist:NO];
+}
+
+- (void)customBgBlurEnded:(UISlider *)sender {
+    [[CodaTweakManager sharedManager] setCustomBgBlurRadius:sender.value persist:YES];
+    // Refresh the preview with the processed image once settled.
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf.tableView reloadData];
+    });
+}
+
+@end
+
 @interface CodaWidgetValue1Cell : UITableViewCell
 @end
 @implementation CodaWidgetValue1Cell
@@ -3070,7 +3386,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.5";
+    self.title = @"CodaTweak v2.6 测试版";
     return self;
 }
 
@@ -3084,6 +3400,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     // v1.26 (repo link): the plugin-repo link row at the very bottom.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaUpdateCheckCell"];
+    [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaCustomBgEntryCell"];
     [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetBackgroundCell"];
     [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetSpinCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogSwitchCell"];
@@ -3202,7 +3519,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
-    if (section == 1) return 3; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关
+    if (section == 1) return 4; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关 + 自定义背景
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
@@ -3422,6 +3739,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return cell;
     }
     if (indexPath.section == 1) {
+        if (indexPath.row == 3) {
+            // v2.6 test: 自定义背景 entry, after 探索按钮搜索开关,
+            // before the 小组件 section. Detail shows on/off.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaCustomBgEntryCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"自定义背景";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            CodaTweakManager *manager = [CodaTweakManager sharedManager];
+            cell.detailTextLabel.text = !manager.customBgEnabled ? @"关闭"
+                : [manager customBgHasImage] ? @"开启" : @"开启 · 未选图片";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
+            return cell;
+        }
         if (indexPath.row == 2) {
             // v1.35 test: 探索按钮搜索开关 (default OFF).
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaExploreSearchSwitchCell"];
@@ -3527,6 +3860,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 1 && indexPath.row == 0) {
         CodaAutoPlayModeViewController *vc = [[CodaAutoPlayModeViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    if (indexPath.section == 1 && indexPath.row == 3) {
+        CodaCustomBgViewController *vc = [[CodaCustomBgViewController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
@@ -3980,6 +4318,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // v1.35 test: default OFF.
         id exploreSearch = [[NSUserDefaults standardUserDefaults] objectForKey:kExploreTopSearchDefaultsKey];
         manager.exploreTopSearchEnabled = exploreSearch ? [exploreSearch boolValue] : NO;
+        // v2.6 test: 自定义背景 defaults OFF / opacity 100% / blur 0.
+        id customBgOn = [[NSUserDefaults standardUserDefaults] objectForKey:kCustomBgEnabledDefaultsKey];
+        manager.customBgEnabled = customBgOn ? [customBgOn boolValue] : NO;
+        id customBgOpacity = [[NSUserDefaults standardUserDefaults] objectForKey:kCustomBgOpacityDefaultsKey];
+        manager.customBgOpacity = customBgOpacity
+            ? MIN(MAX([customBgOpacity doubleValue], 0.0), 1.0) : 1.0;
+        id customBgBlur = [[NSUserDefaults standardUserDefaults] objectForKey:kCustomBgBlurDefaultsKey];
+        manager.customBgBlurRadius = customBgBlur
+            ? MIN(MAX([customBgBlur doubleValue], 0.0), 40.0) : 0.0;
         manager.lastInfoElapsed = -1;
         manager.realPlaybackAnchorElapsed = -1;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
@@ -4094,6 +4441,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // touches beginning inside the capsule).
     [self ensureCapsuleWindowRecognizers];
     [self applyCurrentStyle];
+    // v2.6 test: custom background (portrait only, throttled).
+    [self scheduleCustomBackgroundApply:@"install" force:NO];
 }
 
 - (NSString *)readStyle {
@@ -4246,6 +4595,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // liquidglass19: correct bar colour on the first
         // visible frame after return (both styles).
         [strongSelf appearanceResumeBurst];
+        [strongSelf scheduleCustomBackgroundApply:@"foreground" force:YES];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -4528,6 +4878,432 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self diagLog:@"FG explore-top-search %@", enabled ? @"on" : @"off"];
 }
+
+#pragma mark - v2.6 test: 自定义背景 (whole-app page base image)
+
+/// Storage: the plugin's own Application Support folder inside
+/// the host container (survives restarts; the widget never reads
+/// it). One JPEG, max dimension 1400px, shared by light/dark.
+- (NSString *)customBgImagePath {
+    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(
+        NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString *base = dirs.firstObject ?: NSTemporaryDirectory();
+    NSString *dir = [base stringByAppendingPathComponent:@"CodaTweak"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    return [dir stringByAppendingPathComponent:@"custom-bg.jpg"];
+}
+
+- (BOOL)customBgHasImage {
+    return [[NSFileManager defaultManager]
+        fileExistsAtPath:[self customBgImagePath]];
+}
+
+- (CFAbsoluteTime)customBgImageMtime {
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:[self customBgImagePath] error:nil];
+    NSDate *date = attrs[NSFileModificationDate];
+    return date ? [date timeIntervalSinceReferenceDate] : 0;
+}
+
+/// Downscale so the longest side is at most maxDim (keeps the
+/// stored file and the blur pass cheap; a page background never
+/// needs full camera resolution).
+- (UIImage *)customBgDownscaledImage:(UIImage *)image maxDim:(CGFloat)maxDim {
+    CGSize size = image.size;
+    CGFloat longest = MAX(size.width, size.height);
+    if (longest <= maxDim || longest <= 0) return image;
+    CGFloat scale = maxDim / longest;
+    CGSize target = CGSizeMake(size.width * scale, size.height * scale);
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1.0;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:target format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
+    }];
+}
+
+/// True Gaussian blur, pre-processed once and cached — never a
+/// per-frame whole-screen blur, so scrolling cannot drop frames
+/// because of it. Radius 0 returns the image untouched.
+- (UIImage *)customBgBlurredImage:(UIImage *)image radius:(CGFloat)radius {
+    if (radius < 0.5 || !image) return image;
+    CIImage *input = [CIImage imageWithCGImage:image.CGImage];
+    if (!input) return image;
+    CIFilter *filter = [CIFilter filterWithName:@"CIGaussianBlur"];
+    [filter setValue:input forKey:kCIInputImageKey];
+    [filter setValue:@(radius) forKey:kCIInputRadiusKey];
+    CIImage *output = filter.outputImage;
+    if (!output) return image;
+    // Clamp to the original extent so blurred edges do not fade
+    // to transparent at the screen borders.
+    output = [output imageByCroppingToRect:input.extent];
+    static CIContext *context = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        context = [CIContext contextWithOptions:nil];
+    });
+    CGImageRef cg = [context createCGImage:output fromRect:input.extent];
+    if (!cg) return image;
+    UIImage *result = [UIImage imageWithCGImage:cg scale:1.0
+                                     orientation:image.imageOrientation];
+    CGImageRelease(cg);
+    return result;
+}
+
+/// The image to display right now: stored file, downscaled,
+/// blurred at the current radius, cached by (mtime, radius).
+/// Returns nil when there is no usable image (missing/corrupt) —
+/// callers fall back to the system base, never a black screen.
+- (UIImage *)customBgProcessedImage {
+    NSString *path = [self customBgImagePath];
+    CFAbsoluteTime mtime = [self customBgImageMtime];
+    CGFloat radius = lround(self.customBgBlurRadius);
+    if (self.customBgCachedImage &&
+        self.customBgCachedMtime == mtime &&
+        fabs(self.customBgCachedBlur - radius) < 0.5) {
+        return self.customBgCachedImage;
+    }
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
+    if (!image) {
+        self.customBgCachedImage = nil;
+        return nil;
+    }
+    image = [self customBgDownscaledImage:image maxDim:1200];
+    image = [self customBgBlurredImage:image radius:radius];
+    self.customBgCachedImage = image;
+    self.customBgCachedBlur = radius;
+    self.customBgCachedMtime = mtime;
+    return image;
+}
+
+- (UIImage *)customBgPreviewImage {
+    if (![self customBgHasImage]) return nil;
+    return [self customBgProcessedImage];
+}
+
+- (void)saveCustomBgImage:(UIImage *)image {
+    if (!image) return;
+    UIImage *scaled = [self customBgDownscaledImage:image maxDim:1400];
+    NSData *data = UIImageJPEGRepresentation(scaled, 0.85);
+    if (!data.length) {
+        [self diagLog:@"FG custom-bg save failed reason=encode"];
+        return;
+    }
+    NSString *path = [self customBgImagePath];
+    BOOL ok = [data writeToFile:path atomically:YES];
+    self.customBgCachedImage = nil; // old cache dropped
+    [self diagLog:@"FG custom-bg saved ok=%d bytes=%lu img=%.0fx%.0f",
+        (int)ok, (unsigned long)data.length,
+        scaled.size.width, scaled.size.height];
+    if (!ok) return;
+    // Choosing an image turns the feature on so the result is
+    // visible immediately.
+    if (!self.customBgEnabled) {
+        [self setCustomBgEnabled:YES];
+    } else {
+        [self scheduleCustomBackgroundApply:@"image-changed" force:YES];
+    }
+}
+
+- (void)clearCustomBgImage {
+    [[NSFileManager defaultManager]
+        removeItemAtPath:[self customBgImagePath] error:nil];
+    self.customBgCachedImage = nil;
+    [self diagLog:@"FG custom-bg cleared"];
+    // Back to the system white/black base at once.
+    if (self.customBgEnabled) {
+        [self setCustomBgEnabled:NO];
+    } else {
+        [self restoreCustomBackgroundWithReason:@"cleared"];
+    }
+}
+
+- (void)setCustomBgEnabled:(BOOL)enabled {
+    _customBgEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled
+                                            forKey:kCustomBgEnabledDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG custom-bg switch %@ hasImage=%d opacity=%d%% blur=%d",
+        enabled ? @"on" : @"off", (int)[self customBgHasImage],
+        (int)lround(self.customBgOpacity * 100.0),
+        (int)lround(self.customBgBlurRadius)];
+    if (enabled) {
+        [self scheduleCustomBackgroundApply:@"switch-on" force:YES];
+    } else {
+        [self restoreCustomBackgroundWithReason:@"switch-off"];
+    }
+}
+
+/// Opacity is the image layer's alpha over the system base:
+/// dragging only touches alpha, never rescans the tree.
+- (void)setCustomBgOpacity:(CGFloat)opacity persist:(BOOL)persist {
+    _customBgOpacity = MIN(MAX(opacity, 0.0), 1.0);
+    if (self.customBgImageView) {
+        self.customBgImageView.alpha = _customBgOpacity;
+    }
+    if (persist) {
+        [[NSUserDefaults standardUserDefaults] setDouble:_customBgOpacity
+                                                   forKey:kCustomBgOpacityDefaultsKey];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+        [self diagLog:@"FG custom-bg opacity %d%%",
+            (int)lround(_customBgOpacity * 100.0)];
+    }
+}
+
+/// Blur changes regenerate the pre-processed image off the main
+/// thread, debounced while the slider drags.
+- (void)setCustomBgBlurRadius:(CGFloat)radius persist:(BOOL)persist {
+    _customBgBlurRadius = MIN(MAX(radius, 0.0), 40.0);
+    if (persist) {
+        [[NSUserDefaults standardUserDefaults] setDouble:_customBgBlurRadius
+                                                   forKey:kCustomBgBlurDefaultsKey];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+        [self diagLog:@"FG custom-bg blur %d", (int)lround(_customBgBlurRadius)];
+    }
+    if (!self.customBgEnabled || ![self customBgHasImage]) return;
+    if (self.customBgBlurRegenScheduled) return;
+    self.customBgBlurRegenScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.customBgBlurRegenScheduled = NO;
+        if (!strongSelf.customBgEnabled) return;
+        // Force regeneration at the settled radius, off-main.
+        strongSelf.customBgCachedImage = nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            UIImage *image = [strongSelf customBgProcessedImage];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!strongSelf.customBgEnabled || !image) return;
+                if (strongSelf.customBgImageView) {
+                    strongSelf.customBgImageView.image = image;
+                }
+                [strongSelf diagLog:@"FG custom-bg blur-applied radius=%d img=%.0fx%.0f",
+                    (int)lround(strongSelf.customBgBlurRadius),
+                    image.size.width, image.size.height];
+            });
+        });
+    });
+}
+
+/// YES when a colour is the system page base (white/black and
+/// the neutral grouped greys) in the current trait — those are
+/// the layers made transparent so the image shows through.
+/// Saturated colours (cards with tint, covers, buttons) and
+/// translucent layers (dimming, glass) are never touched.
+- (BOOL)customBgColorIsSystemBase:(UIColor *)color
+                            trait:(UITraitCollection *)trait {
+    if (!color) return NO;
+    UIColor *resolved = trait ? [color resolvedColorWithTraitCollection:trait]
+                              : color;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![resolved getRed:&r green:&g blue:&b alpha:&a]) return NO;
+    if (a < 0.98) return NO;
+    CGFloat hi = MAX(MAX(r, g), b), lo = MIN(MIN(r, g), b);
+    if (hi - lo > 0.05) return NO; // not neutral
+    CGFloat lum = (r + g + b) / 3.0;
+    return lum > 0.82 || lum < 0.18;
+}
+
+/// Restore every layer this feature made transparent, remove
+/// the image, and put the window colour back. Idempotent and
+/// quiet when nothing is applied (landscape calls it often).
+- (void)restoreCustomBackgroundWithReason:(NSString *)reason {
+    BOOL hadImage = self.customBgImageView.superview != nil;
+    NSUInteger restored = 0;
+    if (self.customBgClearedViews) {
+        for (UIView *view in [self.customBgClearedViews keyEnumerator].allObjects) {
+            NSDictionary *original = [self.customBgClearedViews objectForKey:view];
+            id bg = original[@"bg"];
+            id layerBg = original[@"layer"];
+            view.backgroundColor = (bg == [NSNull null]) ? nil : bg;
+            view.layer.backgroundColor =
+                (layerBg == [NSNull null]) ? NULL : [layerBg CGColor];
+            restored++;
+        }
+        [self.customBgClearedViews removeAllObjects];
+    }
+    [self.customBgImageView removeFromSuperview];
+    if (self.customBgWindow) {
+        self.customBgWindow.backgroundColor =
+            self.customBgWindowOriginalColor;
+        self.customBgWindow = nil;
+        self.customBgWindowOriginalColor = nil;
+    }
+    if (hadImage || restored > 0) {
+        [self diagLog:@"FG custom-bg restore reason=%@ restored=%lu",
+            reason ?: @"-", (unsigned long)restored];
+    }
+}
+
+/// Throttled entry point. Triggers: switch/image change (force),
+/// page appear, tab switch, trait change, foreground return,
+/// rotation back to portrait. Never called from scrolling or
+/// from defaults notifications (the v2.2 stutter lesson).
+- (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self scheduleCustomBackgroundApply:reason force:force];
+        });
+        return;
+    }
+    if (!self.customBgEnabled) return;
+    // Portrait only (user 2026-12-25): landscape is fully stock.
+    if (![self isPortraitInterface]) {
+        [self restoreCustomBackgroundWithReason:@"landscape"];
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!force && now - self.customBgLastApplyTime < 0.8) {
+        if (!self.customBgApplyScheduled) {
+            self.customBgApplyScheduled = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.customBgApplyScheduled = NO;
+                [strongSelf scheduleCustomBackgroundApply:reason force:YES];
+            });
+        }
+        return;
+    }
+    [self applyCustomBackgroundWithReason:reason];
+}
+
+- (void)applyCustomBackgroundWithReason:(NSString *)reason {
+    self.customBgLastApplyTime = CFAbsoluteTimeGetCurrent();
+    if (![self isPortraitInterface]) {
+        [self restoreCustomBackgroundWithReason:@"landscape"];
+        return;
+    }
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    if (!window || !window.rootViewController) {
+        [self diagLog:@"FG custom-bg apply skipped reason=%@ why=no-window",
+            reason ?: @"-"];
+        return;
+    }
+    UIImage *image = [self customBgProcessedImage];
+    if (!image) {
+        // No image / corrupt file: fall back to the system base.
+        BOOL exists = [self customBgHasImage];
+        [self restoreCustomBackgroundWithReason:exists ? @"corrupt" : @"no-image"];
+        [self diagLog:@"FG custom-bg fallback reason=%@ why=%@",
+            reason ?: @"-", exists ? @"corrupt" : @"no-image"];
+        return;
+    }
+    // Bottom layer: the image, aspect-fill, alpha = opacity.
+    // The window colour underneath is the dynamic system base,
+    // so a lowered opacity tints naturally in light and dark.
+    if (!self.customBgImageView) {
+        self.customBgImageView = [[UIImageView alloc] init];
+        self.customBgImageView.contentMode = UIViewContentModeScaleAspectFill;
+        self.customBgImageView.clipsToBounds = YES;
+        self.customBgImageView.userInteractionEnabled = NO;
+        self.customBgImageView.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    }
+    if (self.customBgWindow != window) {
+        self.customBgWindow = window;
+        self.customBgWindowOriginalColor = window.backgroundColor;
+    }
+    window.backgroundColor = [UIColor systemBackgroundColor];
+    self.customBgImageView.image = image;
+    self.customBgImageView.alpha = self.customBgOpacity;
+    self.customBgImageView.frame = window.bounds;
+    if (self.customBgImageView.superview != window) {
+        [window insertSubview:self.customBgImageView atIndex:0];
+    } else {
+        [window sendSubviewToBack:self.customBgImageView];
+    }
+    if (!self.customBgClearedViews) {
+        self.customBgClearedViews =
+            [NSMapTable weakToStrongObjectsMapTable];
+    }
+
+    UITraitCollection *trait = window.traitCollection;
+    CGSize winSize = window.bounds.size;
+    NSInteger visited = 0, cleared = 0, suspect = 0;
+    // Iterative walk with a hard cap; page-sized layers only.
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithArray:window.subviews];
+    while (stack.count > 0 && visited < 6000) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if (view == self.customBgImageView) continue;
+        visited++;
+        NSString *cls = NSStringFromClass([view class]);
+        // Never touch: plugin hosts, tab/nav/tool bars, alerts,
+        // cells (cards and list rows keep their own colours),
+        // controls and labels.
+        if (view == self.barHost || view == self.drawnHost ||
+            [view isKindOfClass:[UITabBar class]] ||
+            [view isKindOfClass:[UINavigationBar class]] ||
+            [view isKindOfClass:[UIToolbar class]] ||
+            [view isKindOfClass:[UITableViewCell class]] ||
+            [view isKindOfClass:[UICollectionViewCell class]] ||
+            [view isKindOfClass:[UIControl class]] ||
+            [view isKindOfClass:[UILabel class]] ||
+            [cls hasPrefix:@"CodaPassthrough"] ||
+            [cls hasPrefix:@"CodaMarquee"] ||
+            [cls hasPrefix:@"CodaBarHost"] ||
+            [cls containsString:@"Alert"]) {
+            continue;
+        }
+        CGRect frame = view.frame;
+        BOOL pageSized = frame.size.width >= winSize.width * 0.7 &&
+                         frame.size.height >= winSize.height * 0.5;
+        BOOL isScroll = [view isKindOfClass:[UIScrollView class]];
+        BOOL isRoot = (view == window.rootViewController.view) ||
+                      (view.superview == window);
+        if (pageSized || isScroll || isRoot) {
+            UIColor *bg = view.backgroundColor;
+            UIColor *layerBg = view.layer.backgroundColor
+                ? [UIColor colorWithCGColor:view.layer.backgroundColor] : nil;
+            BOOL clearBg = [self customBgColorIsSystemBase:bg trait:trait];
+            BOOL clearLayer = [self customBgColorIsSystemBase:layerBg trait:trait];
+            if ((clearBg || clearLayer) &&
+                ![self.customBgClearedViews objectForKey:view]) {
+                [self.customBgClearedViews setObject:@{
+                    @"bg": bg ?: [NSNull null],
+                    @"layer": layerBg ?: [NSNull null],
+                } forKey:view];
+            }
+            if (clearBg) { view.backgroundColor = [UIColor clearColor]; cleared++; }
+            if (clearLayer) { view.layer.backgroundColor = NULL; cleared++; }
+            if (!clearBg && !clearLayer && pageSized &&
+                ([cls containsString:@"Drawing"] ||
+                 [cls containsString:@"Graphics"])) {
+                // SwiftUI-drawn opaque layer: cannot clear from
+                // UIKit; counted so the log shows which page
+                // likely still covers the image.
+                suspect++;
+            }
+        }
+        for (UIView *sub in view.subviews) {
+            [stack addObject:sub];
+        }
+    }
+    NSInteger tab = self.tabBarController
+        ? self.tabBarController.selectedIndex : -1;
+    UIViewController *top = window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f opacity=%d%% blur=%d",
+        reason ?: @"-", CodaShortClassName([top class]), (long)tab,
+        trait.userInterfaceStyle == UIUserInterfaceStyleDark ? @"dark" : @"light",
+        (long)cleared, (long)visited, (long)suspect,
+        image.size.width, image.size.height,
+        (int)lround(self.customBgOpacity * 100.0),
+        (int)lround(self.customBgBlurRadius)];
+}
+
 
 /// v1.35 test: focus the Explore page search input. SwiftUI
 /// search fields surface as a UISearchBar or a UITextField
@@ -5369,6 +6145,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.passthroughTargetView = nil;
     }
     [self applyCurrentStyle];
+    // v2.6 test: landscape fully stock, portrait image returns.
+    if (portrait) {
+        [self scheduleCustomBackgroundApply:@"portrait" force:YES];
+        __weak typeof(self) weakBg = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakBg) strongBg = weakBg;
+            if (strongBg) [strongBg scheduleCustomBackgroundApply:@"portrait-settled" force:YES];
+        });
+    } else {
+        [self restoreCustomBackgroundWithReason:@"landscape"];
+    }
     if (portrait && !wasPortrait) {
         // v1.30 flash fix: the immediate apply above can run while
         // SwiftUI is still re-laying out the portrait accessory
@@ -5415,6 +6203,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // handleOrientationIfChanged left the plugin bar in the
     // rotation transition snapshot overlapping the native
     // landscape bar. Tear down now, before the animation.
+    // v2.6 test: custom background is portrait-only; restore
+    // before the rotation animation so no image is in the
+    // landscape snapshot.
+    if ([self deviceIsLandscape]) {
+        [self restoreCustomBackgroundWithReason:@"landscape-pre"];
+    }
     if ([self deviceIsLandscape] && [self isPortraitInterface] &&
         (self.drawnActive || self.barHost.superview ||
          self.drawnHost.superview)) {
@@ -15101,6 +15895,7 @@ static BOOL CodaLensIsIntType(char t) {
 @interface UIViewController (CodaTweakAppear)
 - (void)codaTweak_viewDidAppear:(BOOL)animated;
 - (void)codaTweak_viewWillAppear:(BOOL)animated;
+- (void)codaTweak_traitCollectionDidChange:(UITraitCollection *)previousTraitCollection;
 // TRACE BUILD: log every modal presentation (what is presented, from
 // what, animated or not) so the native mini-player tap's mechanism
 // is visible in the diagnostic log.
@@ -15126,6 +15921,9 @@ static BOOL CodaLensIsIntType(char t) {
     [[CodaTweakManager sharedManager] handleOrientationIfChanged];
     [[CodaTweakManager sharedManager] maintainSafariBar];
     [[CodaTweakManager sharedManager] removeLeakedPluginBarIfNeeded];
+    // v2.6 test: new page may carry a fresh system base layer.
+    [[CodaTweakManager sharedManager]
+        scheduleCustomBackgroundApply:@"page-appear" force:NO];
 }
 
 /// v11: viewWillAppear swizzle — the dismissal-transition trigger.
@@ -15146,6 +15944,19 @@ static BOOL CodaLensIsIntType(char t) {
     if (self.presentingViewController == nil) {
         [[CodaTweakManager sharedManager]
             appearancePageChangeRefresh:@"will-appear"];
+    }
+}
+
+/// v2.6 test: light/dark switch re-applies the custom
+/// background (same image both styles; the system base layers
+/// flip colour and must be re-cleared). Only a real style
+/// change schedules anything.
+- (void)codaTweak_traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [self codaTweak_traitCollectionDidChange:previousTraitCollection];
+    if (previousTraitCollection.userInterfaceStyle !=
+        self.traitCollection.userInterfaceStyle) {
+        [[CodaTweakManager sharedManager]
+            scheduleCustomBackgroundApply:@"trait-change" force:YES];
     }
 }
 
@@ -15188,6 +15999,8 @@ static BOOL CodaLensIsIntType(char t) {
             cancelDismissalShrinkForInteraction:@"tab-switch"];
         [[CodaTweakManager sharedManager]
             appearancePageChangeRefresh:@"tab-switch"];
+        [[CodaTweakManager sharedManager]
+            scheduleCustomBackgroundApply:@"tab-switch" force:NO];
     }
 }
 
@@ -15247,6 +16060,18 @@ static void CodaInstallPresentViewControllerSwizzle(void) {
 /// TRACE BUILD: same exchange for UITabBarController.
 /// setSelectedIndex: — logs tab changes around the native tap.
 /// Base-class exchange (see the category note for the limitation).
+static void CodaInstallTraitChangeSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UIViewController class];
+        Method orig = class_getInstanceMethod(cls, @selector(traitCollectionDidChange:));
+        Method replacement = class_getInstanceMethod(cls, @selector(codaTweak_traitCollectionDidChange:));
+        if (orig && replacement) {
+            method_exchangeImplementations(orig, replacement);
+        }
+    });
+}
+
 static void CodaInstallSelectedIndexSwizzle(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -15366,6 +16191,7 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             // TRACE BUILD: log modal presentations + tab changes.
             CodaInstallPresentViewControllerSwizzle();
             CodaInstallSelectedIndexSwizzle();
+            CodaInstallTraitChangeSwizzle();
             // TRACE BUILD: start the trace now if the diagnostic
             // log was already ON (it persists across launches);
             // otherwise traceStart runs when the switch is flipped.
