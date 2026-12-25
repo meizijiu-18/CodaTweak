@@ -3354,10 +3354,46 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"只在竖屏生效，横屏完全恢复原样。没选图片时打开开关也不会黑屏，会先用系统底色。\n文字颜色跟随 Coda 设置里的深浅设置，自行调整。";
-    }
+    if (section == 0) return nil; // custom footer view below (red last line)
     return @"点下面回到主页，浮动面板里拖透明度和模糊，主页背景实时变化。";
+}
+
+// v2.6 test7: section 0 footer as a custom view so the last
+// sentence sits on its own line in red; the rest keeps the
+// normal footer colour.
+- (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
+    if (section != 0) return nil;
+    UIView *footer = [[UIView alloc] init];
+    UILabel *label = [[UILabel alloc] init];
+    label.numberOfLines = 0;
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
+        initWithString:@"只在竖屏生效，横屏完全恢复原样。没选图片时打开开关也不会黑屏，会先用系统底色。\n"
+            attributes:@{NSForegroundColorAttributeName: [UIColor secondaryLabelColor]}];
+    [text appendAttributedString:[[NSAttributedString alloc]
+        initWithString:@"文字颜色跟随 Coda 设置里的深浅设置，自行调整。"
+            attributes:@{NSForegroundColorAttributeName: [UIColor systemRedColor]}]];
+    label.attributedText = text;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [footer addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.topAnchor constraintEqualToAnchor:footer.topAnchor constant:6],
+        [label.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:36],
+        [label.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-36],
+        [label.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-8],
+    ]];
+    return footer;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    if (section != 0) return UITableViewAutomaticDimension;
+    NSString *text = @"只在竖屏生效，横屏完全恢复原样。没选图片时打开开关也不会黑屏，会先用系统底色。\n文字颜色跟随 Coda 设置里的深浅设置，自行调整。";
+    CGFloat width = tableView.bounds.size.width - 72;
+    CGRect rect = [text boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX)
+                                     options:NSStringDrawingUsesLineFragmentOrigin
+                                  attributes:@{NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote]}
+                                     context:nil];
+    return ceil(rect.size.height) + 14;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
