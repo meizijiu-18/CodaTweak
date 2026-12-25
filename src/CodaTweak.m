@@ -982,6 +982,13 @@ static CGFloat const kCustomBgOverscan = 4.0;
 /// Plain flag read by the UIColor swizzle — no manager access
 /// from a colour getter. Set only while enabled+portrait+image.
 static BOOL CodaCustomBgClearSystemBase = NO;
+/// v2.6 test3: page text colour follows background luminance
+/// (user 2026-12-26). Active only while custom bg is on,
+/// portrait, image present and no presented page (settings
+/// keep stock text). OnDark = effective background is dark,
+/// so label colours return white-based instead of black-based.
+static BOOL CodaCustomBgTextColorActive = NO;
+static BOOL CodaCustomBgTextOnDark = NO;
 /// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
 /// the in-memory diagnostic log is lost when the app dies, so a
 /// crash leaves no plugin log behind. Before acting on a resolved
@@ -2269,6 +2276,9 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, strong) UIImage *customBgCachedImage;
 @property (nonatomic, assign) CGFloat customBgCachedBlur;
 @property (nonatomic, assign) CFAbsoluteTime customBgCachedMtime;
+@property (nonatomic, assign) CGFloat customBgImageLuminance;
+@property (nonatomic, assign) CFAbsoluteTime customBgLuminanceMtime;
+@property (nonatomic, assign) CGFloat customBgLuminanceBlur;
 @property (nonatomic, assign) CFAbsoluteTime customBgLastApplyTime;
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
 @property (nonatomic, assign) BOOL customBgBlurRegenScheduled;
@@ -2817,6 +2827,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (UIImage *)customBgStoredImage;
 - (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy;
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
+- (void)customBgPresentedWillAppear:(BOOL)presented;
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason;
 - (void)beginCustomBgHomeAdjust;
 - (void)presentCustomBgSettingsModally;
@@ -5373,12 +5384,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.customBgImageView) {
         self.customBgImageView.alpha = _customBgOpacity;
     }
+    // Live verdict while dragging (cheap: cached luminance);
+    // SwiftUI picks the flipped label colour up on re-apply.
+    if (self.customBgEnabled && self.customBgLuminanceMtime > 0) {
+        UIWindow *window = [self hostWindow] ?: [self keyWindow];
+        CGFloat base = window.traitCollection.userInterfaceStyle ==
+            UIUserInterfaceStyleDark ? 0.0 : 1.0;
+        CGFloat eff = _customBgOpacity * self.customBgImageLuminance +
+                      (1.0 - _customBgOpacity) * base;
+        CodaCustomBgTextOnDark = eff < 0.45;
+    }
     if (persist) {
         [[NSUserDefaults standardUserDefaults] setDouble:_customBgOpacity
                                                    forKey:kCustomBgOpacityDefaultsKey];
         [[NSUserDefaults standardUserDefaults] synchronize];
         [self diagLog:@"FG custom-bg opacity %d%%",
             (int)lround(_customBgOpacity * 100.0)];
+        if (self.customBgEnabled) {
+            [self scheduleCustomBackgroundApply:@"opacity" force:YES];
+        }
     }
 }
 
@@ -5414,9 +5438,70 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 [strongSelf diagLog:@"FG custom-bg blur-applied radius=%d img=%.0fx%.0f",
                     (int)lround(strongSelf.customBgBlurRadius),
                     image.size.width, image.size.height];
+                [strongSelf scheduleCustomBackgroundApply:@"blur"
+                                                     force:YES];
             });
         });
     });
+}
+
+/// Average perceived luminance (0..1) of the processed
+/// (blurred) image, sampled by drawing it into 32x32. Cached
+/// by (mtime, blur); opacity/trait are applied per verdict.
+- (CGFloat)customBgAverageLuminanceOfImage:(UIImage *)image {
+    CFAbsoluteTime mtime = [self customBgImageMtime];
+    CGFloat radius = lround(self.customBgBlurRadius);
+    if (self.customBgLuminanceMtime == mtime && mtime > 0 &&
+        fabs(self.customBgLuminanceBlur - radius) < 0.5) {
+        return self.customBgImageLuminance;
+    }
+    CGFloat lum = 0.5;
+    CGImageRef cg = image.CGImage;
+    if (cg) {
+        const size_t n = 32;
+        uint8_t *px = calloc(n * n, 4);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            px, n, n, 8, n * 4, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        if (ctx) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, n, n), cg);
+            double sum = 0;
+            for (size_t i = 0; i < n * n; i++) {
+                sum += 0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] +
+                       0.0722 * px[i * 4 + 2];
+            }
+            lum = (CGFloat)(sum / (n * n) / 255.0);
+            CGContextRelease(ctx);
+        }
+        CGColorSpaceRelease(cs);
+        free(px);
+    }
+    self.customBgImageLuminance = lum;
+    self.customBgLuminanceMtime = mtime;
+    self.customBgLuminanceBlur = radius;
+    return lum;
+}
+
+/// Effective background luminance = image at current opacity
+/// over the system base (white light / black dark). Below
+/// 0.45 the page text goes white-based, above black-based.
+- (void)updateCustomBgTextColorWithImage:(UIImage *)image
+                                  window:(UIWindow *)window
+                               presented:(BOOL)presented {
+    CGFloat lum = [self customBgAverageLuminanceOfImage:image];
+    CGFloat base = window.traitCollection.userInterfaceStyle ==
+        UIUserInterfaceStyleDark ? 0.0 : 1.0;
+    CGFloat eff = self.customBgOpacity * lum +
+                  (1.0 - self.customBgOpacity) * base;
+    CodaCustomBgTextOnDark = eff < 0.45;
+    CodaCustomBgTextColorActive = !presented;
+}
+
+- (void)customBgPresentedWillAppear:(BOOL)presented {
+    if (!self.customBgEnabled || ![self customBgHasImage]) return;
+    if (![self isPortraitInterface]) return;
+    CodaCustomBgTextColorActive = !presented;
 }
 
 /// YES when a colour is the system page base (white/black and
@@ -5443,6 +5528,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// quiet when nothing is applied (landscape calls it often).
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason {
     CodaCustomBgClearSystemBase = NO;
+    CodaCustomBgTextColorActive = NO;
     BOOL hadImage = self.customBgImageView.superview != nil;
     NSUInteger restored = 0;
     if (self.customBgClearedViews) {
@@ -5577,6 +5663,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
          vc; vc = vc.presentedViewController) {
         if (vc.view) [presentedRoots addObject:vc.view];
     }
+    [self updateCustomBgTextColorWithImage:image window:window
+                                 presented:presentedRoots.count > 0];
     if (presentedRoots.count > 0 && self.customBgClearedViews) {
         for (UIView *view in [self.customBgClearedViews keyEnumerator].allObjects) {
             BOOL inPresented = NO;
@@ -5606,12 +5694,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if ([presentedRoots containsObject:view]) continue;
         visited++;
         NSString *cls = NSStringFromClass([view class]);
-        // Never touch: plugin hosts, tab/nav/tool bars, alerts,
-        // cells (cards and list rows keep their own colours),
-        // controls and labels.
+        // Never touch: plugin hosts, alerts, cells (cards and
+        // list rows keep their own colours), controls, labels.
+        // v2.6 test3: nav/tab bar subtrees ARE walked — their
+        // opaque neutral background was the black band above
+        // 音乐库 content and below it (user screenshot
+        // 2026-12-26); buttons/labels inside stay excluded.
         if (view == self.barHost || view == self.drawnHost ||
-            [view isKindOfClass:[UITabBar class]] ||
-            [view isKindOfClass:[UINavigationBar class]] ||
             [view isKindOfClass:[UIToolbar class]] ||
             [view isKindOfClass:[UITableViewCell class]] ||
             [view isKindOfClass:[UICollectionViewCell class]] ||
@@ -5636,7 +5725,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                         frame.size.width >= winSize.width * 0.85;
         BOOL isRoot = (view == window.rootViewController.view) ||
                       (view.superview == window);
-        if (pageSized || isScroll || isRoot) {
+        BOOL isBar = [view isKindOfClass:[UINavigationBar class]] ||
+                     [view isKindOfClass:[UITabBar class]] ||
+                     [view.superview isKindOfClass:[UINavigationBar class]] ||
+                     [view.superview isKindOfClass:[UITabBar class]];
+        if (pageSized || isScroll || isRoot || isBar) {
             UIColor *bg = view.backgroundColor;
             UIColor *layerBg = view.layer.backgroundColor
                 ? [UIColor colorWithCGColor:view.layer.backgroundColor] : nil;
@@ -5674,7 +5767,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         ? self.tabBarController.selectedIndex : -1;
     UIViewController *top = window.rootViewController;
     while (top.presentedViewController) top = top.presentedViewController;
-    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d",
+    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
         reason ?: @"-", CodaShortClassName([top class]), (long)tab,
         trait.userInterfaceStyle == UIUserInterfaceStyleDark ? @"dark" : @"light",
         (long)cleared, (long)visited, (long)suspect,
@@ -5685,7 +5778,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.customBgImageView.frame.size.height,
         winSize.width, winSize.height,
         (int)lround(self.customBgOpacity * 100.0),
-        (int)lround(self.customBgBlurRadius)];
+        (int)lround(self.customBgBlurRadius),
+        CodaCustomBgTextColorActive
+            ? (CodaCustomBgTextOnDark ? @"white" : @"black") : @"stock",
+        self.customBgImageLuminance];
     if (suspectDetail.count > 0) {
         [self diagLog:@"FG custom-bg suspect %@",
             [suspectDetail componentsJoinedByString:@" | "]];
@@ -5771,7 +5867,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UILabel *title = [[UILabel alloc] init];
     title.text = @"自定义背景";
     title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-    title.textColor = [UIColor labelColor];
+    // Panel material follows the trait, so its text keeps the
+    // stock trait colour, not the luminance-flipped label.
+    title.textColor = window.traitCollection.userInterfaceStyle ==
+        UIUserInterfaceStyleDark ? [UIColor whiteColor]
+                                 : [UIColor blackColor];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [panel.contentView addSubview:title];
     UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -5798,14 +5898,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UILabel *name = [[UILabel alloc] init];
         name.text = names[i];
         name.font = [UIFont systemFontOfSize:15];
-        name.textColor = [UIColor labelColor];
+        name.textColor = window.traitCollection.userInterfaceStyle ==
+            UIUserInterfaceStyleDark ? [UIColor whiteColor]
+                                     : [UIColor blackColor];
         name.translatesAutoresizingMaskIntoConstraints = NO;
         [panel.contentView addSubview:name];
         UILabel *value = [[UILabel alloc] init];
         value.tag = isOpacity ? 9211 : 9212;
         value.font = [UIFont monospacedDigitSystemFontOfSize:14
                                                       weight:UIFontWeightRegular];
-        value.textColor = [UIColor secondaryLabelColor];
+        value.textColor = window.traitCollection.userInterfaceStyle ==
+            UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.6]
+            : [UIColor colorWithWhite:0.0 alpha:0.6];
         value.textAlignment = NSTextAlignmentRight;
         value.text = isOpacity
             ? [NSString stringWithFormat:@"%d%%", (int)lround(self.customBgOpacity * 100.0)]
@@ -16523,6 +16628,11 @@ static BOOL CodaLensIsIntType(char t) {
         [[CodaTweakManager sharedManager]
             appearancePageChangeRefresh:@"will-appear"];
     }
+    // v2.6 test3: presented pages (settings) keep stock text
+    // colour; the page underneath gets the luminance verdict
+    // back as the sheet dismisses. Flag flip only, no scan.
+    [[CodaTweakManager sharedManager]
+        customBgPresentedWillAppear:self.presentingViewController != nil];
 }
 
 /// v2.6 test: light/dark switch re-applies the custom
@@ -16708,12 +16818,56 @@ static void CodaInstallNowPlayingInfoSwizzle(void) {
 /// keep their explicit grouped background.
 @interface UIColor (CodaTweakCustomBg)
 + (UIColor *)codaTweak_systemBackgroundColor;
++ (UIColor *)codaTweak_labelColor;
++ (UIColor *)codaTweak_secondaryLabelColor;
++ (UIColor *)codaTweak_tertiaryLabelColor;
++ (UIColor *)codaTweak_quaternaryLabelColor;
++ (UIColor *)codaTweak_placeholderTextColor;
 @end
 
 @implementation UIColor (CodaTweakCustomBg)
 + (UIColor *)codaTweak_systemBackgroundColor {
     if (CodaCustomBgClearSystemBase) return [UIColor clearColor];
     return [self codaTweak_systemBackgroundColor];
+}
+/// v2.6 test3: page text follows background luminance. Only
+/// the label family flips (primary/secondary/tertiary/
+/// quaternary/placeholder, same alphas as the system dark/
+/// light variants); cards, covers and the bottom bar's own
+/// colour logic do not read these.
++ (UIColor *)codaTweak_labelColor {
+    if (CodaCustomBgTextColorActive)
+        return CodaCustomBgTextOnDark ? [UIColor whiteColor]
+                                      : [UIColor blackColor];
+    return [self codaTweak_labelColor];
+}
++ (UIColor *)codaTweak_secondaryLabelColor {
+    if (CodaCustomBgTextColorActive)
+        return CodaCustomBgTextOnDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.6]
+            : [UIColor colorWithWhite:0.0 alpha:0.6];
+    return [self codaTweak_secondaryLabelColor];
+}
++ (UIColor *)codaTweak_tertiaryLabelColor {
+    if (CodaCustomBgTextColorActive)
+        return CodaCustomBgTextOnDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.3]
+            : [UIColor colorWithWhite:0.0 alpha:0.3];
+    return [self codaTweak_tertiaryLabelColor];
+}
++ (UIColor *)codaTweak_quaternaryLabelColor {
+    if (CodaCustomBgTextColorActive)
+        return CodaCustomBgTextOnDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.18]
+            : [UIColor colorWithWhite:0.0 alpha:0.18];
+    return [self codaTweak_quaternaryLabelColor];
+}
++ (UIColor *)codaTweak_placeholderTextColor {
+    if (CodaCustomBgTextColorActive)
+        return CodaCustomBgTextOnDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.3]
+            : [UIColor colorWithWhite:0.0 alpha:0.3];
+    return [self codaTweak_placeholderTextColor];
 }
 @end
 
@@ -16724,6 +16878,22 @@ static void CodaInstallCustomBgColorSwizzle(void) {
         Method orig = class_getClassMethod(cls, @selector(systemBackgroundColor));
         Method repl = class_getClassMethod(cls, @selector(codaTweak_systemBackgroundColor));
         if (orig && repl) method_exchangeImplementations(orig, repl);
+        SEL pairs[][2] = {
+            {@selector(labelColor), @selector(codaTweak_labelColor)},
+            {@selector(secondaryLabelColor),
+             @selector(codaTweak_secondaryLabelColor)},
+            {@selector(tertiaryLabelColor),
+             @selector(codaTweak_tertiaryLabelColor)},
+            {@selector(quaternaryLabelColor),
+             @selector(codaTweak_quaternaryLabelColor)},
+            {@selector(placeholderTextColor),
+             @selector(codaTweak_placeholderTextColor)},
+        };
+        for (int i = 0; i < 5; i++) {
+            Method o = class_getClassMethod(cls, pairs[i][0]);
+            Method r = class_getClassMethod(cls, pairs[i][1]);
+            if (o && r) method_exchangeImplementations(o, r);
+        }
     });
 }
 
