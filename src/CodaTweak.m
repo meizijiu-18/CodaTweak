@@ -5239,6 +5239,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.customBgCachedImage = nil;
         return nil;
     }
+    // v2.6 test3: shave 2px off every edge before anything
+    // else. Images saved by test/test2 may already carry the
+    // fractional-size white column baked into the file; the
+    // crop removes it without the user re-picking the photo.
+    // Composition shift is sub-perceptual (2px of ~1000).
+    if (image.CGImage) {
+        size_t pw = CGImageGetWidth(image.CGImage);
+        size_t ph = CGImageGetHeight(image.CGImage);
+        if (pw > 16 && ph > 16) {
+            CGImageRef cropped = CGImageCreateWithImageInRect(
+                image.CGImage, CGRectMake(2, 2, pw - 4, ph - 4));
+            if (cropped) {
+                image = [UIImage imageWithCGImage:cropped scale:1.0
+                    orientation:image.imageOrientation];
+                CGImageRelease(cropped);
+            }
+        }
+    }
     image = [self customBgDownscaledImage:image maxDim:1200];
     image = [self customBgBlurredImage:image radius:radius];
     self.customBgCachedImage = image;
