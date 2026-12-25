@@ -2281,10 +2281,20 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) CGFloat customBgLuminanceBlur;
 @property (nonatomic, assign) CFAbsoluteTime customBgLastApplyTime;
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
-@property (nonatomic, assign) BOOL customBgBlurRegenScheduled;
 @property (nonatomic, assign) CFAbsoluteTime customBgLaunchT0;
 @property (nonatomic, assign) BOOL customBgFirstApplyLogged;
 @property (nonatomic, strong) UIVisualEffectView *customBgPanel;
+// v2.6 test6: blur-drag preview. A small (<=600px) unblurred
+// base is cached and blurred off-main at the scaled radius
+// while the slider drags, crossfaded over the full image;
+// the full-size image is regenerated once on release.
+@property (nonatomic, strong) UIImageView *customBgBlurPreviewView;
+@property (nonatomic, strong) UIImage *customBgBlurPreviewBase;
+@property (nonatomic, assign) CFAbsoluteTime customBgBlurPreviewBaseMtime;
+@property (nonatomic, assign) CGFloat customBgBlurPreviewScale;
+@property (nonatomic, assign) NSInteger customBgBlurPreviewGeneration;
+@property (nonatomic, assign) BOOL customBgBlurPreviewInFlight;
+@property (nonatomic, assign) BOOL customBgBlurPreviewDirty;
 @property (nonatomic, copy) NSString *cachedSongTitle;
 @property (nonatomic, copy) NSString *cachedSongArtist;
 @property (nonatomic, copy) NSString *cachedSongAlbum;
@@ -3345,7 +3355,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"只在竖屏生效，横屏完全恢复原样。浅色和深色共用同一张图片，换掉页面那层白底/黑底。没选图片时打开开关也不会黑屏，会先用系统底色。文字颜色跟随 Coda 设置里的深浅设置，自行调整。";
+        return @"只在竖屏生效，横屏完全恢复原样。没选图片时打开开关也不会黑屏，会先用系统底色。文字颜色跟随 Coda 设置里的深浅设置，自行调整。";
     }
     return @"点下面回到主页，浮动面板里拖透明度和模糊，主页背景实时变化。";
 }
@@ -5138,7 +5148,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// outside the image. Manual extension cannot sample outside:
 /// every padded pixel is a real edge pixel.
 - (UIImage *)customBgBlurredImage:(UIImage *)image radius:(CGFloat)radius {
-    if (radius < 0.5 || !image) return image;
+    if (radius < 0.05 || !image) return image; // test6: fractional radii stay continuous
     CGImageRef cgIn = image.CGImage;
     if (!cgIn) return image;
     size_t pw = CGImageGetWidth(cgIn), ph = CGImageGetHeight(cgIn);
@@ -5231,10 +5241,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (UIImage *)customBgProcessedImage {
     NSString *path = [self customBgImagePath];
     CFAbsoluteTime mtime = [self customBgImageMtime];
-    CGFloat radius = lround(self.customBgBlurRadius);
+    // test6: fractional radius (was lround — integer steps were
+    // part of the jumpy drag). Saved values keep their meaning:
+    // radius is still 0..40 in the same pixel space.
+    CGFloat radius = self.customBgBlurRadius;
     if (self.customBgCachedImage &&
         self.customBgCachedMtime == mtime &&
-        fabs(self.customBgCachedBlur - radius) < 0.5) {
+        fabs(self.customBgCachedBlur - radius) < 0.01) {
         return self.customBgCachedImage;
     }
     NSData *data = [NSData dataWithContentsOfFile:path];
@@ -5285,6 +5298,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *path = [self customBgImagePath];
     BOOL ok = [data writeToFile:path atomically:YES];
     self.customBgCachedImage = nil; // old cache dropped
+    self.customBgBlurPreviewBase = nil;
+    self.customBgBlurPreviewGeneration++;
     [self diagLog:@"FG custom-bg saved ok=%d bytes=%lu img=%.0fx%.0f",
         (int)ok, (unsigned long)data.length,
         scaled.size.width, scaled.size.height];
@@ -5351,12 +5366,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.customBgImageView.frame = CGRectMake(
         win.width / 2.0 - cx * dispW,
         win.height / 2.0 - cy * dispH, dispW, dispH);
+    if (self.customBgBlurPreviewView.superview) {
+        self.customBgBlurPreviewView.frame = self.customBgImageView.frame;
+    }
 }
 
 - (void)clearCustomBgImage {
     [[NSFileManager defaultManager]
         removeItemAtPath:[self customBgImagePath] error:nil];
     self.customBgCachedImage = nil;
+    self.customBgBlurPreviewBase = nil;
+    self.customBgBlurPreviewGeneration++;
+    [self.customBgBlurPreviewView removeFromSuperview];
     _customBgScale = 1.0; _customBgCenterX = 0.5; _customBgCenterY = 0.5;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d removeObjectForKey:kCustomBgScaleDefaultsKey];
@@ -5406,6 +5427,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.customBgImageView) {
         self.customBgImageView.alpha = _customBgOpacity;
     }
+    if (self.customBgBlurPreviewView.superview) {
+        self.customBgBlurPreviewView.alpha = _customBgOpacity;
+    }
     // Live verdict while dragging (cheap: cached luminance);
     // SwiftUI picks the flipped label colour up on re-apply.
     if (self.customBgEnabled && self.customBgLuminanceMtime > 0) {
@@ -5428,41 +5452,171 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
-/// Blur changes regenerate the pre-processed image off the main
-/// thread, debounced while the slider drags.
-- (void)setCustomBgBlurRadius:(CGFloat)radius persist:(BOOL)persist {
-    _customBgBlurRadius = MIN(MAX(radius, 0.0), 40.0);
-    if (persist) {
-        [[NSUserDefaults standardUserDefaults] setDouble:_customBgBlurRadius
-                                                   forKey:kCustomBgBlurDefaultsKey];
-        [[NSUserDefaults standardUserDefaults] synchronize];
-        [self diagLog:@"FG custom-bg blur %d", (int)lround(_customBgBlurRadius)];
+/// v2.6 test6 slider mapping. Stored radius keeps its old
+/// meaning (0..40, same pixel space, old saved values open
+/// with the identical effect and the label shows the same
+/// number), but slider travel is quadratic: radius = 40*t^2.
+/// The first half of the travel covers radius 0..10 and 61%
+/// of the travel covers 0..15 — the slight-to-moderate range
+/// where a radius step is most visible gets fine control;
+/// large radii, where one step barely shows, take the rest.
+- (CGFloat)customBgBlurRadiusForSliderValue:(float)t {
+    CGFloat v = MIN(MAX((CGFloat)t, 0.0), 1.0);
+    return 40.0 * v * v;
+}
+- (float)customBgSliderValueForBlurRadius:(CGFloat)radius {
+    return (float)sqrt(MIN(MAX(radius, 0.0), 40.0) / 40.0);
+}
+
+/// Small unblurred base for drag previews, cached by mtime.
+/// Also records preview/full pixel scale so the preview blur
+/// radius matches the full image's visual radius.
+- (UIImage *)customBgBlurPreviewBaseImage {
+    CFAbsoluteTime mtime = [self customBgImageMtime];
+    if (self.customBgBlurPreviewBase &&
+        self.customBgBlurPreviewBaseMtime == mtime) {
+        return self.customBgBlurPreviewBase;
     }
-    if (!self.customBgEnabled || ![self customBgHasImage]) return;
-    if (self.customBgBlurRegenScheduled) return;
-    self.customBgBlurRegenScheduled = YES;
+    NSData *data = [NSData dataWithContentsOfFile:[self customBgImagePath]];
+    UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
+    if (!image) return nil;
+    if (image.CGImage) {
+        size_t pw = CGImageGetWidth(image.CGImage);
+        size_t ph = CGImageGetHeight(image.CGImage);
+        if (pw > 16 && ph > 16) {
+            CGImageRef cropped = CGImageCreateWithImageInRect(
+                image.CGImage, CGRectMake(2, 2, pw - 4, ph - 4));
+            if (cropped) {
+                image = [UIImage imageWithCGImage:cropped scale:1.0
+                    orientation:image.imageOrientation];
+                CGImageRelease(cropped);
+            }
+        }
+    }
+    CGFloat shavedLongest = MAX(image.size.width, image.size.height);
+    CGFloat fullLongest = MIN(shavedLongest, 1200.0);
+    UIImage *base = [self customBgDownscaledImage:image maxDim:600];
+    CGFloat previewLongest = MAX(base.size.width, base.size.height);
+    self.customBgBlurPreviewScale =
+        fullLongest > 0 ? previewLongest / fullLongest : 1.0;
+    self.customBgBlurPreviewBase = base;
+    self.customBgBlurPreviewBaseMtime = mtime;
+    return base;
+}
+
+/// Drag preview: blur the small base off-main, latest radius
+/// wins (a generation in flight is not queued behind; when it
+/// lands it re-runs only if the slider moved on), then
+/// crossfade over the full image. No tree walk, no apply —
+/// the home page underneath is untouched while dragging.
+- (void)scheduleCustomBgBlurPreview {
+    if (self.customBgBlurPreviewInFlight) return;
+    self.customBgBlurPreviewInFlight = YES;
+    NSInteger generation = self.customBgBlurPreviewGeneration;
+    CGFloat radius = self.customBgBlurRadius;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    static dispatch_queue_t previewQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        previewQueue = dispatch_queue_create(
+            "coda.custombg.blur-preview", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(previewQueue, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        strongSelf.customBgBlurRegenScheduled = NO;
-        if (!strongSelf.customBgEnabled) return;
+        UIImage *base = [strongSelf customBgBlurPreviewBaseImage];
+        UIImage *preview = base
+            ? [strongSelf customBgBlurredImage:base
+                radius:radius * strongSelf.customBgBlurPreviewScale]
+            : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            strongSelf.customBgBlurPreviewInFlight = NO;
+            if (generation != strongSelf.customBgBlurPreviewGeneration) {
+                return; // superseded (release/clear/new image)
+            }
+            if (!strongSelf.customBgEnabled || !preview ||
+                !strongSelf.customBgImageView.superview) {
+                return;
+            }
+            UIWindow *window = strongSelf.customBgImageView.superview;
+            if (!strongSelf.customBgBlurPreviewView) {
+                UIImageView *pv = [[UIImageView alloc] init];
+                pv.contentMode = UIViewContentModeScaleToFill;
+                pv.clipsToBounds = YES;
+                pv.userInteractionEnabled = NO;
+                pv.autoresizingMask = UIViewAutoresizingNone;
+                strongSelf.customBgBlurPreviewView = pv;
+            }
+            UIImageView *pv = strongSelf.customBgBlurPreviewView;
+            pv.frame = strongSelf.customBgImageView.frame;
+            if (pv.superview != window) {
+                pv.alpha = 0.0;
+                [window insertSubview:pv
+                         aboveSubview:strongSelf.customBgImageView];
+            }
+            CATransition *fade = [CATransition animation];
+            fade.type = kCATransitionFade;
+            fade.duration = 0.12;
+            [pv.layer addAnimation:fade forKey:@"customBgBlurFade"];
+            pv.image = preview;
+            pv.alpha = strongSelf.customBgOpacity;
+            // Slider moved while this preview was rendering:
+            // render the newest radius right away.
+            if (fabs(strongSelf.customBgBlurRadius - radius) > 0.05) {
+                [strongSelf scheduleCustomBgBlurPreview];
+            }
+        });
+    });
+}
+
+/// Blur: dragging shows the small-image preview live (above);
+/// releasing regenerates the full-size image once, swaps it
+/// in under the preview, then fades the preview away and
+/// re-applies once. (test5 debounced 0.25s then regenerated
+/// the whole 1200px image per step — the jumpy drag.)
+- (void)setCustomBgBlurRadius:(CGFloat)radius persist:(BOOL)persist {
+    _customBgBlurRadius = MIN(MAX(radius, 0.0), 40.0);
+    if (!persist) {
+        if (self.customBgEnabled && [self customBgHasImage]) {
+            self.customBgBlurPreviewDirty = YES;
+            [self scheduleCustomBgBlurPreview];
+        }
+        return;
+    }
+    [[NSUserDefaults standardUserDefaults] setDouble:_customBgBlurRadius
+                                               forKey:kCustomBgBlurDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG custom-bg blur %.1f", _customBgBlurRadius];
+    self.customBgBlurPreviewDirty = NO;
+    self.customBgBlurPreviewGeneration++; // stale previews drop
+    if (!self.customBgEnabled || ![self customBgHasImage]) {
+        [self.customBgBlurPreviewView removeFromSuperview];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
         // Force regeneration at the settled radius, off-main.
         strongSelf.customBgCachedImage = nil;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            UIImage *image = [strongSelf customBgProcessedImage];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!strongSelf.customBgEnabled || !image) return;
-                if (strongSelf.customBgImageView) {
-                    strongSelf.customBgImageView.image = image;
-                }
-                [strongSelf diagLog:@"FG custom-bg blur-applied radius=%d img=%.0fx%.0f",
-                    (int)lround(strongSelf.customBgBlurRadius),
-                    image.size.width, image.size.height];
-                [strongSelf scheduleCustomBackgroundApply:@"blur"
-                                                     force:YES];
-            });
+        UIImage *image = [strongSelf customBgProcessedImage];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!strongSelf.customBgEnabled || !image) return;
+            if (strongSelf.customBgImageView) {
+                strongSelf.customBgImageView.image = image;
+                [strongSelf layoutCustomBgImageViewInWindow:
+                    strongSelf.customBgImageView.superview ?: [strongSelf hostWindow]
+                    image:image];
+            }
+            [UIView animateWithDuration:0.15 animations:^{
+                strongSelf.customBgBlurPreviewView.alpha = 0.0;
+            } completion:^(BOOL finished) {
+                [strongSelf.customBgBlurPreviewView removeFromSuperview];
+            }];
+            [strongSelf diagLog:@"FG custom-bg blur-applied radius=%.1f img=%.0fx%.0f",
+                strongSelf.customBgBlurRadius,
+                image.size.width, image.size.height];
+            [strongSelf scheduleCustomBackgroundApply:@"blur" force:YES];
         });
     });
 }
@@ -5566,6 +5720,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self.customBgClearedViews removeAllObjects];
     }
     [self.customBgImageView removeFromSuperview];
+    self.customBgBlurPreviewGeneration++;
+    [self.customBgBlurPreviewView removeFromSuperview];
     if ([reason hasPrefix:@"landscape"]) {
         [self.customBgPanel removeFromSuperview];
         self.customBgPanel = nil;
@@ -5745,6 +5901,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     } else {
         [window sendSubviewToBack:self.customBgImageView];
     }
+    if (self.customBgBlurPreviewView.superview == window) {
+        [window insertSubview:self.customBgBlurPreviewView
+                 aboveSubview:self.customBgImageView];
+    }
     if (!self.customBgClearedViews) {
         self.customBgClearedViews =
             [NSMapTable weakToStrongObjectsMapTable];
@@ -5790,7 +5950,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     while (stack.count > 0 && visited < 6000) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
-        if (view == self.customBgImageView) continue;
+        if (view == self.customBgImageView ||
+            view == self.customBgBlurPreviewView) continue;
         if ([presentedRoots containsObject:view]) continue;
         visited++;
         NSString *cls = NSStringFromClass([view class]);
@@ -6025,14 +6186,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         value.textAlignment = NSTextAlignmentRight;
         value.text = isOpacity
             ? [NSString stringWithFormat:@"%d%%", (int)lround(self.customBgOpacity * 100.0)]
-            : [NSString stringWithFormat:@"%d", (int)lround(self.customBgBlurRadius)];
+            : [NSString stringWithFormat:@"%.1f", self.customBgBlurRadius];
         value.translatesAutoresizingMaskIntoConstraints = NO;
         [panel.contentView addSubview:value];
         UISlider *slider = [[UISlider alloc] init];
         slider.minimumValue = 0.0f;
-        slider.maximumValue = isOpacity ? 1.0f : 40.0f;
+        slider.maximumValue = 1.0f;
+        // test6: blur travel is quadratic (see mapping above);
+        // opacity travel is untouched.
         slider.value = isOpacity ? (float)self.customBgOpacity
-                                 : (float)self.customBgBlurRadius;
+            : [self customBgSliderValueForBlurRadius:self.customBgBlurRadius];
         slider.continuous = YES;
         [slider addTarget:self
                    action:isOpacity ? @selector(customBgPanelOpacityChanged:)
@@ -6081,16 +6244,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)customBgPanelBlurChanged:(UISlider *)sender {
+    CGFloat radius = [self customBgBlurRadiusForSliderValue:sender.value];
     [self customBgPanelValueLabel:9212].text =
-        [NSString stringWithFormat:@"%d", (int)lround(sender.value)];
-    [self setCustomBgBlurRadius:sender.value persist:NO];
+        [NSString stringWithFormat:@"%.1f", radius];
+    [self setCustomBgBlurRadius:radius persist:NO];
 }
 
 - (void)customBgPanelBlurEnded:(UISlider *)sender {
-    [self setCustomBgBlurRadius:sender.value persist:YES];
+    [self setCustomBgBlurRadius:
+        [self customBgBlurRadiusForSliderValue:sender.value] persist:YES];
 }
 
 - (void)customBgPanelDone {
+    if (self.customBgBlurPreviewDirty) {
+        [self setCustomBgBlurRadius:self.customBgBlurRadius persist:YES];
+    }
     [self.customBgPanel removeFromSuperview];
     self.customBgPanel = nil;
     [self diagLog:@"FG custom-bg panel done opacity=%d%% blur=%d",
