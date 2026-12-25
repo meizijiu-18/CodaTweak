@@ -1,0 +1,20 @@
+name: Build dylib only (test fallback)
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dylib (arm64, min iOS 16.0)
+        run: |
+          xcodebuild -version
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/CodaTweak.m -o CodaTweak.o
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -c src/WidgetBridge.m -o WidgetBridge.o
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -O -emit-library -o CodaTweak.dylib src/WidgetReload.swift CodaTweak.o WidgetBridge.o -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaTweak.dylib -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework MediaPlayer -framework AVFoundation -framework WidgetKit -framework PhotosUI -framework CoreImage
+          file CodaTweak.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodaTweak-dylib-only
+          path: CodaTweak.dylib
+          retention-days: 14
