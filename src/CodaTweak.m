@@ -2779,6 +2779,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)appearancePageChangeRefresh:(NSString *)reason;
 - (void)scheduleAppearanceDelayedRecheck:(NSString *)reason;
 - (NSInteger)appearanceCurrentNavDepth;
+- (NSInteger)customBgNavDepthDeep;
 - (void)cancelDismissalShrinkForInteraction:(NSString *)reason;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
@@ -6091,6 +6092,29 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self diagLog:@"FG custom-bg first-apply reason=%@ launchMs=%.1f",
             reason ?: @"-",
             (CFAbsoluteTimeGetCurrent() - self.customBgLaunchT0) * 1000.0];
+    }
+    // v2.6 test9: a page-appear/tab-switch apply on a pushed
+    // detail page is a genuine page change; open the
+    // immediate recolour window for the re-resolve below so
+    // the hold rule cannot keep the root verdict on the
+    // detail page when the will-appear phases sampled the
+    // transition (or the depth reading lagged the push).
+    // Root pages keep the coda-setting gate; custom bg off
+    // never reaches apply, so the stock path is unchanged.
+    if (self.customBgEnabled &&
+        ([reason isEqualToString:@"page-appear"] ||
+         [reason isEqualToString:@"tab-switch"]) &&
+        [self customBgNavDepthDeep] > 1) {
+        CFAbsoluteTime nowApply = CFAbsoluteTimeGetCurrent();
+        self.appearancePageRefreshUntil = nowApply + 0.6;
+        self.appearanceScrollFreezeUntil = 0;
+        self.appearanceSampleTime = 0;
+        self.appearancePendingStyle =
+            UIUserInterfaceStyleUnspecified;
+        [self diagLog:@"FG custom-bg detail-apply refresh "
+            "reason=%@ deep=%ld keep=%ld",
+            reason ?: @"-", (long)[self customBgNavDepthDeep],
+            (long)self.sharedAppearanceStyle];
     }
     // v2.6 test5: image/opacity/blur/page changes must not move
     // the ordinary-page bar verdict; re-resolve now so a bar
@@ -11689,6 +11713,51 @@ static void collectAccessibleElementsInView(UIView *view,
     return best;
 }
 
+/// v2.6 test9: deep variant for the custom-background
+/// ordinary-page gate only. User report 2026-12-26: custom
+/// bg on, cold start, first push into a playlist/album
+/// detail page left the bar in the root verdict; after a
+/// tab switch the same push recoloured; custom bg off was
+/// always correct. The gate above distinguishes root from
+/// detail solely by appearanceCurrentNavDepth <= 1, and
+/// that search caps at 64 view controllers — on the first
+/// push the SwiftUI stack's nav controller can sit beyond
+/// the cap (or not be parented yet), so depth reads 0/1 on
+/// a detail page and the gate wrongly holds the bar at
+/// Coda's light/dark setting there. This search walks the
+/// selected tab's subtree with a far larger cap and also
+/// counts a nav controller whose top page is in a window.
+/// Custom-bg-on only; the off path never calls it, so the
+/// stock resolver is unchanged.
+- (NSInteger)customBgNavDepthDeep {
+    UITabBarController *tabs = self.tabBarController;
+    UIViewController *sel = tabs.selectedViewController;
+    if (!sel) return 0;
+    NSInteger best = 0;
+    NSMutableArray<UIViewController *> *queue =
+        [NSMutableArray arrayWithObject:sel];
+    if (sel.navigationController)
+        [queue addObject:sel.navigationController];
+    NSMutableSet<UIViewController *> *seenSet =
+        [NSMutableSet set];
+    NSUInteger seen = 0;
+    while (queue.count > 0 && seen < 1024) {
+        UIViewController *vc = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if ([seenSet containsObject:vc]) continue;
+        [seenSet addObject:vc];
+        seen++;
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            UINavigationController *nav =
+                (UINavigationController *)vc;
+            NSInteger d = (NSInteger)nav.viewControllers.count;
+            if (d > best) best = d;
+        }
+        [queue addObjectsFromArray:vc.childViewControllers];
+    }
+    return best;
+}
+
 /// Shared appearance verdict for drawn + Safari hosts.
 /// Luminance first (light >= 0.60, dark <= 0.40, middle
 /// band keeps the current style — hysteresis), traits
@@ -11949,10 +12018,36 @@ static void collectAccessibleElementsInView(UIView *view,
     // style is never touched (native bar stays stock); with
     // custom bg off / no image this gate never fires and the
     // resolver below is byte-for-byte the test4 path.
+    // v2.6 test9: root means deep depth exactly 1 (or no
+    // tab controller yet at launch, when no detail page can
+    // exist). Depth 0/unknown with tabs present no longer
+    // gates — it falls through to the luminance verdict
+    // below instead of holding a detail page at the root
+    // verdict. Gate decisions log (throttled) with both
+    // depth readings so a returned log proves which page
+    // kind the resolver thought it was on.
+    NSInteger customBgDepthOld = -1;
+    NSInteger customBgDepthDeep = -1;
+    BOOL customBgGate = NO;
     if (self.customBgEnabled && [self customBgHasImage] &&
         [self isPortraitInterface] &&
-        winStyle != UIUserInterfaceStyleUnspecified &&
-        [self appearanceCurrentNavDepth] <= 1) {
+        winStyle != UIUserInterfaceStyleUnspecified) {
+        customBgDepthOld = [self appearanceCurrentNavDepth];
+        customBgDepthDeep = [self customBgNavDepthDeep];
+        customBgGate = (tabs == nil || customBgDepthDeep == 1);
+        static CFAbsoluteTime lastGateLog = 0;
+        CFAbsoluteTime nowGate = CFAbsoluteTimeGetCurrent();
+        if (nowGate - lastGateLog > 2.0) {
+            lastGateLog = nowGate;
+            [self diagLog:@"FG custom-bg bar-gate fire=%d "
+                "depth=%ld deep=%ld sel=%ld win=%ld keep=%ld",
+                (int)customBgGate, (long)customBgDepthOld,
+                (long)customBgDepthDeep,
+                (long)(tabs ? tabs.selectedIndex : -1),
+                (long)winStyle, (long)current];
+        }
+    }
+    if (customBgGate) {
         if (scroll != nil) {
             self.appearanceLastScroll = scroll;
             self.appearanceLastOffset = scroll.contentOffset;
@@ -11964,9 +12059,9 @@ static void collectAccessibleElementsInView(UIView *view,
         self.appearancePendingStyle = UIUserInterfaceStyleUnspecified;
         if (outDetail)
             *outDetail = [NSString stringWithFormat:
-                @"src=coda-setting result=%ld win=%ld depth=%ld",
+                @"src=coda-setting result=%ld win=%ld depth=%ld deep=%ld",
                 (long)winStyle, (long)winStyle,
-                (long)[self appearanceCurrentNavDepth]];
+                (long)customBgDepthOld, (long)customBgDepthDeep];
         return winStyle;
     }
     // v1.32 test1 scroll freeze (see property note):
@@ -12358,21 +12453,45 @@ static void collectAccessibleElementsInView(UIView *view,
                                 delay:(double)delay
                                reason:(NSString *)reason
                                 retry:(NSInteger)retry {
-    if (generation != self.appearanceRecheckGeneration) return;
+    if (generation != self.appearanceRecheckGeneration) {
+        if (self.customBgEnabled && [self customBgHasImage])
+            [self diagLog:@"FG custom-bg recheck-skip "
+                "why=generation delay=%.1f reason=%@",
+                delay, reason ?: @"-"];
+        return;
+    }
     if (![self isPortraitInterface]) return;
     UITabBarController *tabs = self.tabBarController;
     if (tabs.presentedViewController != nil ||
-        tabs.selectedViewController.presentedViewController != nil)
+        tabs.selectedViewController.presentedViewController != nil) {
+        if (self.customBgEnabled && [self customBgHasImage])
+            [self diagLog:@"FG custom-bg recheck-skip "
+                "why=modal delay=%.1f reason=%@ deep=%ld",
+                delay, reason ?: @"-",
+                (long)[self customBgNavDepthDeep]];
         return;
+    }
     if (CFAbsoluteTimeGetCurrent() <
-            self.appearanceModalExitGraceUntil)
+            self.appearanceModalExitGraceUntil) {
+        if (self.customBgEnabled && [self customBgHasImage])
+            [self diagLog:@"FG custom-bg recheck-skip "
+                "why=modal-grace delay=%.1f reason=%@ deep=%ld",
+                delay, reason ?: @"-",
+                (long)[self customBgNavDepthDeep]];
         return;
+    }
     // Trait freeze: a probe must never re-open judgement
     // on the frozen page (probes deferred by scrolling
     // landing after the old finite window were the flip).
     if (self.appearanceTraitFreezeStyle !=
-            UIUserInterfaceStyleUnspecified)
+            UIUserInterfaceStyleUnspecified) {
+        if (self.customBgEnabled && [self customBgHasImage])
+            [self diagLog:@"FG custom-bg recheck-skip "
+                "why=trait-freeze delay=%.1f reason=%@ deep=%ld",
+                delay, reason ?: @"-",
+                (long)[self customBgNavDepthDeep]];
         return;
+    }
     // v1.33 re-issue: a probe landing mid-scroll samples
     // cards, not the page background, and could flip the
     // verdict the immediate window just settled (iOS 26
@@ -12429,6 +12548,26 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)appearancePageChangeRefresh:(NSString *)reason {
     if (![self isPortraitInterface]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // v2.6 test9 diagnostic (custom bg on only): one line
+    // per page-change trigger with both depth readings and
+    // every freeze that could suppress the recolour, so
+    // cold-start -> detail -> tab switch -> detail can be
+    // read straight off the log.
+    if (self.customBgEnabled && [self customBgHasImage]) {
+        UITabBarController *tabsLog = self.tabBarController;
+        [self diagLog:@"FG custom-bg page-refresh reason=%@ "
+            "depth=%ld deep=%ld sel=%ld keep=%ld traitFreeze=%ld "
+            "modalFrozen=%d grace=%.2f",
+            reason ?: @"-",
+            (long)[self appearanceCurrentNavDepth],
+            (long)[self customBgNavDepthDeep],
+            (long)(tabsLog ? tabsLog.selectedIndex : -1),
+            (long)self.sharedAppearanceStyle,
+            (long)self.appearanceTraitFreezeStyle,
+            (int)self.appearanceModalFrozen,
+            self.appearanceModalExitGraceUntil > now
+                ? self.appearanceModalExitGraceUntil - now : 0.0];
+    }
     // Trait freeze: will-appear bursts on the frozen page
     // (lazy hosting controllers while scrolling) must not
     // re-open the immediate window. A tab switch or a
