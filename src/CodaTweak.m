@@ -2843,6 +2843,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)prepareCustomBgForLaunch;
 - (void)customBgEarlyApply:(NSNotification *)note;
 - (void)customBgPresentedWillAppear:(BOOL)presented;
+- (void)customBgMakePresentedPanelOpaque:(UIViewController *)vc
+                                   phase:(NSString *)phase;
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason;
 - (void)beginCustomBgHomeAdjust;
 - (void)presentCustomBgSettingsModally;
@@ -3621,7 +3623,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.6";
+    self.title = @"CodaTweak v2.6 测试版";
     return self;
 }
 
@@ -5718,6 +5720,77 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.customBgEnabled || ![self customBgHasImage]) return;
     if (![self isPortraitInterface]) return;
     CodaCustomBgTextColorActive = !presented;
+}
+
+/// v2.6 panel test (2026-12-26, user video + the other
+/// plugin's dylib inspected locally): with the custom
+/// background on, +systemBackgroundColor returns clear
+/// process-wide, so another injected plugin's panel whose
+/// base is [UIColor systemBackgroundColor] (CDTLogViewController
+/// in a UINavigationController, pure UIKit) presented fully
+/// transparent over our settings sheet. Our own settings
+/// use systemGroupedBackgroundColor and were unaffected.
+/// Fix, presented panels only: give the presented root view
+/// (and a navigation controller's top page) an explicit
+/// opaque dynamic base — white in light, black in dark,
+/// built without the swizzled getter — whenever their
+/// background is nil or translucent. Transparent layers
+/// inside the panel (its page base, a UITextView log area
+/// on the same colour) then sit on an opaque base, while
+/// the main pages keep the image showing through and the
+/// clear-base flag is never flipped. Alerts / activity
+/// sheets keep their system dimming/glass, our own pages
+/// and system pickers are already opaque. Runs at
+/// will-appear and re-asserts at did-appear in case the
+/// panel re-sets its base in its own will-appear.
+- (void)customBgMakePresentedPanelOpaque:(UIViewController *)vc
+                                   phase:(NSString *)phase {
+    if (!vc || !self.customBgEnabled || ![self customBgHasImage]) return;
+    if (![self isPortraitInterface]) return;
+    if ([vc isKindOfClass:[UIAlertController class]] ||
+        [vc isKindOfClass:[UIActivityViewController class]] ||
+        [vc isKindOfClass:[PHPickerViewController class]] ||
+        [vc isKindOfClass:[UIImagePickerController class]]) return;
+    UIViewController *top = vc;
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        top = [(UINavigationController *)vc topViewController] ?: vc;
+    }
+    NSString *topCls = NSStringFromClass([top class]);
+    if ([topCls hasPrefix:@"CodaPluginSettings"] ||
+        [topCls hasPrefix:@"CodaCustomBg"]) return;
+    if (!vc.isViewLoaded) return;
+    static UIColor *opaqueBase = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        opaqueBase = [UIColor colorWithDynamicProvider:
+            ^UIColor *(UITraitCollection *trait) {
+            return trait.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? [UIColor blackColor] : [UIColor whiteColor];
+        }];
+    });
+    CGFloat rootAlpha = -1, topAlpha = -1;
+    BOOL setRoot = NO, setTop = NO;
+    UIColor *rootBg = vc.view.backgroundColor;
+    if (rootBg) [rootBg getRed:NULL green:NULL blue:NULL alpha:&rootAlpha];
+    if (!rootBg || rootAlpha < 0.98) {
+        vc.view.backgroundColor = opaqueBase;
+        setRoot = YES;
+    }
+    if (top != vc && top.isViewLoaded) {
+        UIColor *topBg = top.view.backgroundColor;
+        if (topBg) [topBg getRed:NULL green:NULL blue:NULL alpha:&topAlpha];
+        if (!topBg || topAlpha < 0.98) {
+            top.view.backgroundColor = opaqueBase;
+            setTop = YES;
+        }
+    }
+    if (setRoot || setTop || [phase isEqualToString:@"will-appear"]) {
+        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f action=%@",
+            phase ?: @"-", CodaShortClassName([vc class]),
+            CodaShortClassName([top class]), rootAlpha, topAlpha,
+            setRoot && setTop ? @"set-root+top" :
+            setRoot ? @"set-root" : setTop ? @"set-top" : @"none"];
+    }
 }
 
 /// YES when a colour is the system page base (white/black and
@@ -17131,6 +17204,12 @@ static BOOL CodaLensIsIntType(char t) {
     // v2.6 test: new page may carry a fresh system base layer.
     [[CodaTweakManager sharedManager]
         scheduleCustomBackgroundApply:@"page-appear" force:NO];
+    // v2.6 panel test: re-assert the opaque presented base in
+    // case the panel re-set it after our will-appear ran.
+    if (self.presentingViewController != nil) {
+        [[CodaTweakManager sharedManager]
+            customBgMakePresentedPanelOpaque:self phase:@"did-appear"];
+    }
 }
 
 /// v11: viewWillAppear swizzle — the dismissal-transition trigger.
@@ -17157,6 +17236,12 @@ static BOOL CodaLensIsIntType(char t) {
     // back as the sheet dismisses. Flag flip only, no scan.
     [[CodaTweakManager sharedManager]
         customBgPresentedWillAppear:self.presentingViewController != nil];
+    // v2.6 panel test: another plugin's presented panel must
+    // not inherit the clear system base (see manager method).
+    if (self.presentingViewController != nil) {
+        [[CodaTweakManager sharedManager]
+            customBgMakePresentedPanelOpaque:self phase:@"will-appear"];
+    }
 }
 
 /// v2.6 test: light/dark switch re-applies the custom
