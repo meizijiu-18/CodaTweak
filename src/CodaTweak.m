@@ -3141,6 +3141,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, assign) CGFloat fillZoom;
+@property (nonatomic, assign) CGSize lastLayoutSize;
 @end
 
 @implementation CodaCustomBgAdjustViewController
@@ -3223,25 +3224,56 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (self.fillZoom > 0) return; // set once, keep user zoom
     CGSize screen = self.view.bounds.size;
     CGSize img = self.image.size;
-    if (screen.width <= 0 || img.width <= 0 || img.height <= 0) return;
+    if (screen.width <= 0 || screen.height <= 0 ||
+        img.width <= 0 || img.height <= 0) return;
+    // Recompute whenever the bounds size changes, not only on
+    // the first layout: right after picking, this page is
+    // presented while the photo picker is still dismissing, so
+    // the first layout can run at a size smaller than the final
+    // full screen. Locking the fill zoom to that first size
+    // left a black strip on the right of the first adjust
+    // preview (re-entering after saving laid out at full size
+    // and was fine). Scale/centre fractions are preserved
+    // across the recompute, so the composition — and what
+    // 确定 saves — keeps its exact previous meaning.
+    if (self.fillZoom > 0 &&
+        CGSizeEqualToSize(screen, self.lastLayoutSize)) return;
+    CodaTweakManager *manager = [CodaTweakManager sharedManager];
+    CGFloat scale, cx, cy;
+    if (self.fillZoom > 0 && self.scrollView.zoomScale > 0) {
+        CGFloat oldZoom = self.scrollView.zoomScale;
+        scale = MAX(oldZoom / self.fillZoom, 1.0);
+        cx = ((self.scrollView.contentOffset.x +
+               self.lastLayoutSize.width / 2.0) / oldZoom) / img.width;
+        cy = ((self.scrollView.contentOffset.y +
+               self.lastLayoutSize.height / 2.0) / oldZoom) / img.height;
+    } else {
+        scale = self.isNewImage ? 1.0 : MAX(manager.customBgScale, 1.0);
+        cx = self.isNewImage ? 0.5 : manager.customBgCenterX;
+        cy = self.isNewImage ? 0.5 : manager.customBgCenterY;
+    }
+    self.lastLayoutSize = screen;
     // Floor: filling the screen plus the overscan on every
     // side (test3), so no edge can sit inside the screen.
     self.fillZoom = MAX((screen.width + kCustomBgOverscan * 2.0) / img.width,
                         (screen.height + kCustomBgOverscan * 2.0) / img.height);
     self.scrollView.minimumZoomScale = self.fillZoom;
     self.scrollView.maximumZoomScale = self.fillZoom * 4.0;
-    CodaTweakManager *manager = [CodaTweakManager sharedManager];
-    CGFloat scale = self.isNewImage ? 1.0 : MAX(manager.customBgScale, 1.0);
-    CGFloat cx = self.isNewImage ? 0.5 : manager.customBgCenterX;
-    CGFloat cy = self.isNewImage ? 0.5 : manager.customBgCenterY;
     CGFloat zoom = self.fillZoom * scale;
     self.scrollView.zoomScale = zoom;
     CGPoint offset = CGPointMake(cx * img.width * zoom - screen.width / 2.0,
                                  cy * img.height * zoom - screen.height / 2.0);
     self.scrollView.contentOffset = [self clampedOffset:offset zoom:zoom];
+    [manager diagLog:@"FG custom-bg adjust-layout new=%d "
+        "bounds=%.0fx%.0f img=%.0fx%.0f fill=%.4f zoom=%.4f "
+        "offset=%.1f,%.1f disp=%.0fx%.0f",
+        (int)self.isNewImage, screen.width, screen.height,
+        img.width, img.height, self.fillZoom, zoom,
+        self.scrollView.contentOffset.x,
+        self.scrollView.contentOffset.y,
+        img.width * zoom, img.height * zoom];
 }
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
