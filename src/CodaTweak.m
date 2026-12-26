@@ -3621,7 +3621,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.6 测试版";
+    self.title = @"CodaTweak v2.6";
     return self;
 }
 
