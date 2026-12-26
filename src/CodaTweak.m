@@ -11965,6 +11965,26 @@ static void collectAccessibleElementsInView(UIView *view,
             self.appearanceTraitFreezeNavDepth > 0 &&
             depthTF > 0 &&
             depthTF != self.appearanceTraitFreezeNavDepth;
+        // v2.6 test10: launch trait freeze (custom bg on).
+        // Device log 2026-12-26: cold start resolves at
+        // window-visible (style light), then the window
+        // trait settles 1->2 at +0.2s and sets this freeze
+        // anchored at depth=0 sel=-1 (no tabs yet). The
+        // genuine-navigation tests above require anchor
+        // depth > 0 / sel >= 0, so the first push to a
+        // playlist/album detail (depth=2, read correctly)
+        // never ended the freeze and the bar stayed dark
+        // on a light page; only tab-switch (explicit
+        // reason) cleared it. Custom bg off never resolves
+        // that early, so no launch freeze is set and the
+        // path below is untouched. A freeze anchored
+        // nowhere (depth 0) ending on the first detail
+        // page (depth > 1) is genuine navigation.
+        BOOL launchFreezeDetailTF =
+            self.customBgEnabled && [self customBgHasImage] &&
+            self.appearanceTraitFreezeNavDepth == 0 &&
+            depthTF > 1;
+        if (launchFreezeDetailTF) depthNavTF = YES;
         if (tabNavTF || depthNavTF) {
             CFAbsoluteTime nowTF = CFAbsoluteTimeGetCurrent();
             [self diagLog:@"FG appearance trait-freeze end "
@@ -12578,8 +12598,18 @@ static void collectAccessibleElementsInView(UIView *view,
         UITabBarController *tabsTF = self.tabBarController;
         NSInteger selTF = tabsTF ? tabsTF.selectedIndex : -1;
         NSInteger depthTF = [self appearanceCurrentNavDepth];
+        // v2.6 test10: same launch-freeze case as the
+        // resolver gate — freeze anchored at depth=0
+        // (launch trait settle, custom bg on) must end
+        // on the first detail page, not suppress its
+        // will-appear refresh. Off path unchanged.
+        BOOL launchFreezeDetailTF =
+            self.customBgEnabled && [self customBgHasImage] &&
+            self.appearanceTraitFreezeNavDepth == 0 &&
+            depthTF > 1;
         BOOL genuineTF =
             [reason isEqualToString:@"tab-switch"] ||
+            launchFreezeDetailTF ||
             (selTF >= 0 &&
              self.appearanceTraitFreezeSelectedIndex >= 0 &&
              selTF != self.appearanceTraitFreezeSelectedIndex) ||
