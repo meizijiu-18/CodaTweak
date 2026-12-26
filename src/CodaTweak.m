@@ -3141,7 +3141,6 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, assign) CGFloat fillZoom;
-@property (nonatomic, assign) CGSize lastLayoutSize;
 @end
 
 @implementation CodaCustomBgAdjustViewController
@@ -3224,43 +3223,20 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    if (self.fillZoom > 0) return; // set once, keep user zoom
     CGSize screen = self.view.bounds.size;
     CGSize img = self.image.size;
-    if (screen.width <= 0 || screen.height <= 0 ||
-        img.width <= 0 || img.height <= 0) return;
-    // Recompute whenever the bounds size changes, not only on
-    // the first layout: right after picking, this page is
-    // presented while the photo picker is still dismissing, so
-    // the first layout can run at a size smaller than the final
-    // full screen. Locking the fill zoom to that first size
-    // left a black strip on the right of the first adjust
-    // preview (re-entering after saving laid out at full size
-    // and was fine). Scale/centre fractions are preserved
-    // across the recompute, so the composition — and what
-    // 确定 saves — keeps its exact previous meaning.
-    if (self.fillZoom > 0 &&
-        CGSizeEqualToSize(screen, self.lastLayoutSize)) return;
-    CodaTweakManager *manager = [CodaTweakManager sharedManager];
-    CGFloat scale, cx, cy;
-    if (self.fillZoom > 0 && self.scrollView.zoomScale > 0) {
-        CGFloat oldZoom = self.scrollView.zoomScale;
-        scale = MAX(oldZoom / self.fillZoom, 1.0);
-        cx = ((self.scrollView.contentOffset.x +
-               self.lastLayoutSize.width / 2.0) / oldZoom) / img.width;
-        cy = ((self.scrollView.contentOffset.y +
-               self.lastLayoutSize.height / 2.0) / oldZoom) / img.height;
-    } else {
-        scale = self.isNewImage ? 1.0 : MAX(manager.customBgScale, 1.0);
-        cx = self.isNewImage ? 0.5 : manager.customBgCenterX;
-        cy = self.isNewImage ? 0.5 : manager.customBgCenterY;
-    }
-    self.lastLayoutSize = screen;
+    if (screen.width <= 0 || img.width <= 0 || img.height <= 0) return;
     // Floor: filling the screen plus the overscan on every
     // side (test3), so no edge can sit inside the screen.
     self.fillZoom = MAX((screen.width + kCustomBgOverscan * 2.0) / img.width,
                         (screen.height + kCustomBgOverscan * 2.0) / img.height);
     self.scrollView.minimumZoomScale = self.fillZoom;
     self.scrollView.maximumZoomScale = self.fillZoom * 4.0;
+    CodaTweakManager *manager = [CodaTweakManager sharedManager];
+    CGFloat scale = self.isNewImage ? 1.0 : MAX(manager.customBgScale, 1.0);
+    CGFloat cx = self.isNewImage ? 0.5 : manager.customBgCenterX;
+    CGFloat cy = self.isNewImage ? 0.5 : manager.customBgCenterY;
     CGFloat zoom = self.fillZoom * scale;
     self.scrollView.zoomScale = zoom;
     CGPoint offset = CGPointMake(cx * img.width * zoom - screen.width / 2.0,
@@ -3287,10 +3263,19 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     CGSize screen = self.view.bounds.size;
     CGSize img = self.image.size;
     if (zoom <= 0 || img.width <= 0 || img.height <= 0) return offset;
-    CGFloat minX = kCustomBgOverscan / zoom;
-    CGFloat maxX = img.width - (screen.width + kCustomBgOverscan) / zoom;
-    CGFloat minY = kCustomBgOverscan / zoom;
-    CGFloat maxY = img.height - (screen.height + kCustomBgOverscan) / zoom;
+    // contentOffset is in displayed (zoomed) points, the same
+    // units confirmTapped divides by zoom. The old clamp mixed
+    // units (overscan / zoom against img.width), which for a
+    // freshly picked full-size image forced offset.x to ~15
+    // instead of 4 and left a ~7pt black strip on the right
+    // of the first adjust preview; the saved (smaller) image
+    // landed at ~6 and covered. Clamp in displayed points:
+    // image edge at least kCustomBgOverscan past each screen
+    // edge.
+    CGFloat minX = kCustomBgOverscan;
+    CGFloat maxX = img.width * zoom - screen.width - kCustomBgOverscan;
+    CGFloat minY = kCustomBgOverscan;
+    CGFloat maxY = img.height * zoom - screen.height - kCustomBgOverscan;
     offset.x = (maxX >= minX) ? MIN(MAX(offset.x, minX), maxX)
                               : (minX + maxX) / 2.0;
     offset.y = (maxY >= minY) ? MIN(MAX(offset.y, minY), maxY)
