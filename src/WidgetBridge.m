@@ -102,12 +102,40 @@ static NSString *WGSource(void){ (void)WG(); return cwbGroupSource; }
 NSArray<NSString *> *CWBEntitledWidgetGroups(void){ CWBEnumerateGroups(); return cwbEntitledGroups; }
 NSString *CWBCurrentWidgetGroupID(void){ return WG(); }
 NSString *CWBCurrentWidgetGroupSource(void){ return WGSource(); }
+// v2.7 test2: device evidence (2026-12-27) - entitled=5 and the
+// bridge was writing group .1 fine, yet every group judged
+// unwritable. isWritableFileAtPath: (access W_OK) does not honour
+// the sandbox extension on an App Group container directory, so
+// it says NO even where real writes succeed. Judge by an actual
+// probe write instead, and keep the raw values for the diag log.
+static NSMutableDictionary<NSString *,NSString *> *cwbGroupProbeDetail=nil;
 BOOL CWBWidgetGroupContainerOK(NSString *group){
  if(!group.length) return NO;
  @try{
   NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:group];
-  return dir!=nil && [[NSFileManager defaultManager] isWritableFileAtPath:dir.path];
+  BOOL accessWritable=dir && [[NSFileManager defaultManager] isWritableFileAtPath:dir.path];
+  BOOL probeOK=NO; NSInteger probeErr=0;
+  if(dir){
+   NSURL *probe=[dir URLByAppendingPathComponent:@".cwb-group-probe"];
+   NSError *err=nil;
+   probeOK=[@"1" writeToURL:probe atomically:YES encoding:NSUTF8StringEncoding error:&err];
+   probeErr=err.code;
+   if(probeOK) [[NSFileManager defaultManager] removeItemAtURL:probe error:nil];
+  }
+  if(!cwbGroupProbeDetail) cwbGroupProbeDetail=[NSMutableDictionary dictionary];
+  cwbGroupProbeDetail[group]=[NSString stringWithFormat:@"%@:dir=%d accessWritable=%d probe=%d probeErr=%ld",
+   group,dir!=nil,accessWritable,probeOK,(long)probeErr];
+  return probeOK;
  } @catch(id e){ return NO; }
+}
+NSString *CWBWidgetGroupProbeDetail(void){
+ CWBEnumerateGroups();
+ NSMutableArray<NSString *> *parts=[NSMutableArray array];
+ for(NSString *g in cwbEntitledGroups){
+  (void)CWBWidgetGroupContainerOK(g);
+  [parts addObject:cwbGroupProbeDetail[g]?:[NSString stringWithFormat:@"%@:unprobed",g]];
+ }
+ return [parts componentsJoinedByString:@" | "];
 }
 // v2.7 test: groups the settings page may offer = dynamically
 // enumerated from this signing (ALTAppGroups + profile), each
