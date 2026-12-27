@@ -16,6 +16,20 @@ import AppIntents
 // every entitled group's defaults; scan them and follow the
 // newest marker naming an entitled group. No marker = formal
 // default resolution, unchanged.
+// v2.7 test3: device evidence (2026-12-27) - after switching the
+// main app to group .2 (manual, entitled=5) the home-screen
+// widget showed no data and taps only opened the app; switching
+// back to .1 restored it. Two appex-side suspects, both fixed
+// here: (a) groupID/groupSource were process-lifetime globals
+// resolved once at first load, so a reused extension process
+// kept reading the old group after a switch; they are now
+// computed and re-resolved on every access. (b) entitledGroups
+// stopped at the first non-empty provisioning profile, so an
+// appex-local profile listing only some groups hid the rest
+// (incl. the manual marker) from the scan; both candidates are
+// now read and merged. Provider load logs one group-scan line
+// with the full enumeration so the next device log separates
+// the two.
 func entitledGroups()->(alt:[String],profile:[String]){
  var alt:[String]=[]
  if let raw=Bundle.main.infoDictionary?["ALTAppGroups"]{
@@ -35,32 +49,53 @@ func entitledGroups()->(alt:[String],profile:[String]){
         let ent=root["Entitlements"] as? [String:Any],
         let groups=ent["com.apple.security.application-groups"] as? [String] else{ continue }
   for g in groups where g.hasPrefix("group.") && !profile.contains(g){ profile.append(g) }
-  if !profile.isEmpty{ break }
+  // v2.7 test3: no break - merge both profile candidates (appex
+  // bundle and host bundle), deduped above, so a partial
+  // appex-local profile cannot hide groups the host profile
+  // grants. Order is unchanged: appex groups first, then any
+  // host-only groups appended, so the no-marker default
+  // (ALT first, else .1 preference, else first profile group)
+  // picks exactly what it picked before when both profiles
+  // agree, as in formal.
  }
  return (alt,profile)
 }
-func resolvedGroupID(_ fallback:String)->(String,String){
+struct GroupResolution{let id:String;let source:String;let detail:String}
+func resolveGroup(_ fallback:String)->GroupResolution{
  let (alt,profile)=entitledGroups()
  var entitled=alt
  for g in profile where !entitled.contains(g){ entitled.append(g) }
  var best:String?=nil; var bestStamp=0.0
+ var markers:[String]=[]
  for g in entitled{
-  guard let d=UserDefaults(suiteName:g) else{ continue }
-  let choice=d.string(forKey:"widgetGroupChoice")
-  let stamp=d.double(forKey:"widgetGroupChoiceStamp")
+  let d=UserDefaults(suiteName:g)
+  let choice=d?.string(forKey:"widgetGroupChoice")
+  let stamp=d?.double(forKey:"widgetGroupChoiceStamp") ?? 0
+  markers.append("\(g)=\(choice ?? "-")@\(stamp)")
   if let choice,stamp>bestStamp,entitled.contains(choice){ best=choice; bestStamp=stamp }
  }
- if let best{ return (best,"manual") }
- if let g=alt.first{ return (g,"alt") }
- if profile.contains(fallback){ return (fallback,"profile") }
- if let g=profile.first{ return (g,"profile") }
- return (fallback,"fallback")
+ let id:String; let source:String
+ if let best{ id=best; source="manual" }
+ else if let g=alt.first{ id=g; source="alt" }
+ else if profile.contains(fallback){ id=fallback; source="profile" }
+ else if let g=profile.first{ id=g; source="profile" }
+ else{ id=fallback; source="fallback" }
+ let container=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:id) != nil
+ let detail="alt=[\(alt.joined(separator:","))] profile=[\(profile.joined(separator:","))] markers=[\(markers.joined(separator:","))] chosen=\(id) src=\(source) container=\(container)"
+ return GroupResolution(id:id,source:source,detail:detail)
 }
-let resolvedGroup=resolvedGroupID("group.a4cb01159be1f588.1")
-let groupID=resolvedGroup.0
-let groupSource=resolvedGroup.1
+func resolvedGroupID(_ fallback:String)->(String,String){
+ let r=resolveGroup(fallback); return (r.id,r.source)
+}
+// v2.7 test3: computed, re-resolved on every access - never a
+// process-lifetime snapshot. The scan reads the profile(s) and
+// each entitled group's marker; provider/intent frequency is
+// low, so correctness wins over caching (a cache that cannot
+// see a marker change is exactly the test2 failure mode).
+var groupID:String{resolvedGroupID("group.a4cb01159be1f588.1").0}
+var groupSource:String{resolvedGroupID("group.a4cb01159be1f588.1").1}
 var lastProviderLog=""
-func wlog(_ msg:String){ guard UserDefaults(suiteName:groupID)?.bool(forKey:"widgetLogEnabled")==true else{return}; if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID){ let line="\(Date().timeIntervalSince1970) widget \(msg)\n"; let u=dir.appendingPathComponent("bridge-log.txt"); if let h=try? FileHandle(forWritingTo:u){ h.seekToEndOfFile(); h.write(line.data(using:.utf8)!); try? h.close() } else { try? line.write(to:u,atomically:true,encoding:.utf8) } } }
+func wlog(_ msg:String){ let gid=groupID; guard UserDefaults(suiteName:gid)?.bool(forKey:"widgetLogEnabled")==true else{return}; if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid){ let line="\(Date().timeIntervalSince1970) widget \(msg)\n"; let u=dir.appendingPathComponent("bridge-log.txt"); if let h=try? FileHandle(forWritingTo:u){ h.seekToEndOfFile(); h.write(line.data(using:.utf8)!); try? h.close() } else { try? line.write(to:u,atomically:true,encoding:.utf8) } } }
 
 // Continuous rotation: WidgetKit._ClockHandRotationEffect (public in
 // iOS 14-15.6 SDK, removed from interface at 16.1, symbol still exported;
@@ -118,12 +153,13 @@ struct TogglePlayIntent:AudioPlaybackIntent{
  func perform()async throws->some IntentResult{
   let t0=Date().timeIntervalSince1970
   func el()->String{String(format:"%.3f",Date().timeIntervalSince1970-t0)}
-  let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)
+  let gid=groupID // v2.7 test3: one resolution per tap, never a stale process-lifetime group
+  let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid)
   var hbAge = -1.0; var hbState="none"
   if let dir=dir,let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8){
    let parts=t.split(separator:" "); if parts.count>=2{ hbAge=t0-(Double(parts[0]) ?? t0); hbState=String(parts[1]) }
   }
-  let d=UserDefaults(suiteName:groupID)
+  let d=UserDefaults(suiteName:gid)
   let cur=d?.bool(forKey:"playing") ?? false
   let desired = !cur
   let stamp=t0
@@ -210,8 +246,9 @@ func performSkip(next:Bool)async{
  // waiting was the visible lag. The bridge writes the real state
  // when the host switches, and reverts if the skip never lands.
  let stamp=Date().timeIntervalSince1970
- let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)
- let d=UserDefaults(suiteName:groupID)
+ let gid=groupID // v2.7 test3: one resolution per tap
+ let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid)
+ let d=UserDefaults(suiteName:gid)
  let prefix=next ? "next" : "prev"
  let curTitle=d?.string(forKey:"title") ?? ""
  let curDur=d?.double(forKey:"duration") ?? 0
@@ -299,7 +336,16 @@ struct Provider:TimelineProvider{
                cover:loadCover(d?.string(forKey:"nextCoverName")),tapLink:false,bgMode:current.bgMode,spinMode:current.spinMode,lyric:"",showLyrics:current.showLyrics,mediumSpinMode:current.mediumSpinMode,squareCover:current.squareCover,largeSpinMode:current.largeSpinMode)
  }
  func load(_ date:Date)->Entry{
-  let d=UserDefaults(suiteName:groupID)
+  // v2.7 test3: resolve once per load and use that snapshot for
+  // the whole entry, so one load never mixes two groups if a
+  // settings switch lands mid-load. The group-scan line carries
+  // the full enumeration (alt/profile groups, every marker,
+  // chosen group + source, container presence) into whichever
+  // group wlog currently resolves to.
+  let scan=resolveGroup("group.a4cb01159be1f588.1")
+  let gid=scan.id
+  wlog("provider group-scan \(scan.detail)")
+  let d=UserDefaults(suiteName:gid)
   let sharedPlaying=d?.bool(forKey:"playing") ?? false
   let base=d?.double(forKey:"elapsed") ?? 0; let dur=d?.double(forKey:"duration") ?? 0
   let stamp=d?.double(forKey:"stamp") ?? date.timeIntervalSince1970
@@ -309,7 +355,7 @@ struct Provider:TimelineProvider{
   // a stale playing state: render paused (full-screen cover, Link tap
   // opens Coda) and freeze elapsed at the last heartbeat moment.
   var hbStamp=0.0
-  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID),
+  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid),
      let t=try? String(contentsOf:dir.appendingPathComponent("heartbeat.txt"),encoding:.utf8),
      let first=t.split(separator:" ").first,let hb=Double(first){ hbStamp=hb }
   let hbAge0=hbStamp>0 ? date.timeIntervalSince1970-hbStamp : 999.0
@@ -321,7 +367,7 @@ struct Provider:TimelineProvider{
   // Ignored once a clearly newer bridge write (force/verify revert,
   // stamp > tapStamp+0.3) disagrees, so a mismatch revert is final.
   var tapStamp=0.0; var tapDesired:Bool?=nil
-  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID),
+  if let dir=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid),
      let t=try? String(contentsOf:dir.appendingPathComponent("tap-state.txt"),encoding:.utf8){
    let parts=t.split(separator:" ")
    if parts.count>=2{ tapStamp=Double(parts[0]) ?? 0; tapDesired=(parts[1]=="1") }
@@ -338,7 +384,7 @@ struct Provider:TimelineProvider{
   let tapLyricSkip=tapFresh && tapAge<1.5 // optimistic morph first; full 44s lyric timeline rebuilt after (policy 1.8s + bridge tap-lyric-rebuild 3s)
   if dur>0{el=min(el,dur)}
   var img:UIImage?=nil
-  if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID)?.appendingPathComponent(name),let data=try? Data(contentsOf:url),let raw=UIImage(data:data){
+  if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid)?.appendingPathComponent(name),let data=try? Data(contentsOf:url),let raw=UIImage(data:data){
    // Downsample before archiving: the clock-hand effect itself is smooth
    // (constant angular velocity, no fps parameter), but rotating a
    // full-resolution cover makes the render server resample a huge
@@ -355,7 +401,7 @@ struct Provider:TimelineProvider{
   // got no ack (tapLink flag set by the intent).
   let hbAge=hbAge0
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
-  let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(groupID) groupSrc=\(groupSource) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:groupID) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
+  let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(gid) groupSrc=\(scan.source) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip,mediumSpinMode:min(max(d?.object(forKey:"widgetMediumSpinMode") == nil ? 0 : (d?.integer(forKey:"widgetMediumSpinMode") ?? 0),0),2),squareCover:(d?.object(forKey:"widgetMediumSquareCover") == nil ? true : (d?.bool(forKey:"widgetMediumSquareCover") ?? true)),largeSpinMode:min(max(d?.object(forKey:"widgetLargeSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetLargeSpinMode") ?? 2),0),2))
  }
 

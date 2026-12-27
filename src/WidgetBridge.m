@@ -52,7 +52,17 @@ static void CWBEnumerateGroups(void){
    id groups=nil;
    if([root isKindOfClass:[NSDictionary class]]) groups=root[@"Entitlements"][@"com.apple.security.application-groups"];
    NSArray<NSString *> *parsed=CWBGroupStrings(groups);
-   if(parsed.count){ cwbProfileGroups=parsed; break; }
+   // v2.7 test3: merge both profile candidates, deduped, no
+   // break - same as CodaWidget.swift / WidgetReload.swift. A
+   // partial first profile must not hide groups the other
+   // grants (marker scan + settings list see the full set).
+   // Order preserved (first candidate's groups first), so the
+   // no-marker default (ALT first, else .1, else first
+   // profile group) is unchanged when both profiles agree,
+   // as on the already-working main-app side.
+   NSMutableArray<NSString *> *merged=[cwbProfileGroups mutableCopy];
+   for(NSString *g in parsed) if(![merged containsObject:g]) [merged addObject:g];
+   cwbProfileGroups=[merged copy];
   }
  } @catch(id e){}
  NSMutableArray<NSString *> *all=[NSMutableArray array];

@@ -47,7 +47,12 @@ func entitledGroups()->(alt:[String],profile:[String]){
         let ent=root["Entitlements"] as? [String:Any],
         let groups=ent["com.apple.security.application-groups"] as? [String] else{ continue }
   for g in groups where g.hasPrefix("group.") && !profile.contains(g){ profile.append(g) }
-  if !profile.isEmpty{ break }
+  // v2.7 test3: no break - merge both profile candidates
+  // (appex bundle and host bundle), deduped above, same as
+  // CodaWidget.swift / WidgetBridge.m. A partial appex-local
+  // profile must not hide groups the host profile grants.
+  // Order unchanged, so the no-marker default picks exactly
+  // what it picked before when both profiles agree.
  }
  return (alt,profile)
 }
@@ -68,9 +73,10 @@ func resolvedGroupID(_ fallback:String)->(String,String){
  if let g=profile.first{ return (g,"profile") }
  return (fallback,"fallback")
 }
-private let cwbResolvedGroup = resolvedGroupID("group.a4cb01159be1f588.1")
-private let cwbGroupID = cwbResolvedGroup.0
-private let cwbGroupSource = cwbResolvedGroup.1
+// v2.7 test3: no process-lifetime group snapshot here either
+// (the old cwbResolvedGroup/cwbGroupID/cwbGroupSource lets were
+// resolved once at load and unused; cwbLog already re-resolves
+// per log line so a settings switch moves shim logging too).
 private let cwbKind = "CodaPlayerWidget"
 
 private func cwbLog(_ msg: String) {
