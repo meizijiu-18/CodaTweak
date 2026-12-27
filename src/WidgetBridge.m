@@ -21,6 +21,16 @@ static NSString *const G=@"group.a4cb01159be1f588.1";
 // defaults, so the widget process can find the newest marker by
 // scanning the entitled groups and follow the same group. A
 // marker naming a group this signing does not grant is ignored.
+// v2.7 test4: 还原 (reset to automatic) writes the choice
+// @"auto" with a fresh stamp into every entitled group instead
+// of only deleting the marker: the newest marker overall wins,
+// so an @"auto" marker newer than any manual one sends bridge,
+// shim and widget back to the default resolution (ALT first,
+// else profile preferring .1, else first profile group, else
+// fallback) even if some group still holds an older manual
+// marker this process could not enumerate or a stale defaults
+// cache still shows one. A later manual switch overwrites it
+// the same way.
 static NSString *cwbGroupSource=@"fallback";
 static NSArray<NSString *> *cwbAltGroups=nil;
 static NSArray<NSString *> *cwbProfileGroups=nil;
@@ -83,8 +93,10 @@ static NSString *CWBDefaultGroupSource(void){
  if(cwbProfileGroups.count) return @"profile";
  return @"fallback";
 }
-// Newest manual marker across entitled groups, or nil. The widget
-// runs the same scan in its own process (CodaWidget.swift).
+// Newest marker across entitled groups: a manual group choice,
+// or nil when there is no marker or the newest marker is the
+// v2.7 test4 @"auto" reset marker. The widget runs the same
+// scan in its own process (CodaWidget.swift).
 static NSString *CWBManualGroupChoice(void){
  CWBEnumerateGroups();
  NSString *best=nil; double bestStamp=0;
@@ -93,7 +105,10 @@ static NSString *CWBManualGroupChoice(void){
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:g];
    NSString *choice=[d stringForKey:@"widgetGroupChoice"];
    double stamp=[d doubleForKey:@"widgetGroupChoiceStamp"];
-   if(choice.length && stamp>bestStamp && [cwbEntitledGroups containsObject:choice]){ best=choice; bestStamp=stamp; }
+   if(choice.length && stamp>bestStamp &&
+      ([cwbEntitledGroups containsObject:choice] || [choice isEqualToString:@"auto"])){
+    best=[choice isEqualToString:@"auto"]?nil:choice; bestStamp=stamp;
+   }
   } @catch(id e){}
  }
  return best;
@@ -539,21 +554,11 @@ void CWBManualRefreshWidget(void){
  forceRefresh(@"manual-refresh");
 }
 
-// v2.7 test: switch the shared group from plugin settings. Only
-// groups this signing grants can be chosen. Order matters:
-// migrate defaults + container files first, then write the
-// choice marker into every entitled group, then flip this
-// process over and re-push state, so the widget never reads a
-// half-migrated group. Returns NO when the target is not
-// entitled or already current.
-BOOL CWBSwitchWidgetGroup(NSString *target){
- CWBEnumerateGroups();
- NSString *from=WG();
- if(!target.length || ![cwbEntitledGroups containsObject:target] || !CWBWidgetGroupContainerOK(target) || [target isEqualToString:from]){
-  blog([NSString stringWithFormat:@"group-switch REJECTED from=%@ to=%@ entitled=%lu",from,target?:@"nil",(unsigned long)cwbEntitledGroups.count]);
-  return NO;
- }
- // 1) Copy the shared keys the bridge/widget/settings use.
+// v2.7 test4: shared migration + marker writing, used by both
+// the manual switch and the reset-to-automatic below so 还原
+// moves exactly the same keys/files the switch moves.
+// 1) Copy the shared keys the bridge/widget/settings use.
+static void CWBMigrateWidgetGroup(NSString *from, NSString *target, NSString *logPrefix){
  static NSArray<NSString *> *keys=nil;
  if(!keys) keys=@[@"title",@"artist",@"album",@"elapsed",@"duration",@"playing",@"desiredPlaying",@"tapLink",@"stamp",
   @"lyricLine",@"lyricStamp",@"lyricSchedule",@"lyricScheduleForTitle",@"lyricScheduleForDuration",@"lyricScheduleStamp",
@@ -585,21 +590,43 @@ BOOL CWBSwitchWidgetGroup(NSString *target){
    if([[NSFileManager defaultManager] copyItemAtURL:s toURL:d error:nil]) copiedFiles++;
   }
  }
- blog([NSString stringWithFormat:@"group-switch migrate from=%@ to=%@ keys=%d files=%d srcContainer=%d dstContainer=%d",from,target,copiedKeys,copiedFiles,srcDir!=nil,dstDir!=nil]);
- // 3) Marker into every entitled group, newest stamp wins in
- // both processes. Synchronize each so the widget sees it on
- // its next timeline load.
- double stamp=[NSDate date].timeIntervalSince1970;
+ blog([NSString stringWithFormat:@"%@ migrate from=%@ to=%@ keys=%d files=%d srcContainer=%d dstContainer=%d",logPrefix,from,target,copiedKeys,copiedFiles,srcDir!=nil,dstDir!=nil]);
+}
+// 3) Marker into every entitled group, newest stamp wins in
+// both processes. Synchronize each so the widget sees it on
+// its next timeline load. choice is a group id for a manual
+// switch, @"auto" for the v2.7 test4 reset.
+static int CWBWriteGroupChoiceMarker(NSString *choice, double stamp){
  int markerGroups=0;
  for(NSString *g in cwbEntitledGroups){
   @try{
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:g];
-   [d setObject:target forKey:@"widgetGroupChoice"];
+   [d setObject:choice forKey:@"widgetGroupChoice"];
    [d setDouble:stamp forKey:@"widgetGroupChoiceStamp"];
    [d synchronize];
    markerGroups++;
   } @catch(id e){}
  }
+ return markerGroups;
+}
+
+// v2.7 test: switch the shared group from plugin settings. Only
+// groups this signing grants can be chosen. Order matters:
+// migrate defaults + container files first, then write the
+// choice marker into every entitled group, then flip this
+// process over and re-push state, so the widget never reads a
+// half-migrated group. Returns NO when the target is not
+// entitled or already current.
+BOOL CWBSwitchWidgetGroup(NSString *target){
+ CWBEnumerateGroups();
+ NSString *from=WG();
+ if(!target.length || ![cwbEntitledGroups containsObject:target] || !CWBWidgetGroupContainerOK(target) || [target isEqualToString:from]){
+  blog([NSString stringWithFormat:@"group-switch REJECTED from=%@ to=%@ entitled=%lu",from,target?:@"nil",(unsigned long)cwbEntitledGroups.count]);
+  return NO;
+ }
+ CWBMigrateWidgetGroup(from,target,@"group-switch");
+ double stamp=[NSDate date].timeIntervalSince1970;
+ int markerGroups=CWBWriteGroupChoiceMarker(target,stamp);
  // 4) Flip this process, then re-push state + rebuild timeline.
  cwbCurrentGroup=[target copy];
  cwbGroupSource=@"manual";
@@ -607,6 +634,51 @@ BOOL CWBSwitchWidgetGroup(NSString *target){
  blog([NSString stringWithFormat:@"group-switch done from=%@ to=%@ markerGroups=%d stamp=%.3f group=%@ groupSrc=%@",from,target,markerGroups,stamp,WG(),WGSource()]);
  lastForceRefreshFg=0; lastForceRefreshBg=0;
  forceRefresh(@"group-switch");
+ return YES;
+}
+
+// v2.7 test4: 还原 - clear the manual choice and go back to
+// the default automatic resolution (ALT first, else profile
+// preferring .1, else first profile group, else fallback; no
+// certificate group name is hardcoded here). Same order as a
+// manual switch: migrate shared keys/files back to the default
+// group first (skipped when the manual choice already is the
+// default group - only the source changes then), then write
+// the @"auto" marker with a fresh stamp into every entitled
+// group so the widget's dynamic re-resolution also lands on
+// the default, then flip this process and re-push state +
+// rebuild the timeline. Returns NO when the current group is
+// not a manual choice (the settings button is hidden then) or
+// the default group's container is not writable.
+BOOL CWBResetWidgetGroupToDefault(void){
+ CWBEnumerateGroups();
+ NSString *from=WG();
+ NSString *fromSource=WGSource();
+ NSString *target=CWBDefaultGroupID();
+ NSString *targetSource=CWBDefaultGroupSource();
+ blog([NSString stringWithFormat:@"group-reset triggered from=%@ source=%@ default=%@ defaultSource=%@ entitled=%lu",from,fromSource,target,targetSource,(unsigned long)cwbEntitledGroups.count]);
+ if(![fromSource isEqualToString:@"manual"]){
+  blog([NSString stringWithFormat:@"group-reset REJECTED not-manual from=%@ source=%@",from,fromSource]);
+  return NO;
+ }
+ BOOL sameGroup=[target isEqualToString:from];
+ if(!sameGroup && !CWBWidgetGroupContainerOK(target)){
+  blog([NSString stringWithFormat:@"group-reset REJECTED default-container-not-writable from=%@ to=%@",from,target]);
+  return NO;
+ }
+ if(!sameGroup) CWBMigrateWidgetGroup(from,target,@"group-reset");
+ double stamp=[NSDate date].timeIntervalSince1970;
+ int markerGroups=CWBWriteGroupChoiceMarker(@"auto",stamp);
+ cwbCurrentGroup=[target copy];
+ cwbGroupSource=[targetSource copy];
+ loadHandledStamp();
+ // Logged after the flip so the final group's bridge-log.txt
+ // holds triggered (copied over by the migration) +
+ // marker-cleared + done together.
+ blog([NSString stringWithFormat:@"group-reset marker-cleared choice=auto markerGroups=%d stamp=%.3f",markerGroups,stamp]);
+ blog([NSString stringWithFormat:@"group-reset done from=%@ to=%@ sameGroup=%d markerGroups=%d stamp=%.3f group=%@ groupSrc=%@",from,target,sameGroup,markerGroups,stamp,WG(),WGSource()]);
+ lastForceRefreshFg=0; lastForceRefreshBg=0;
+ forceRefresh(@"group-reset");
  return YES;
 }
 

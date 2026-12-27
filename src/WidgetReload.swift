@@ -26,7 +26,9 @@ import Foundation
 // v2.7 test: manual group choice marker (widgetGroupChoice +
 // widgetGroupChoiceStamp) in every entitled group's defaults;
 // newest marker naming an entitled group wins, else formal
-// default resolution. Used here only to log into the same
+// default resolution. v2.7 test4: the newest marker being
+// "auto" (还原) also means the formal default, overriding any
+// older manual marker. Used here only to log into the same
 // bridge-log.txt the widget and bridge write.
 func entitledGroups()->(alt:[String],profile:[String]){
  var alt:[String]=[]
@@ -65,7 +67,9 @@ func resolvedGroupID(_ fallback:String)->(String,String){
   guard let d=UserDefaults(suiteName:g) else{ continue }
   let choice=d.string(forKey:"widgetGroupChoice")
   let stamp=d.double(forKey:"widgetGroupChoiceStamp")
-  if let choice,stamp>bestStamp,entitled.contains(choice){ best=choice; bestStamp=stamp }
+  if let choice,stamp>bestStamp,(entitled.contains(choice)||choice=="auto"){
+   best=choice=="auto" ? nil : choice; bestStamp=stamp
+  }
  }
  if let best{ return (best,"manual") }
  if let g=alt.first{ return (g,"alt") }

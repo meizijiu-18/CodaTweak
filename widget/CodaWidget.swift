@@ -16,6 +16,11 @@ import AppIntents
 // every entitled group's defaults; scan them and follow the
 // newest marker naming an entitled group. No marker = formal
 // default resolution, unchanged.
+// v2.7 test4: 还原 writes the choice "auto" with a fresh stamp
+// into every entitled group; when the newest marker overall is
+// "auto", resolution falls back to the same default as no
+// marker, overriding any older manual marker still sitting in
+// a group the main app could not enumerate.
 // v2.7 test3: device evidence (2026-12-27) - after switching the
 // main app to group .2 (manual, entitled=5) the home-screen
 // widget showed no data and taps only opened the app; switching
@@ -72,7 +77,9 @@ func resolveGroup(_ fallback:String)->GroupResolution{
   let choice=d?.string(forKey:"widgetGroupChoice")
   let stamp=d?.double(forKey:"widgetGroupChoiceStamp") ?? 0
   markers.append("\(g)=\(choice ?? "-")@\(stamp)")
-  if let choice,stamp>bestStamp,entitled.contains(choice){ best=choice; bestStamp=stamp }
+  if let choice,stamp>bestStamp,(entitled.contains(choice)||choice=="auto"){
+   best=choice=="auto" ? nil : choice; bestStamp=stamp
+  }
  }
  let id:String; let source:String
  if let best{ id=best; source="manual" }

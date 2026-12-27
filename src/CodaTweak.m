@@ -2986,6 +2986,7 @@ extern BOOL CWBWidgetGroupContainerOK(NSString *group);
 extern NSArray<NSString *> *CWBWritableWidgetGroups(void);
 extern NSString *CWBWidgetGroupProbeDetail(void);
 extern BOOL CWBSwitchWidgetGroup(NSString *target);
+extern BOOL CWBResetWidgetGroupToDefault(void); // v2.7 test4: 还原 to automatic
 extern void CWBManualRefreshWidget(void);
 static NSString *CodaWidgetGroupID(void){ return CWBCurrentWidgetGroupID(); }
 static NSString *CodaWidgetGroupSource(void){ return CWBCurrentWidgetGroupSource(); }
@@ -3102,6 +3103,11 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 // the groups this signing grants. Wording is ours; the switch
 // itself is CWBSwitchWidgetGroup in WidgetBridge.m (migrate
 // defaults + files, marker into every entitled group, re-push).
+// v2.7 test4: when the source is 手动选择, the 来源 row itself
+// carries a 还原 button on its right side (same row, no extra
+// row, row height unchanged; hidden when the source is not
+// manual). It calls CWBResetWidgetGroupToDefault, which clears
+// the manual choice back to the default automatic group.
 @interface CodaWidgetGroupViewController : UITableViewController
 @property (nonatomic, copy) NSString *feedbackText;
 @end
@@ -3145,7 +3151,21 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
         cell.textLabel.numberOfLines=0;
         cell.textLabel.font=[UIFont systemFontOfSize:15];
         if(ip.row==0) cell.textLabel.text=[NSString stringWithFormat:@"当前组：%@",CodaWidgetGroupID()];
-        else if(ip.row==1) cell.textLabel.text=[NSString stringWithFormat:@"来源：%@",CodaWidgetGroupSourceText(CodaWidgetGroupSource())];
+        else if(ip.row==1){
+            cell.textLabel.text=[NSString stringWithFormat:@"来源：%@",CodaWidgetGroupSourceText(CodaWidgetGroupSource())];
+            // v2.7 test4: 还原 button inside this same row, right
+            // side; only while the source is 手动选择, otherwise
+            // no accessory at all (hidden, row height unchanged).
+            if([CodaWidgetGroupSource() isEqualToString:@"manual"]){
+                UIButton *reset=[UIButton buttonWithType:UIButtonTypeSystem];
+                [reset setTitle:@"还原" forState:UIControlStateNormal];
+                reset.titleLabel.font=[UIFont systemFontOfSize:15];
+                reset.frame=CGRectMake(0,0,56,36);
+                [reset addTarget:self action:@selector(resetWidgetGroupTapped:)
+                 forControlEvents:UIControlEventTouchUpInside];
+                cell.accessoryView=reset;
+            }
+        }
         else cell.textLabel.text=CWBWidgetGroupContainerOK(CodaWidgetGroupID())
             ? @"共享容器：正常，可读写" : @"共享容器：打不开，小组件读不到数据";
         return cell;
@@ -3170,6 +3190,19 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 }
 - (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip {
     return (ip.section==0 && ip.row==0) ? 72 : 54;
+}
+// v2.7 test4: 还原 tapped on the 来源 row. Clears the manual
+// choice back to the default automatic group (migration +
+// marker + re-push all in CWBResetWidgetGroupToDefault), then
+// reloads so 来源/勾/按钮 update in place.
+- (void)resetWidgetGroupTapped:(UIButton *)sender {
+    NSString *from=CodaWidgetGroupID();
+    BOOL ok=CWBResetWidgetGroupToDefault();
+    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group reset from=%@ ok=%d current=%@ source=%@ container=%@",
+        from,ok,CodaWidgetGroupID(),CodaWidgetGroupSource(),
+        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
+    self.feedbackText=ok ? @"已还原为自动选择" : @"还原失败，当前不是手动选择";
+    [self.tableView reloadData];
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [t deselectRowAtIndexPath:ip animated:YES];
@@ -3709,7 +3742,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版3";
+    self.title = @"CodaTweak v2.7 测试版4";
     return self;
 }
 
@@ -9286,6 +9319,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([top isKindOfClass:[UINavigationController class]] &&
         [[(UINavigationController *)top topViewController] isKindOfClass:[CodaPluginSettingsViewController class]]) return;
     self.pluginSettingsOpening = YES;
+    // v2.7 test4: one medium haptic the moment the two-finger
+    // long press actually opens the plugin settings panel.
+    // Every guard above (already open, duplicate recogniser,
+    // disabled, gesture not Began/cancelled) returns before
+    // this, so no panel = no haptic, and Began-only + the
+    // opening flag keep it to a single tap, never repeated.
+    {
+        UIImpactFeedbackGenerator *gen =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [gen prepare];
+        [gen impactOccurred];
+        [self diagLog:@"FG two-finger-long-press haptic style=medium"];
+    }
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         weakSelf.pluginSettingsOpening = NO;
