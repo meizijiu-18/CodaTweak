@@ -2973,57 +2973,31 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 // widgetLogEnabled (default OFF), widgetBackgroundMode
 // 0=跟随系统(默认) 1=深色模式 2=浅色模式 3=融色模式(v2.1 test).
 extern void CWBReloadWidgetTimelines(void);
-static NSString *const kWidgetGroupID = @"group.a4cb01159be1f588.1";
-
-
-// iOS 26 / other-certificate fix: the App Group id above is the
-// owner's signing group. Other users' signing tools rewrite the
-// application-groups entitlement to THEIR group, so hardcoding this
-// id left bridge and appex with no shared container (widget stuck
-// on the white music.note placeholder, tap = paused Link open).
-// SecTask entitlement APIs are macOS-only in the SDK, so discover
-// the group from the embedded provisioning profile instead (host
-// app bundle; appex reads the same host profile): prefer the
-// hardcoded id when entitled (owner unchanged), else the first
-// entitled group.* id, else the hardcoded fallback.
-// SideStore/AltStore test: AltSign provisions the App Group declared
-// in the IPA binaries' entitlements and writes the ACTUAL group id
-// (declared id + ".TEAMID") into Info.plist ALTAppGroups (host app
-// and appex both). That is authoritative when present, so it wins
-// over the provisioning profile, which wins over the hardcoded id.
-static NSString *cwbGroupSource=@"fallback";
-static NSString *CWBResolvedGroupID(NSString *fallback){
- static NSString *resolved=nil; static dispatch_once_t once;
- dispatch_once(&once,^{ resolved=fallback; @try{
-  id alt=[NSBundle mainBundle].infoDictionary[@"ALTAppGroups"];
-  NSArray *altGroups=[alt isKindOfClass:[NSArray class]]?alt:([alt isKindOfClass:[NSString class]]?@[alt]:nil);
-  for(id g in altGroups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"alt"; return; } }
-  NSString *bundlePath=[NSBundle mainBundle].bundlePath;
-  NSArray<NSString *> *candidates=@[
-   [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"],
-   [[[bundlePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"embedded.mobileprovision"]];
-  for(NSString *path in candidates){
-   NSData *raw=[NSData dataWithContentsOfFile:path]; if(!raw.length) continue;
-   NSRange start=[raw rangeOfData:[@"<?xml" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0,raw.length)];
-   NSRange end=[raw rangeOfData:[@"</plist>" dataUsingEncoding:NSUTF8StringEncoding] options:NSDataSearchBackwards range:NSMakeRange(0,raw.length)];
-   if(start.location==NSNotFound || end.location==NSNotFound) continue;
-   NSData *plist=[raw subdataWithRange:NSMakeRange(start.location,end.location+end.length-start.location)];
-   id root=[NSPropertyListSerialization propertyListWithData:plist options:0 format:nil error:nil];
-   NSArray *groups=nil;
-   if([root isKindOfClass:[NSDictionary class]]) groups=root[@"Entitlements"][@"com.apple.security.application-groups"];
-   if([groups isKindOfClass:[NSArray class]] && groups.count){
-    if([groups containsObject:fallback]){ cwbGroupSource=@"profile"; }
-    else {
-     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"profile"; break; } }
-    }
-    break;
-   }
-  }
- } @catch(id e){} });
- return resolved;
+// v2.7 test: shared-group resolution lives in WidgetBridge.m so
+// settings, bridge and widget all follow one current group,
+// including a manual choice made in settings (marker written
+// into every entitled group). Default resolution unchanged:
+// ALTAppGroups first, else profile preferring the owner's .1,
+// else first entitled group.*, else fallback.
+extern NSArray<NSString *> *CWBEntitledWidgetGroups(void);
+extern NSString *CWBCurrentWidgetGroupID(void);
+extern NSString *CWBCurrentWidgetGroupSource(void);
+extern BOOL CWBWidgetGroupContainerOK(NSString *group);
+extern BOOL CWBSwitchWidgetGroup(NSString *target);
+extern void CWBManualRefreshWidget(void);
+static NSString *CodaWidgetGroupID(void){ return CWBCurrentWidgetGroupID(); }
+static NSString *CodaWidgetGroupSource(void){ return CWBCurrentWidgetGroupSource(); }
+// Short form that still tells .1 from .5 in a settings row.
+static NSString *CodaWidgetGroupShortID(NSString *group){
+ if(group.length<=18) return group?:@"";
+ return [NSString stringWithFormat:@"…%@",[group substringFromIndex:group.length-12]];
 }
-static NSString *CodaWidgetGroupID(void){ return CWBResolvedGroupID(kWidgetGroupID); }
-__attribute__((unused)) static NSString *CodaWidgetGroupSource(void){ (void)CodaWidgetGroupID(); return cwbGroupSource; }
+static NSString *CodaWidgetGroupSourceText(NSString *source){
+ if([source isEqualToString:@"manual"]) return @"手动选择";
+ if([source isEqualToString:@"alt"]) return @"ID 签分配";
+ if([source isEqualToString:@"profile"]) return @"证书描述文件";
+ return @"兜底";
+}
 static NSUserDefaults *CodaWidgetDefaults(void){ NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:CodaWidgetGroupID()]; [d registerDefaults:@{@"widgetSpinMode":@2,@"widgetMediumSpinMode":@0,@"widgetBackgroundMode":@3,@"widgetLyricsEnabled":@NO,@"widgetMediumSquareCover":@YES,@"widgetLargeSpinMode":@2}]; return d; } // v2.3 reissue defaults: 小号转动常规, 中号转动关闭, 中号方形封面开, 小组件背景融色, 小组件歌词关; saved choices win over registered defaults
 static BOOL CodaWidgetLyricsEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLyricsEnabled"]; return v ? [v boolValue] : NO; } // v2.2 test default OFF
 static BOOL CodaWidgetLogEnabled(void){ id v=[CodaWidgetDefaults() objectForKey:@"widgetLogEnabled"]; return v ? [v boolValue] : NO; }
@@ -3117,6 +3091,94 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     CWBReloadWidgetTimelines();
     [t reloadData];
     // Stay on page: two groups + conditional switch are set together.
+}
+@end
+
+// v2.7 test: 共享组 page. Shows which App Group the bridge and
+// widget currently share, where that choice came from, whether
+// the shared container opens, and lets the user switch among
+// the groups this signing grants. Wording is ours; the switch
+// itself is CWBSwitchWidgetGroup in WidgetBridge.m (migrate
+// defaults + files, marker into every entitled group, re-push).
+@interface CodaWidgetGroupViewController : UITableViewController
+@property (nonatomic, copy) NSString *feedbackText;
+@end
+@implementation CodaWidgetGroupViewController
+- (instancetype)init { self=[super initWithStyle:UITableViewStyleInsetGrouped]; if(!self) return nil; self.title=@"共享组"; return self; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor=[UIColor systemGroupedBackgroundColor];
+    self.tableView.backgroundColor=[UIColor systemGroupedBackgroundColor];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetGroupInfoCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetGroupOptionCell"];
+    self.tableView.rowHeight=54;
+    NSArray<NSString *> *groups=CWBEntitledWidgetGroups();
+    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group enum count=%lu groups=%@ current=%@ source=%@ container=%@",
+        (unsigned long)groups.count,[groups componentsJoinedByString:@","],
+        CodaWidgetGroupID(),CodaWidgetGroupSource(),
+        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 2; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec {
+    if(sec==0) return 3; // 当前组 / 来源 / 共享容器
+    return MAX((NSInteger)CWBEntitledWidgetGroups().count,1);
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)sec {
+    return sec==0 ? @"当前状态" : @"可选共享组";
+}
+- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)sec {
+    if(sec==0) return self.feedbackText;
+    if(sec!=1) return nil;
+    return @"只能选签名时已经授权的组。切换后小组件会跟随新组，播放状态、设置和封面一起搬过去，不用重新签名；没手动选过时按原来的方式自动决定。";
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    if(ip.section==0){
+        UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetGroupInfoCell" forIndexPath:ip];
+        cell.selectionStyle=UITableViewCellSelectionStyleNone;
+        cell.accessoryType=UITableViewCellAccessoryNone;
+        cell.accessoryView=nil;
+        cell.textLabel.numberOfLines=0;
+        cell.textLabel.font=[UIFont systemFontOfSize:15];
+        if(ip.row==0) cell.textLabel.text=[NSString stringWithFormat:@"当前组：%@",CodaWidgetGroupID()];
+        else if(ip.row==1) cell.textLabel.text=[NSString stringWithFormat:@"来源：%@",CodaWidgetGroupSourceText(CodaWidgetGroupSource())];
+        else cell.textLabel.text=CWBWidgetGroupContainerOK(CodaWidgetGroupID())
+            ? @"共享容器：正常，可读写" : @"共享容器：打不开，小组件读不到数据";
+        return cell;
+    }
+    UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetGroupOptionCell" forIndexPath:ip];
+    NSArray<NSString *> *groups=CWBEntitledWidgetGroups();
+    cell.textLabel.numberOfLines=0;
+    cell.textLabel.font=[UIFont systemFontOfSize:15];
+    if(!groups.count){
+        cell.textLabel.text=@"签名没有授权共享组";
+        cell.selectionStyle=UITableViewCellSelectionStyleNone;
+        cell.accessoryType=UITableViewCellAccessoryNone;
+        return cell;
+    }
+    NSString *group=groups[(NSUInteger)ip.row];
+    cell.selectionStyle=UITableViewCellSelectionStyleDefault;
+    cell.textLabel.text=group;
+    cell.accessoryType=[group isEqualToString:CodaWidgetGroupID()]
+        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip {
+    return (ip.section==0 && ip.row==0) ? 72 : 54;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [t deselectRowAtIndexPath:ip animated:YES];
+    if(ip.section!=1) return;
+    NSArray<NSString *> *groups=CWBEntitledWidgetGroups();
+    if(ip.row>=(NSInteger)groups.count) return;
+    NSString *target=groups[(NSUInteger)ip.row];
+    NSString *from=CodaWidgetGroupID();
+    if([target isEqualToString:from]) return;
+    BOOL ok=CWBSwitchWidgetGroup(target);
+    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group switch from=%@ to=%@ ok=%d current=%@ source=%@ container=%@",
+        from,target,ok,CodaWidgetGroupID(),CodaWidgetGroupSource(),
+        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
+    self.feedbackText=ok ? @"已切换到这个组" : @"切换失败，这个组不在授权范围内";
+    [t reloadData];
 }
 @end
 
@@ -3632,6 +3694,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 @property (nonatomic, assign) BOOL updateCheckInFlight;
 @property (nonatomic, copy) NSString *updateFeedbackText;
 @property (nonatomic, assign) BOOL widgetCopyFeedbackShown;
+@property (nonatomic, assign) BOOL widgetRefreshFeedbackShown;
 @property (nonatomic, assign) BOOL widgetClearFeedbackShown;
 @end
 
@@ -3640,7 +3703,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.6";
+    self.title = @"CodaTweak v2.7 测试版";
     return self;
 }
 
@@ -3662,6 +3725,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetSpinCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogSwitchCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLyricsSwitchCell"];
+    [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetRefreshCell"];
+    [self.tableView registerClass:[CodaWidgetValue1Cell class] forCellReuseIdentifier:@"CodaWidgetGroupCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogClearCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetLogCopyCell"];
     // Settings UI matched to Coda's native grouped settings:
@@ -3781,7 +3846,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
     // (launch breadcrumb lines included), on every re-entry.
-    if (section == 2) return 3; // 小组件背景 + 播放转动 + 小组件歌词显示
+    if (section == 2) return 5; // 小组件背景 + 播放转动 + 小组件歌词显示 + 立即刷新 + 共享组
     // User 2026-12-17: 插件仓库 / 检查更新 below 小组件, above 诊断日志.
     if (section == 3) return 2; // 插件仓库 + 检查更新
     if (section == 4)
@@ -3862,6 +3927,36 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [sw addTarget:self action:@selector(widgetLyricsSwitchChanged:)
          forControlEvents:UIControlEventValueChanged];
             sw.on = CodaWidgetLyricsEnabled();
+            return cell;
+        }
+        if (indexPath.row == 3) {
+            // v2.7 test: manual widget refresh. Re-pushes current
+            // playback state into the shared group and forces one
+            // timeline rebuild (bridge CWBManualRefreshWidget).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetRefreshCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"立即刷新桌面小组件";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = self.widgetRefreshFeedbackShown ? @"已通知刷新" : nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 4) {
+            // v2.7 test: shared-group status + switch page.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetGroupCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"共享组";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@",
+                CodaWidgetGroupShortID(CodaWidgetGroupID()),
+                CWBWidgetGroupContainerOK(CodaWidgetGroupID()) ? @"正常" : @"容器打不开"];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
             return cell;
         }
     }
@@ -4132,6 +4227,30 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (indexPath.section == 2 && indexPath.row == 1) {
         CodaWidgetSpinViewController *vc = [[CodaWidgetSpinViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    if (indexPath.section == 2 && indexPath.row == 3) {
+        // Sync settings into the shared group first, then let the
+        // bridge re-push playback state and rebuild the timeline.
+        [CodaWidgetDefaults() synchronize];
+        [[CodaTweakManager sharedManager] diagLog:@"FG widget-refresh manual group=%@ source=%@ entitled=%lu container=%@",
+            CodaWidgetGroupID(),CodaWidgetGroupSource(),
+            (unsigned long)CWBEntitledWidgetGroups().count,
+            CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
+        CWBManualRefreshWidget();
+        self.widgetRefreshFeedbackShown = YES;
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf; if (!strongSelf) return;
+            strongSelf.widgetRefreshFeedbackShown = NO;
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        });
+        return;
+    }
+    if (indexPath.section == 2 && indexPath.row == 4) {
+        CodaWidgetGroupViewController *vc = [[CodaWidgetGroupViewController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }

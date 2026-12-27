@@ -9,55 +9,103 @@
 #include <string.h>
 static NSString *const G=@"group.a4cb01159be1f588.1";
 
-
-// iOS 26 / other-certificate fix: the App Group id above is the
-// owner's signing group. Other users' signing tools rewrite the
-// application-groups entitlement to THEIR group, so hardcoding this
-// id left bridge and appex with no shared container (widget stuck
-// on the white music.note placeholder, tap = paused Link open).
-// SecTask entitlement APIs are macOS-only in the SDK, so discover
-// the group from the embedded provisioning profile instead (host
-// app bundle; appex reads the same host profile): prefer the
-// hardcoded id when entitled (owner unchanged), else the first
-// entitled group.* id, else the hardcoded fallback.
-// SideStore/AltStore test: AltSign provisions the App Group declared
-// in the IPA binaries' entitlements and writes the ACTUAL group id
-// (declared id + ".TEAMID") into Info.plist ALTAppGroups (host app
-// and appex both). That is authoritative when present, so it wins
-// over the provisioning profile, which wins over the hardcoded id.
+// v2.7 test: shared-group choice in plugin settings. Signing grants
+// a set of App Groups (certificate profile may grant several, e.g.
+// .1-.5); bridge and widget must read/write the SAME one. Default
+// resolution is unchanged from formal: ALTAppGroups first
+// (SideStore/AltStore actual provisioned group), else profile
+// preferring the owner's .1, else first entitled group.*, else
+// the hardcoded fallback. On top of that, a manual choice made in
+// settings is stored as a marker (widgetGroupChoice +
+// widgetGroupChoiceStamp) written into EVERY entitled group's
+// defaults, so the widget process can find the newest marker by
+// scanning the entitled groups and follow the same group. A
+// marker naming a group this signing does not grant is ignored.
 static NSString *cwbGroupSource=@"fallback";
-static NSString *CWBResolvedGroupID(NSString *fallback){
- static NSString *resolved=nil; static dispatch_once_t once;
- dispatch_once(&once,^{ resolved=fallback; @try{
-  id alt=[NSBundle mainBundle].infoDictionary[@"ALTAppGroups"];
-  NSArray *altGroups=[alt isKindOfClass:[NSArray class]]?alt:([alt isKindOfClass:[NSString class]]?@[alt]:nil);
-  for(id g in altGroups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"alt"; return; } }
+static NSArray<NSString *> *cwbAltGroups=nil;
+static NSArray<NSString *> *cwbProfileGroups=nil;
+static NSArray<NSString *> *cwbEntitledGroups=nil;
+static NSString *cwbCurrentGroup=nil;
+
+static NSArray<NSString *> *CWBGroupStrings(id raw){
+ NSMutableArray<NSString *> *out=[NSMutableArray array];
+ NSArray *list=[raw isKindOfClass:[NSArray class]]?raw:([raw isKindOfClass:[NSString class]]?@[raw]:nil);
+ for(id g in list){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."] && ![out containsObject:g]) [out addObject:g]; }
+ return out;
+}
+static void CWBEnumerateGroups(void){
+ if(cwbEntitledGroups) return;
+ cwbAltGroups=@[]; cwbProfileGroups=@[];
+ @try{
+  cwbAltGroups=CWBGroupStrings([NSBundle mainBundle].infoDictionary[@"ALTAppGroups"]);
   NSString *bundlePath=[NSBundle mainBundle].bundlePath;
   NSArray<NSString *> *candidates=@[
    [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"],
    [[[bundlePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"embedded.mobileprovision"]];
   for(NSString *path in candidates){
    NSData *raw=[NSData dataWithContentsOfFile:path]; if(!raw.length) continue;
-   NSRange start=[raw rangeOfData:[@"<?xml" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0,raw.length)];
-   NSRange end=[raw rangeOfData:[@"</plist>" dataUsingEncoding:NSUTF8StringEncoding] options:NSDataSearchBackwards range:NSMakeRange(0,raw.length)];
-   if(start.location==NSNotFound || end.location==NSNotFound) continue;
-   NSData *plist=[raw subdataWithRange:NSMakeRange(start.location,end.location+end.length-start.location)];
+   NSRange st=[raw rangeOfData:[@"<?xml" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0,raw.length)];
+   NSRange en=[raw rangeOfData:[@"</plist>" dataUsingEncoding:NSUTF8StringEncoding] options:NSDataSearchBackwards range:NSMakeRange(0,raw.length)];
+   if(st.location==NSNotFound || en.location==NSNotFound) continue;
+   NSData *plist=[raw subdataWithRange:NSMakeRange(st.location,en.location+en.length-st.location)];
    id root=[NSPropertyListSerialization propertyListWithData:plist options:0 format:nil error:nil];
-   NSArray *groups=nil;
+   id groups=nil;
    if([root isKindOfClass:[NSDictionary class]]) groups=root[@"Entitlements"][@"com.apple.security.application-groups"];
-   if([groups isKindOfClass:[NSArray class]] && groups.count){
-    if([groups containsObject:fallback]){ cwbGroupSource=@"profile"; }
-    else {
-     for(id g in groups){ if([g isKindOfClass:[NSString class]] && [g hasPrefix:@"group."]){ resolved=g; cwbGroupSource=@"profile"; break; } }
-    }
-    break;
-   }
+   NSArray<NSString *> *parsed=CWBGroupStrings(groups);
+   if(parsed.count){ cwbProfileGroups=parsed; break; }
   }
- } @catch(id e){} });
- return resolved;
+ } @catch(id e){}
+ NSMutableArray<NSString *> *all=[NSMutableArray array];
+ for(NSString *g in cwbAltGroups) if(![all containsObject:g]) [all addObject:g];
+ for(NSString *g in cwbProfileGroups) if(![all containsObject:g]) [all addObject:g];
+ cwbEntitledGroups=[all copy];
 }
-static NSString *WG(void){ return CWBResolvedGroupID(G); }
+static NSString *CWBDefaultGroupID(void){
+ CWBEnumerateGroups();
+ if(cwbAltGroups.count) return cwbAltGroups.firstObject;
+ if([cwbProfileGroups containsObject:G]) return G;
+ if(cwbProfileGroups.count) return cwbProfileGroups.firstObject;
+ return G;
+}
+static NSString *CWBDefaultGroupSource(void){
+ CWBEnumerateGroups();
+ if(cwbAltGroups.count) return @"alt";
+ if(cwbProfileGroups.count) return @"profile";
+ return @"fallback";
+}
+// Newest manual marker across entitled groups, or nil. The widget
+// runs the same scan in its own process (CodaWidget.swift).
+static NSString *CWBManualGroupChoice(void){
+ CWBEnumerateGroups();
+ NSString *best=nil; double bestStamp=0;
+ for(NSString *g in cwbEntitledGroups){
+  @try{
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:g];
+   NSString *choice=[d stringForKey:@"widgetGroupChoice"];
+   double stamp=[d doubleForKey:@"widgetGroupChoiceStamp"];
+   if(choice.length && stamp>bestStamp && [cwbEntitledGroups containsObject:choice]){ best=choice; bestStamp=stamp; }
+  } @catch(id e){}
+ }
+ return best;
+}
+static NSString *WG(void){
+ if(!cwbCurrentGroup){
+  NSString *manual=CWBManualGroupChoice();
+  if(manual){ cwbCurrentGroup=[manual copy]; cwbGroupSource=@"manual"; }
+  else { cwbCurrentGroup=[CWBDefaultGroupID() copy]; cwbGroupSource=CWBDefaultGroupSource(); }
+ }
+ return cwbCurrentGroup;
+}
 static NSString *WGSource(void){ (void)WG(); return cwbGroupSource; }
+
+// Exported for the settings page (CodaTweak.m, same dylib).
+NSArray<NSString *> *CWBEntitledWidgetGroups(void){ CWBEnumerateGroups(); return cwbEntitledGroups; }
+NSString *CWBCurrentWidgetGroupID(void){ return WG(); }
+NSString *CWBCurrentWidgetGroupSource(void){ return WGSource(); }
+BOOL CWBWidgetGroupContainerOK(NSString *group){
+ if(!group.length) return NO;
+ @try{ return [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:group]!=nil; } @catch(id e){ return NO; }
+}
 static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void blog(NSString *msg);
 static void scheduleQueueRefresh(NSString *reason);
@@ -426,6 +474,89 @@ static void forceRefresh(NSString *reason){
  scheduleQueueRefresh(reason);
  if(playing) scheduleLyricRefresh(reason);
 }
+
+// v2.7 test: manual refresh from plugin settings. Re-push the
+// current playback state into the shared group and force one
+// timeline rebuild through the Swift shim (the only reload route
+// that works from here; ObjC WidgetCenter lookup finds nothing).
+// Bypasses the foreground/background debounce: the user tapped.
+void CWBManualRefreshWidget(void){
+ lastForceRefreshFg=0; lastForceRefreshBg=0;
+ blog([NSString stringWithFormat:@"manual-refresh group=%@ groupSrc=%@ entitled=%lu app=%@ %@",WG(),WGSource(),(unsigned long)CWBEntitledWidgetGroups().count,appStateStr(),sharedStateStr()]);
+ forceRefresh(@"manual-refresh");
+}
+
+// v2.7 test: switch the shared group from plugin settings. Only
+// groups this signing grants can be chosen. Order matters:
+// migrate defaults + container files first, then write the
+// choice marker into every entitled group, then flip this
+// process over and re-push state, so the widget never reads a
+// half-migrated group. Returns NO when the target is not
+// entitled or already current.
+BOOL CWBSwitchWidgetGroup(NSString *target){
+ CWBEnumerateGroups();
+ NSString *from=WG();
+ if(!target.length || ![cwbEntitledGroups containsObject:target] || [target isEqualToString:from]){
+  blog([NSString stringWithFormat:@"group-switch REJECTED from=%@ to=%@ entitled=%lu",from,target?:@"nil",(unsigned long)cwbEntitledGroups.count]);
+  return NO;
+ }
+ // 1) Copy the shared keys the bridge/widget/settings use.
+ static NSArray<NSString *> *keys=nil;
+ if(!keys) keys=@[@"title",@"artist",@"album",@"elapsed",@"duration",@"playing",@"desiredPlaying",@"tapLink",@"stamp",
+  @"lyricLine",@"lyricStamp",@"lyricSchedule",@"lyricScheduleForTitle",@"lyricScheduleForDuration",@"lyricScheduleStamp",
+  @"coverName",@"commandStamp",@"reloadFireStamp",@"repeatMode",
+  @"nextTitle",@"nextArtist",@"nextAlbum",@"nextDuration",@"nextCoverName",@"nextForTitle",@"nextForDuration",@"nextPolicyStamp",@"nextId",
+  @"prevTitle",@"prevArtist",@"prevAlbum",@"prevDuration",@"prevCoverName",@"prevForTitle",@"prevForDuration",@"prevPolicyStamp",@"prevId",
+  @"widgetBackgroundMode",@"widgetSpinMode",@"widgetMediumSpinMode",@"widgetLargeSpinMode",@"widgetMediumSquareCover",
+  @"widgetLyricsEnabled",@"widgetLogEnabled"];
+ NSUserDefaults *src=[[NSUserDefaults alloc] initWithSuiteName:from];
+ NSUserDefaults *dst=[[NSUserDefaults alloc] initWithSuiteName:target];
+ int copiedKeys=0;
+ for(NSString *k in keys){ id v=[src objectForKey:k]; if(v){ [dst setObject:v forKey:k]; copiedKeys++; } }
+ [dst synchronize];
+ // 2) Copy container files (covers, heartbeat, logs). command.txt
+ // is dropped on purpose: a stale tap command must not replay
+ // against the new group; handled-stamp.txt moves with the rest.
+ int copiedFiles=0;
+ NSURL *srcDir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:from];
+ NSURL *dstDir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:target];
+ if(srcDir && dstDir){
+  NSArray<NSString *> *names=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:srcDir.path error:nil]?:@[];
+  for(NSString *name in names){
+   if([name isEqualToString:@"command.txt"]) continue;
+   NSURL *s=[srcDir URLByAppendingPathComponent:name];
+   NSURL *d=[dstDir URLByAppendingPathComponent:name];
+   BOOL isDir=NO;
+   if(![[NSFileManager defaultManager] fileExistsAtPath:s.path isDirectory:&isDir] || isDir) continue;
+   [[NSFileManager defaultManager] removeItemAtURL:d error:nil];
+   if([[NSFileManager defaultManager] copyItemAtURL:s toURL:d error:nil]) copiedFiles++;
+  }
+ }
+ blog([NSString stringWithFormat:@"group-switch migrate from=%@ to=%@ keys=%d files=%d srcContainer=%d dstContainer=%d",from,target,copiedKeys,copiedFiles,srcDir!=nil,dstDir!=nil]);
+ // 3) Marker into every entitled group, newest stamp wins in
+ // both processes. Synchronize each so the widget sees it on
+ // its next timeline load.
+ double stamp=[NSDate date].timeIntervalSince1970;
+ int markerGroups=0;
+ for(NSString *g in cwbEntitledGroups){
+  @try{
+   NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:g];
+   [d setObject:target forKey:@"widgetGroupChoice"];
+   [d setDouble:stamp forKey:@"widgetGroupChoiceStamp"];
+   [d synchronize];
+   markerGroups++;
+  } @catch(id e){}
+ }
+ // 4) Flip this process, then re-push state + rebuild timeline.
+ cwbCurrentGroup=[target copy];
+ cwbGroupSource=@"manual";
+ loadHandledStamp();
+ blog([NSString stringWithFormat:@"group-switch done from=%@ to=%@ markerGroups=%d stamp=%.3f group=%@ groupSrc=%@",from,target,markerGroups,stamp,WG(),WGSource()]);
+ lastForceRefreshFg=0; lastForceRefreshBg=0;
+ forceRefresh(@"group-switch");
+ return YES;
+}
+
 @interface MPNowPlayingInfoCenter(CWB) @end
 @implementation MPNowPlayingInfoCenter(CWB)
 - (void)cwb_setNowPlayingInfo:(NSDictionary *)info{ if(!info) blog([NSString stringWithFormat:@"nowPlayingWrite nil app=%@ desired=%d handled=%.3f %@",appStateStr(),desiredPlaying,handledStamp,sharedStateStr()]); [self cwb_setNowPlayingInfo:info]; writeInfo(info,NO); }

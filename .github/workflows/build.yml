@@ -33,10 +33,28 @@ jobs:
           file CodaTweak.dylib
           otool -L CodaTweak.dylib
 
+      # v2.7 test: widget appex code changed (shared-group
+      # marker scan), so build it here too. Version aligned to
+      # the beta2 host (0.1.8-beta2 / 106) like formal.
+      - name: Build widget appex (arm64, min iOS 17.0)
+        run: |
+          xcodebuild -project widget/CodaWidget.xcodeproj -scheme CodaWidget \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath widget-build \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION=0.1.8-beta2 CURRENT_PROJECT_VERSION=106 build
+          APP=$(find widget-build -name CodaWidget.appex -type d | head -1)
+          echo "appex at $APP"
+          test -n "$APP"
+          file "$APP/CodaWidget"
+          rm -rf CodaWidget.appex && cp -R "$APP" CodaWidget.appex
+          zip -r CodaWidget.appex.zip CodaWidget.appex
+
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
           name: CodaTweak-dylib
           path: |
             CodaTweak.dylib
+            CodaWidget.appex.zip
           retention-days: 14

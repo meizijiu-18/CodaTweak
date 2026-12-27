@@ -21,15 +21,20 @@ import Foundation
 // host profile). Prefer hardcoded owner group when entitled,
 // else first entitled group.*, else fallback. (SecTask APIs are
 // macOS-only in the SDK.)
-// SideStore/AltStore test: ALTAppGroups in this bundle's Info.plist
-// (SideStore writes it into host app and appex) is the actual
-// provisioned group (declared id + ".TEAMID") and wins over the
-// provisioning profile, which wins over the hardcoded fallback.
-func resolvedGroupID(_ fallback:String)->(String,String){
- if let alt=Bundle.main.infoDictionary?["ALTAppGroups"]{
-  let altGroups:[String]=(alt as? [String]) ?? ((alt as? String).map{[$0]} ?? [])
-  if let g=altGroups.first(where:{$0.hasPrefix("group.")}){ return (g,"alt") }
+// SideStore/AltStore: ALTAppGroups in Info.plist is the actual
+// provisioned group and wins over the provisioning profile.
+// v2.7 test: manual group choice marker (widgetGroupChoice +
+// widgetGroupChoiceStamp) in every entitled group's defaults;
+// newest marker naming an entitled group wins, else formal
+// default resolution. Used here only to log into the same
+// bridge-log.txt the widget and bridge write.
+func entitledGroups()->(alt:[String],profile:[String]){
+ var alt:[String]=[]
+ if let raw=Bundle.main.infoDictionary?["ALTAppGroups"]{
+  let list=(raw as? [String]) ?? ((raw as? String).map{[$0]} ?? [])
+  for g in list where g.hasPrefix("group.") && !alt.contains(g){ alt.append(g) }
  }
+ var profile:[String]=[]
  let bundle=Bundle.main.bundleURL
  let candidates=[bundle.appendingPathComponent("embedded.mobileprovision"),
                  bundle.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("embedded.mobileprovision")]
@@ -40,11 +45,27 @@ func resolvedGroupID(_ fallback:String)->(String,String){
   let plist=raw.subdata(in:start.lowerBound..<end.upperBound)
   guard let root=try? PropertyListSerialization.propertyList(from:plist,options:[],format:nil) as? [String:Any],
         let ent=root["Entitlements"] as? [String:Any],
-        let groups=ent["com.apple.security.application-groups"] as? [String],!groups.isEmpty else{ continue }
-  if groups.contains(fallback){ return (fallback,"profile") }
-  if let g=groups.first(where:{$0.hasPrefix("group.")}){ return (g,"profile") }
-  return (fallback,"fallback")
+        let groups=ent["com.apple.security.application-groups"] as? [String] else{ continue }
+  for g in groups where g.hasPrefix("group.") && !profile.contains(g){ profile.append(g) }
+  if !profile.isEmpty{ break }
  }
+ return (alt,profile)
+}
+func resolvedGroupID(_ fallback:String)->(String,String){
+ let (alt,profile)=entitledGroups()
+ var entitled=alt
+ for g in profile where !entitled.contains(g){ entitled.append(g) }
+ var best:String?=nil; var bestStamp=0.0
+ for g in entitled{
+  guard let d=UserDefaults(suiteName:g) else{ continue }
+  let choice=d.string(forKey:"widgetGroupChoice")
+  let stamp=d.double(forKey:"widgetGroupChoiceStamp")
+  if let choice,stamp>bestStamp,entitled.contains(choice){ best=choice; bestStamp=stamp }
+ }
+ if let best{ return (best,"manual") }
+ if let g=alt.first{ return (g,"alt") }
+ if profile.contains(fallback){ return (fallback,"profile") }
+ if let g=profile.first{ return (g,"profile") }
  return (fallback,"fallback")
 }
 private let cwbResolvedGroup = resolvedGroupID("group.a4cb01159be1f588.1")
@@ -53,8 +74,11 @@ private let cwbGroupSource = cwbResolvedGroup.1
 private let cwbKind = "CodaPlayerWidget"
 
 private func cwbLog(_ msg: String) {
-    guard UserDefaults(suiteName: cwbGroupID)?.bool(forKey: "widgetLogEnabled") == true else { return }
-    guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: cwbGroupID) else { return }
+    // v2.7 test: resolve per log line so a settings group switch
+    // moves shim logging into the new group's bridge-log.txt too.
+    let gid = resolvedGroupID("group.a4cb01159be1f588.1").0
+    guard UserDefaults(suiteName: gid)?.bool(forKey: "widgetLogEnabled") == true else { return }
+    guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: gid) else { return }
     let line = "\(Date().timeIntervalSince1970) shim \(msg)\n"
     let url = dir.appendingPathComponent("bridge-log.txt")
     if let h = try? FileHandle(forWritingTo: url) {
