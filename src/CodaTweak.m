@@ -3852,13 +3852,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
     // (launch breadcrumb lines included), on every re-entry.
-    if (section == 2) return 5; // 小组件背景 + 播放转动 + 小组件歌词显示 + 立即刷新 + 共享组
+    if (section == 2) return 3; // 小组件背景 + 播放转动 + 小组件歌词显示
     // User 2026-12-17: 插件仓库 / 检查更新 below 小组件, above 诊断日志.
     if (section == 3) return 2; // 插件仓库 + 检查更新
     if (section == 4)
         return [[CodaTweakManager sharedManager] diagLogEnabled] ? 4 : 3;
-    // Bottom card: 小组件日志开关 / 清空小组件日志 / 复制小组件日志.
-    return 3;
+    // Bottom card (owner 2026-12-27): 立即刷新 + 共享组 above
+    // 小组件日志开关 / 清空小组件日志 / 复制小组件日志.
+    return 5;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -3935,36 +3936,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             sw.on = CodaWidgetLyricsEnabled();
             return cell;
         }
-        if (indexPath.row == 3) {
-            // v2.7 test: manual widget refresh. Re-pushes current
-            // playback state into the shared group and forces one
-            // timeline rebuild (bridge CWBManualRefreshWidget).
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetRefreshCell" forIndexPath:indexPath];
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            cell.textLabel.text = @"立即刷新桌面小组件";
-            cell.textLabel.textAlignment = NSTextAlignmentLeft;
-            cell.textLabel.textColor = [UIColor systemBlueColor];
-            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = self.widgetRefreshFeedbackShown ? @"已通知刷新" : nil;
-            cell.accessoryType = UITableViewCellAccessoryNone;
-            cell.accessoryView = nil;
-            return cell;
-        }
-        if (indexPath.row == 4) {
-            // v2.7 test: shared-group status + switch page.
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetGroupCell" forIndexPath:indexPath];
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            cell.textLabel.text = @"共享组";
-            cell.textLabel.textAlignment = NSTextAlignmentLeft;
-            cell.textLabel.textColor = [UIColor labelColor];
-            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@",
-                CodaWidgetGroupShortID(CodaWidgetGroupID()),
-                CWBWidgetGroupContainerOK(CodaWidgetGroupID()) ? @"正常" : @"容器打不开"];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.accessoryView = nil;
-            return cell;
-        }
     }
     if (indexPath.section == 4) {
         // Row mapping: preview row only when log ON; when OFF
@@ -4031,6 +4002,36 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (indexPath.section == 5) {
         if (indexPath.row == 0) {
+            // v2.7 test2: manual widget refresh, above 小组件日志 (owner 2026-12-27). Re-pushes current
+            // playback state into the shared group and forces one
+            // timeline rebuild (bridge CWBManualRefreshWidget).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetRefreshCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"立即刷新桌面小组件";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = self.widgetRefreshFeedbackShown ? @"已通知刷新" : nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            // v2.7 test: shared-group status + switch page.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetGroupCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"共享组";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@",
+                CodaWidgetGroupShortID(CodaWidgetGroupID()),
+                CWBWidgetGroupContainerOK(CodaWidgetGroupID()) ? @"正常" : @"容器打不开"];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
+            return cell;
+        }
+        if (indexPath.row == 2) {
             // 小组件日志开关, bottom card with clear/copy (user 2026-12-17).
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogSwitchCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -4045,7 +4046,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             sw.on = CodaWidgetLogEnabled();
             return cell;
         }
-        if (indexPath.row == 1) {
+        if (indexPath.row == 3) {
             // 清空小组件日志, below 小组件日志开关.
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogClearCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -4056,7 +4057,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = nil;
             return cell;
         }
-        if (indexPath.row == 2) {
+        if (indexPath.row == 4) {
             // 复制小组件日志, last row of the panel.
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaWidgetLogCopyCell" forIndexPath:indexPath];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -4236,7 +4237,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
-    if (indexPath.section == 2 && indexPath.row == 3) {
+    if (indexPath.section == 5 && indexPath.row == 0) {
         // Sync settings into the shared group first, then let the
         // bridge re-push playback state and rebuild the timeline.
         [CodaWidgetDefaults() synchronize];
@@ -4246,21 +4247,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
         CWBManualRefreshWidget();
         self.widgetRefreshFeedbackShown = YES;
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:5] withRowAnimation:UITableViewRowAnimationNone];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf; if (!strongSelf) return;
             strongSelf.widgetRefreshFeedbackShown = NO;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:5] withRowAnimation:UITableViewRowAnimationNone];
         });
         return;
     }
-    if (indexPath.section == 2 && indexPath.row == 4) {
+    if (indexPath.section == 5 && indexPath.row == 1) {
         CodaWidgetGroupViewController *vc = [[CodaWidgetGroupViewController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
-    if (indexPath.section == 5 && indexPath.row == 1) {
+    if (indexPath.section == 5 && indexPath.row == 3) {
         NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:CodaWidgetGroupID()];
         if (dir) [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] error:nil];
         self.widgetClearFeedbackShown = YES;
@@ -4273,7 +4274,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         });
         return;
     }
-    if (indexPath.section == 5 && indexPath.row == 2) {
+    if (indexPath.section == 5 && indexPath.row == 4) {
         NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:CodaWidgetGroupID()];
         NSString *log = dir ? [NSString stringWithContentsOfURL:[dir URLByAppendingPathComponent:@"bridge-log.txt"] encoding:NSUTF8StringEncoding error:nil] : nil;
         [UIPasteboard generalPasteboard].string = log.length ? log : @"(小组件日志为空)";
