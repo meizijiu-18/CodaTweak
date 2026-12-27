@@ -2983,6 +2983,7 @@ extern NSArray<NSString *> *CWBEntitledWidgetGroups(void);
 extern NSString *CWBCurrentWidgetGroupID(void);
 extern NSString *CWBCurrentWidgetGroupSource(void);
 extern BOOL CWBWidgetGroupContainerOK(NSString *group);
+extern NSArray<NSString *> *CWBWritableWidgetGroups(void);
 extern BOOL CWBSwitchWidgetGroup(NSString *target);
 extern void CWBManualRefreshWidget(void);
 static NSString *CodaWidgetGroupID(void){ return CWBCurrentWidgetGroupID(); }
@@ -3113,15 +3114,17 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaWidgetGroupOptionCell"];
     self.tableView.rowHeight=54;
     NSArray<NSString *> *groups=CWBEntitledWidgetGroups();
-    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group enum count=%lu groups=%@ current=%@ source=%@ container=%@",
+    NSArray<NSString *> *writable=CWBWritableWidgetGroups();
+    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group enum count=%lu groups=%@ writable=%lu writableGroups=%@ current=%@ source=%@ container=%@",
         (unsigned long)groups.count,[groups componentsJoinedByString:@","],
+        (unsigned long)writable.count,[writable componentsJoinedByString:@","],
         CodaWidgetGroupID(),CodaWidgetGroupSource(),
         CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 2; }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)sec {
     if(sec==0) return 3; // 当前组 / 来源 / 共享容器
-    return MAX((NSInteger)CWBEntitledWidgetGroups().count,1);
+    return MAX((NSInteger)CWBWritableWidgetGroups().count,1);
 }
 - (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)sec {
     return sec==0 ? @"当前状态" : @"可选共享组";
@@ -3129,7 +3132,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)sec {
     if(sec==0) return self.feedbackText;
     if(sec!=1) return nil;
-    return @"只能选签名时已经授权的组。切换后小组件会跟随新组，播放状态、设置和封面一起搬过去，不用重新签名；没手动选过时按原来的方式自动决定。";
+    return @"这里列的是签名后实际授权、容器可写的组。切换后小组件会跟随新组，播放状态、设置和封面一起搬过去，不用重新签名；没手动选过时按原来的方式自动决定。";
 }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
     if(ip.section==0){
@@ -3146,11 +3149,11 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
         return cell;
     }
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetGroupOptionCell" forIndexPath:ip];
-    NSArray<NSString *> *groups=CWBEntitledWidgetGroups();
+    NSArray<NSString *> *groups=CWBWritableWidgetGroups();
     cell.textLabel.numberOfLines=0;
     cell.textLabel.font=[UIFont systemFontOfSize:15];
     if(!groups.count){
-        cell.textLabel.text=@"签名没有授权共享组";
+        cell.textLabel.text=@"没有可写的共享组";
         cell.selectionStyle=UITableViewCellSelectionStyleNone;
         cell.accessoryType=UITableViewCellAccessoryNone;
         return cell;
@@ -3168,7 +3171,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [t deselectRowAtIndexPath:ip animated:YES];
     if(ip.section!=1) return;
-    NSArray<NSString *> *groups=CWBEntitledWidgetGroups();
+    NSArray<NSString *> *groups=CWBWritableWidgetGroups();
     if(ip.row>=(NSInteger)groups.count) return;
     NSString *target=groups[(NSUInteger)ip.row];
     NSString *from=CodaWidgetGroupID();

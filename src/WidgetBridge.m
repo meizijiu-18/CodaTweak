@@ -104,7 +104,22 @@ NSString *CWBCurrentWidgetGroupID(void){ return WG(); }
 NSString *CWBCurrentWidgetGroupSource(void){ return WGSource(); }
 BOOL CWBWidgetGroupContainerOK(NSString *group){
  if(!group.length) return NO;
- @try{ return [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:group]!=nil; } @catch(id e){ return NO; }
+ @try{
+  NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:group];
+  return dir!=nil && [[NSFileManager defaultManager] isWritableFileAtPath:dir.path];
+ } @catch(id e){ return NO; }
+}
+// v2.7 test: groups the settings page may offer = dynamically
+// enumerated from this signing (ALTAppGroups + profile), each
+// verified to have a writable container. Nothing is hardcoded
+// to one certificate's group names; another signer's groups
+// list the same way. The owner's .1 preference only affects
+// the default choice, never this list.
+NSArray<NSString *> *CWBWritableWidgetGroups(void){
+ CWBEnumerateGroups();
+ NSMutableArray<NSString *> *out=[NSMutableArray array];
+ for(NSString *g in cwbEntitledGroups) if(CWBWidgetGroupContainerOK(g)) [out addObject:g];
+ return out;
 }
 static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
 static void blog(NSString *msg);
@@ -496,7 +511,7 @@ void CWBManualRefreshWidget(void){
 BOOL CWBSwitchWidgetGroup(NSString *target){
  CWBEnumerateGroups();
  NSString *from=WG();
- if(!target.length || ![cwbEntitledGroups containsObject:target] || [target isEqualToString:from]){
+ if(!target.length || ![cwbEntitledGroups containsObject:target] || !CWBWidgetGroupContainerOK(target) || [target isEqualToString:from]){
   blog([NSString stringWithFormat:@"group-switch REJECTED from=%@ to=%@ entitled=%lu",from,target?:@"nil",(unsigned long)cwbEntitledGroups.count]);
   return NO;
  }
