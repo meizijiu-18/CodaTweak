@@ -912,6 +912,7 @@
 #import <CoreImage/CoreImage.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AVFAudio/AVFAudio.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -4448,7 +4449,8 @@ static void CodaInstallEqualizerHooks(void) {
         self.bandValues[i].textColor = [self valueColor:gains[i].floatValue];
     }
     self.curveView.gains = gains;
-    if (hadPreset) { [self refreshPresetSelectionOnly]; [self rebuildCustomRows]; }
+    [self refreshPresetSelectionOnly];
+    [self rebuildCustomRows];
 }
 - (void)rebuildCustomRows {
     for (UIView *v in self.customRows.arrangedSubviews) {
@@ -4523,8 +4525,7 @@ static void CodaInstallEqualizerHooks(void) {
     self.bandValues[sender.tag].text = [NSString stringWithFormat:@"%+.1f dB", v];
     self.bandValues[sender.tag].textColor = [self valueColor:v];
     self.curveView.gains = gains;
-    [self refreshPresetSelectionOnly];
-    [self rebuildCustomRows];
+    if (hadPreset) { [self refreshPresetSelectionOnly]; [self rebuildCustomRows]; }
 }
 - (void)refreshPresetSelectionOnly {
     NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
