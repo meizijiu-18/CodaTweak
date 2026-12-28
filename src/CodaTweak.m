@@ -4091,77 +4091,119 @@ static void CodaEQApplyToSpatialUnit(AVAudioUnit *unit) {
         AudioUnitScope, AudioUnitElement, void *, UInt32 *);
     typedef OSStatus (*CodaAUSetParamFn2)(AudioUnit, AudioUnitParameterID,
         AudioUnitScope, AudioUnitElement, AudioUnitParameterValue, UInt32);
+    typedef OSStatus (*CodaAUGetParamFn)(AudioUnit, AudioUnitParameterID,
+        AudioUnitScope, AudioUnitElement, AudioUnitParameterValue *);
     static CodaAUSetPropFn setProp;
     static CodaAUGetPropFn getProp;
     static CodaAUSetParamFn2 setParam;
+    static CodaAUGetParamFn getParam;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         setProp = (CodaAUSetPropFn)dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
         getProp = (CodaAUGetPropFn)dlsym(RTLD_DEFAULT, "AudioUnitGetProperty");
         setParam = (CodaAUSetParamFn2)dlsym(RTLD_DEFAULT, "AudioUnitSetParameter");
+        getParam = (CodaAUGetParamFn)dlsym(RTLD_DEFAULT, "AudioUnitGetParameter");
     });
     // Plain AVAudioUnit has no bypass property: disabled / 0%
     // is an identity matrix (true passthrough).
     float pct = CodaEQEnabled() ? CodaEQSpatial() : 0;
-    // M/S widening, mid preserved before makeup scale:
-    //   L' = ((1+s)L - sR) * g,  R' = ((1+s)R - sL) * g
-    // s = pct * 0.005 (100% -> s=0.5, side/mid ratio 2.0x;
-    // 35% Qishui preset -> ratio ~1.42x, clearly audible).
-    // g = 1/(1+s/2) trims overall level so wide material
-    // does not clip. test6 k max 0.6 was not the weak point;
-    // the node simply was never inserted (see pool fix).
+    // M/S widening: L' = ((1+s)L - sR) * g, R' likewise.
     float sv = pct * 0.005f;
     float g = 1.0f / (1.0f + sv * 0.5f);
     float diag = (1.0f + sv) * g;
     float cross = -sv * g;
-    // MatrixLevels layout: (inputs+1) x (outputs+1) Float32,
-    // extra column = input masters, extra row = output
-    // masters, corner = global. Stereo in/out.
-    Float32 levels[9] = {diag, cross, 1.0f,
-                         cross, diag, 1.0f,
-                         1.0f, 1.0f, 1.0f};
-    OSStatus st = -1;
-    if (au && setProp) {
-        st = setProp(au, kAudioUnitProperty_MatrixLevels,
-            kAudioUnitScope_Global, 0, levels, sizeof(levels));
-        if (st != noErr)
-            [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial matrix failed st=%d", (int)st];
+    // test7 device log proved the bug: dims=2x8 and every
+    // MatrixLevels write failed st=-10851. The unit negotiates
+    // 2 input x 8 output channels, so the levels array must be
+    // (2+1)*(8+1)=27 Float32; test7 wrote 9 (assumed 2x2) and
+    // the write was rejected, leaving default routing. Layout:
+    // volumes[input][output], stride = outputs+1, last column =
+    // input masters, last row = output masters, corner = global.
+    UInt32 dims[2] = {2, 2};
+    if (au && getProp) {
+        UInt32 dsz = sizeof(dims);
+        getProp(au, kAudioUnitProperty_MatrixDimensions,
+            kAudioUnitScope_Global, 0, dims, &dsz);
     }
+    UInt32 inCh = dims[0], outCh = dims[1];
+    if (inCh < 1 || inCh > 32) inCh = 2;
+    if (outCh < 1 || outCh > 32) outCh = 2;
+    UInt32 stride = outCh + 1;
+    Float32 *levels = calloc((inCh + 1) * stride, sizeof(Float32));
+    if (inCh >= 2 && outCh >= 2) {
+        levels[0 * stride + 0] = diag;
+        levels[0 * stride + 1] = cross;
+        levels[1 * stride + 0] = cross;
+        levels[1 * stride + 1] = diag;
+    } else if (inCh >= 1 && outCh >= 1) {
+        levels[0] = 1.0f;
+    }
+    for (UInt32 i = 0; i < inCh; i++) levels[i * stride + outCh] = 1.0f;
+    for (UInt32 j = 0; j < outCh; j++)
+        levels[inCh * stride + j] = (j < 2) ? 1.0f : 0.0f;
+    levels[inCh * stride + outCh] = 1.0f;
+    OSStatus st = -1;
+    if (au && setProp && levels) {
+        st = setProp(au, kAudioUnitProperty_MatrixLevels,
+            kAudioUnitScope_Global, 0, levels,
+            (inCh + 1) * stride * sizeof(Float32));
+        if (st != noErr)
+            [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial matrix failed st=%d dims=%ux%u", (int)st, inCh, outCh];
+    }
+    OSStatus paramSt = -1, enableSt = -1;
     if (au && setParam) {
-        // kMatrixMixerParam_Volume=0, Enable=1. Global element
-        // is 0xFFFFFFFF (test6 used 0, which addresses nothing
-        // global); crosspoints use element (in<<16)|out and
-        // are set as a belt-and-braces duplicate of the matrix.
+        // kMatrixMixerParam_Volume=0, Enable=1. Global master
+        // element 0xFFFFFFFF; crosspoints (input<<16)|output,
+        // set Volume AND Enable per crosspoint (test7 never set
+        // crosspoint Enable).
         setParam(au, 0, kAudioUnitScope_Global, 0xFFFFFFFF, 1.0f, 0);
         setParam(au, 1, kAudioUnitScope_Global, 0xFFFFFFFF, 1.0f, 0);
-        for (UInt32 ch = 0; ch < 2; ch++) {
-            setParam(au, 0, kAudioUnitScope_Input, ch, 1.0f, 0);
-            setParam(au, 1, kAudioUnitScope_Input, ch, 1.0f, 0);
-            setParam(au, 0, kAudioUnitScope_Output, ch, 1.0f, 0);
-            setParam(au, 1, kAudioUnitScope_Output, ch, 1.0f, 0);
+        for (UInt32 ch = 0; ch < MAX(inCh, outCh); ch++) {
+            if (ch < inCh) {
+                setParam(au, 0, kAudioUnitScope_Input, ch, 1.0f, 0);
+                setParam(au, 1, kAudioUnitScope_Input, ch, 1.0f, 0);
+            }
+            if (ch < outCh) {
+                setParam(au, 0, kAudioUnitScope_Output, ch, (ch < 2) ? 1.0f : 0.0f, 0);
+                setParam(au, 1, kAudioUnitScope_Output, ch, 1.0f, 0);
+            }
         }
-        setParam(au, 0, kAudioUnitScope_Global, (0 << 16) | 0, diag, 0);
-        setParam(au, 0, kAudioUnitScope_Global, (0 << 16) | 1, cross, 0);
-        setParam(au, 0, kAudioUnitScope_Global, (1 << 16) | 0, cross, 0);
-        setParam(au, 0, kAudioUnitScope_Global, (1 << 16) | 1, diag, 0);
+        float cp[2][2] = {{diag, cross}, {cross, diag}};
+        for (UInt32 i = 0; i < 2 && i < inCh; i++)
+            for (UInt32 j = 0; j < outCh; j++) {
+                float v = (j < 2) ? cp[i][j] : 0.0f;
+                OSStatus pst = setParam(au, 0, kAudioUnitScope_Global, (i << 16) | j, v, 0);
+                if (i < 2 && j < 2) paramSt = pst;
+                OSStatus est = setParam(au, 1, kAudioUnitScope_Global, (i << 16) | j, 1.0f, 0);
+                if (i < 2 && j < 2) enableSt = est;
+            }
     }
-    // Readback for the apply log: dimensions + matrix values
-    // actually stored in the unit.
     static float lastLoggedPct = -100;
     BOOL logSpatial = (st != noErr) || fabsf(pct - lastLoggedPct) >= 5.0f;
     if (logSpatial) lastLoggedPct = pct;
     if (au && getProp && logSpatial) {
-        UInt32 dims[2] = {0, 0}; UInt32 dsz = sizeof(dims);
-        getProp(au, kAudioUnitProperty_MatrixDimensions,
-            kAudioUnitScope_Global, 0, dims, &dsz);
-        Float32 rb[9] = {0}; UInt32 rsz = sizeof(rb);
+        Float32 *rb = calloc((inCh + 1) * stride, sizeof(Float32));
+        UInt32 rsz = (inCh + 1) * stride * sizeof(Float32);
         OSStatus rst = getProp(au, kAudioUnitProperty_MatrixLevels,
             kAudioUnitScope_Global, 0, rb, &rsz);
+        AudioUnitParameterValue cp01 = 0, en01 = 0;
+        OSStatus cpSt = getParam ? getParam(au, 0, kAudioUnitScope_Global, (0 << 16) | 1, &cp01) : -1;
+        OSStatus enSt = getParam ? getParam(au, 1, kAudioUnitScope_Global, (0 << 16) | 1, &en01) : -1;
+        AVAudioFormat *inFmt = [unit inputFormatForBus:0];
+        AVAudioFormat *outFmt = [unit outputFormatForBus:0];
         [[CodaTweakManager sharedManager] diagLog:
-            @"FG EQ spatial unit=%p class=%@ pct=%.0f s=%.3f diag=%.3f cross=%.3f setSt=%d dims=%ux%u readSt=%d rbDiag=%.3f rbCross=%.3f rbMaster=%.2f",
+            @"FG EQ spatial unit=%p class=%@ pct=%.0f s=%.3f diag=%.3f cross=%.3f setSt=%d dims=%ux%u readSt=%d rbDiag=%.3f rbCross=%.3f rbMaster=%.2f paramSt=%d enableSt=%d cp01=%.3f cpSt=%d en01=%.0f enSt=%d buses=%lu/%lu inFmt=%uch/%.0f outFmt=%uch/%.0f",
             unit, NSStringFromClass(unit.class), pct, sv, diag, cross,
-            (int)st, dims[0], dims[1], (int)rst, rb[0], rb[1], rb[8]];
+            (int)st, inCh, outCh, (int)rst,
+            rb ? rb[0] : 0, (rb && outCh >= 2) ? rb[1] : 0,
+            rb ? rb[inCh * stride + outCh] : 0,
+            (int)paramSt, (int)enableSt, cp01, (int)cpSt, en01, (int)enSt,
+            (unsigned long)unit.numberOfInputs, (unsigned long)unit.numberOfOutputs,
+            (unsigned)inFmt.channelCount, inFmt.sampleRate,
+            (unsigned)outFmt.channelCount, outFmt.sampleRate];
+        free(rb);
     }
+    free(levels);
 }
 static NSHashTable<AVAudioUnitReverb *> *CodaEQLiveReverbUnits(void) {
     static NSHashTable *units;
@@ -4372,15 +4414,20 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
     if (spatial) [nodes addObject:spatial];
     AVAudioNode *reverb = CodaEQReverbUnitForEngine(engine);
     if (reverb) [nodes addObject:reverb];
+    // Explicit stereo format on every link: nil format let the
+    // MatrixMixer negotiate 8 output channels (test7 log
+    // dims=2x8), diluting/bypassing the 2x2 widening matrix.
+    AVAudioFormat *linkFormat = format;
+    if (!linkFormat || linkFormat.channelCount != 2)
+        linkFormat = [engine.mainMixerNode outputFormatForBus:0];
+    if (linkFormat.channelCount != 2)
+        linkFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:linkFormat.sampleRate channels:2];
     AVAudioNode *prev = source;
-    BOOL firstLink = YES;
     for (AVAudioNode *node in nodes) {
-        CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node,
-                          firstLink ? format : nil);
-        firstLink = NO;
+        CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node, linkFormat);
         prev = node;
     }
-    CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, nil);
+    CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, linkFormat);
     AVAudioUnit *sp = CodaEQSpatialUnitForEngine(engine);
     if (sp) CodaEQApplyToSpatialUnit(sp);
 }
@@ -5051,7 +5098,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版7";
+    self.title = @"CodaTweak v2.8 测试版8";
     return self;
 }
 
