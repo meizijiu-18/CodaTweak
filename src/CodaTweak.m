@@ -3846,7 +3846,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 @end
 
-// v2.8 test1: user equalizer. Coda 0.1.7 source: each deck is an
+// v2.8 test2: user equalizer (moumusic interaction parity;
+// low-band muffle fix). Coda 0.1.7 source: each deck is an
 // AVAudioEngine chain input -> TimePitch -> customAttachedNodes
 // (the 3-band AutoMix hand-over EQ) -> mainMixer; a fresh engine
 // is built per load. We insert our own 10-band AVAudioUnitEQ
@@ -3860,6 +3861,7 @@ static NSString * const kEQPresetDefaultsKey = @"CodaTweakEQPreset";
 static NSString * const kEQPreampDefaultsKey = @"CodaTweakEQPreamp";
 static NSString * const kEQCustomGainsDefaultsKey = @"CodaTweakEQCustomGains";
 static NSString * const kEQCustomPreampDefaultsKey = @"CodaTweakEQCustomPreamp";
+static NSString * const kEQCustomPresetsDefaultsKey = @"CodaTweakEQCustomPresets";
 static const float kEQFrequencies[10] = {31,62,125,250,500,1000,2000,4000,8000,16000};
 static NSArray<NSString *> *CodaEQPresetNames(void) {
     return @[@"默认",@"低音增强",@"人声",@"流行",@"摇滚",@"古典",@"爵士",@"电子"];
@@ -3880,17 +3882,30 @@ static float CodaEQPreamp(void) {
     float v = [[NSUserDefaults standardUserDefaults] floatForKey:kEQPreampDefaultsKey];
     return MAX(-12.0f, MIN(12.0f, v));
 }
-static NSArray<NSString *> *CodaEQAllPresetNames(void) {
-    NSMutableArray *names = [CodaEQPresetNames() mutableCopy];
-    if ([[NSUserDefaults standardUserDefaults] arrayForKey:kEQCustomGainsDefaultsKey])
-        [names addObject:@"自定义"];
-    return names;
+// Presets carry their own preamp (moumusic behaviour: tapping a
+// preset applies bands + preamp together, e.g. 低音增强 +4.5).
+static NSArray<NSNumber *> *CodaEQPresetPreamps(void) {
+    return @[@0, @4.5, @1.5, @2, @2.5, @0, @1, @3];
 }
-static NSArray<NSArray<NSNumber *> *> *CodaEQAllPresetGains(void) {
-    NSMutableArray *all = [CodaEQPresetGains() mutableCopy];
-    NSArray *custom = [[NSUserDefaults standardUserDefaults] arrayForKey:kEQCustomGainsDefaultsKey];
-    if (custom) [all addObject:custom];
-    return all;
+// Multiple named custom presets: [{name, gains[10], preamp}].
+// Migrates the test1 single @"自定义" slot on first read.
+static NSMutableArray<NSDictionary *> *CodaEQCustomPresets(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSArray *saved = [d arrayForKey:kEQCustomPresetsDefaultsKey];
+    NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
+    for (id item in saved) if ([item isKindOfClass:[NSDictionary class]]) [list addObject:item];
+    if (!saved) {
+        NSArray *old = [d arrayForKey:kEQCustomGainsDefaultsKey];
+        if (old) {
+            [list addObject:@{@"name": @"自定义", @"gains": old,
+                @"preamp": @([d floatForKey:kEQCustomPreampDefaultsKey])}];
+            [d setObject:list forKey:kEQCustomPresetsDefaultsKey];
+        }
+    }
+    return list;
+}
+static void CodaEQSaveCustomPresets(NSArray<NSDictionary *> *list) {
+    [[NSUserDefaults standardUserDefaults] setObject:list forKey:kEQCustomPresetsDefaultsKey];
 }
 static BOOL CodaEQEnabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:kEQEnabledDefaultsKey];
@@ -3915,24 +3930,37 @@ static void CodaEQApplyToUnit(AVAudioUnitEQ *eq) {
     float maxGain = 0;
     for (NSInteger i = 0; i < 10 && i < (NSInteger)eq.bands.count; i++) {
         AVAudioUnitEQFilterParameters *band = eq.bands[i];
-        band.filterType = AVAudioUnitEQFilterTypeParametric;
+        // Shelf at both ends, parametric in between (graphic-EQ
+        // convention). Low bands narrower (0.8 oct) so a 31/62 Hz
+        // boost does not smear into the muddy 250-500 Hz region.
+        if (i == 0) band.filterType = AVAudioUnitEQFilterTypeLowShelf;
+        else if (i == 9) band.filterType = AVAudioUnitEQFilterTypeHighShelf;
+        else band.filterType = AVAudioUnitEQFilterTypeParametric;
         band.frequency = kEQFrequencies[i];
-        band.bandwidth = 1.0;
+        band.bandwidth = (i <= 3 || i == 9) ? 0.8 : 1.0;
         band.gain = gains[i].floatValue;
         band.bypass = NO;
         if (band.gain > maxGain) maxGain = band.gain;
     }
-    // Anti-clip: compensate the largest boost so the sum cannot
-    // exceed the original level (no master limiter in the chain).
-    eq.globalGain = CodaEQPreamp() - maxGain;
+    // test1 muffle bug: globalGain = preamp - maxGain meant a
+    // +6 dB bass boost pulled mids/highs down 6 dB overall.
+    // Compensate only the excess above +6 dB, at half rate,
+    // capped at -3 dB: normal boosts keep mids/highs untouched,
+    // extreme boosts still get some clip headroom.
+    float comp = MIN(3.0f, MAX(0.0f, (maxGain - 6.0f) * 0.5f));
+    eq.globalGain = CodaEQPreamp() - comp;
     eq.bypass = !CodaEQEnabled();
 }
 static void CodaEQApplyAll(NSString *reason) {
     NSArray<AVAudioUnitEQ *> *units = CodaEQLiveUnits().allObjects;
     for (AVAudioUnitEQ *eq in units) CodaEQApplyToUnit(eq);
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d gains=%@",
-        reason, (unsigned long)units.count, CodaEQEnabled(),
-        [CodaEQGains() componentsJoinedByString:@","]];
+    NSArray<NSNumber *> *g = CodaEQGains();
+    float maxGain = 0;
+    for (NSNumber *n in g) maxGain = MAX(maxGain, n.floatValue);
+    float comp = MIN(3.0f, MAX(0.0f, (maxGain - 6.0f) * 0.5f));
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d preamp=%.1f comp=%.1f global=%.1f types=shelf/para/shelf bw=0.8low/1.0 gains=%@",
+        reason, (unsigned long)units.count, CodaEQEnabled(), CodaEQPreamp(), comp,
+        CodaEQPreamp() - comp, [g componentsJoinedByString:@","]];
 }
 static char kCodaEQUnitAssocKey;
 static AVAudioUnitEQ *CodaEQUnitForEngine(AVAudioEngine *engine) {
@@ -4090,6 +4118,8 @@ static void CodaInstallEqualizerHooks(void) {
 @property (nonatomic, strong) UISlider *preampSlider;
 @property (nonatomic, strong) UILabel *preampValue;
 @property (nonatomic, strong) UISwitch *enableSwitch;
+@property (nonatomic, strong) UILabel *enableSubtitle;
+@property (nonatomic, strong) UIStackView *customRows;
 @end
 @implementation CodaEqualizerViewController
 - (UIColor *)accent { return [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1]; }
@@ -4158,7 +4188,7 @@ static void CodaInstallEqualizerHooks(void) {
     // 启用 + 前级增益
     UIView *enableCard = [self card];
     UILabel *et = [self label:@"启用均衡器" size:18 weight:UIFontWeightSemibold color:[UIColor labelColor]];
-    UILabel *es = [self label:@"关闭后保持原始音频" size:14 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    self.enableSubtitle = [self label:@"关闭后保持原始音频" size:14 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
     self.enableSwitch = [[UISwitch alloc] init];
     self.enableSwitch.translatesAutoresizingMaskIntoConstraints = NO;
     self.enableSwitch.onTintColor = [self accent];
@@ -4173,16 +4203,16 @@ static void CodaInstallEqualizerHooks(void) {
     UILabel *pl = [self label:@"-12" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
     UILabel *pm = [self label:@"不增益" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
     UILabel *pr = [self label:@"+12" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
-    for (UIView *v in @[et, es, self.enableSwitch, pt, self.preampValue, self.preampSlider, pl, pm, pr])
+    for (UIView *v in @[et, self.enableSubtitle, self.enableSwitch, pt, self.preampValue, self.preampSlider, pl, pm, pr])
         [enableCard addSubview:v];
     [NSLayoutConstraint activateConstraints:@[
         [et.topAnchor constraintEqualToAnchor:enableCard.topAnchor constant:18],
         [et.leadingAnchor constraintEqualToAnchor:enableCard.leadingAnchor constant:20],
-        [es.topAnchor constraintEqualToAnchor:et.bottomAnchor constant:3],
-        [es.leadingAnchor constraintEqualToAnchor:et.leadingAnchor],
+        [self.enableSubtitle.topAnchor constraintEqualToAnchor:et.bottomAnchor constant:3],
+        [self.enableSubtitle.leadingAnchor constraintEqualToAnchor:et.leadingAnchor],
         [self.enableSwitch.trailingAnchor constraintEqualToAnchor:enableCard.trailingAnchor constant:-20],
         [self.enableSwitch.centerYAnchor constraintEqualToAnchor:et.centerYAnchor],
-        [pt.topAnchor constraintEqualToAnchor:es.bottomAnchor constant:22],
+        [pt.topAnchor constraintEqualToAnchor:self.enableSubtitle.bottomAnchor constant:22],
         [pt.leadingAnchor constraintEqualToAnchor:et.leadingAnchor],
         [self.preampValue.trailingAnchor constraintEqualToAnchor:enableCard.trailingAnchor constant:-20],
         [self.preampValue.centerYAnchor constraintEqualToAnchor:pt.centerYAnchor],
@@ -4226,10 +4256,19 @@ static void CodaInstallEqualizerHooks(void) {
         [rows.topAnchor constraintEqualToAnchor:prt.bottomAnchor constant:16],
         [rows.leadingAnchor constraintEqualToAnchor:presetCard.leadingAnchor constant:20],
         [rows.trailingAnchor constraintEqualToAnchor:presetCard.trailingAnchor constant:-20],
-        [rows.bottomAnchor constraintEqualToAnchor:presetCard.bottomAnchor constant:-20],
     ]];
+    self.customRows = [[UIStackView alloc] init];
+    self.customRows.axis = UILayoutConstraintAxisVertical; self.customRows.spacing = 4;
+    self.customRows.translatesAutoresizingMaskIntoConstraints = NO;
+    [presetCard addSubview:self.customRows];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.customRows.topAnchor constraintEqualToAnchor:rows.bottomAnchor constant:12],
+        [self.customRows.leadingAnchor constraintEqualToAnchor:presetCard.leadingAnchor constant:20],
+        [self.customRows.trailingAnchor constraintEqualToAnchor:presetCard.trailingAnchor constant:-20],
+        [self.customRows.bottomAnchor constraintEqualToAnchor:presetCard.bottomAnchor constant:-16],
+    ]]);
     self.presetButtons = [NSMutableArray array];
-    NSArray<NSString *> *names = CodaEQAllPresetNames();
+    NSArray<NSString *> *names = CodaEQPresetNames();
     for (NSInteger r = 0; r * 3 < (NSInteger)names.count; r++) {
         UIStackView *row = [[UIStackView alloc] init];
         row.axis = UILayoutConstraintAxisHorizontal; row.spacing = 12;
@@ -4300,26 +4339,62 @@ static void CodaInstallEqualizerHooks(void) {
     [stack addArrangedSubview:bandCard];
     [self refreshUI];
 }
+- (UIColor *)valueColor:(float)v {
+    return v != 0 ? [self accent] : [UIColor secondaryLabelColor];
+}
 - (void)refreshUI {
-    self.enableSwitch.on = CodaEQEnabled();
+    BOOL on = CodaEQEnabled();
+    self.enableSwitch.on = on;
+    self.enableSubtitle.text = on ? @"正在对播放音频实时处理" : @"关闭后保持原始音频";
     float preamp = CodaEQPreamp();
     self.preampSlider.value = preamp;
     self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", preamp];
+    self.preampValue.textColor = [self valueColor:preamp];
     NSArray<NSNumber *> *gains = CodaEQGains();
     for (NSInteger i = 0; i < 10; i++) {
         self.bandSliders[i].value = gains[i].floatValue;
         self.bandValues[i].text = [NSString stringWithFormat:@"%+.1f dB", gains[i].floatValue];
+        self.bandValues[i].textColor = [self valueColor:gains[i].floatValue];
     }
     self.curveView.gains = gains;
+    [self refreshPresetSelectionOnly];
+    [self rebuildCustomRows];
+}
+- (void)rebuildCustomRows {
+    for (UIView *v in self.customRows.arrangedSubviews) {
+        [self.customRows removeArrangedSubview:v]; [v removeFromSuperview];
+    }
     NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
-    NSArray<NSString *> *names = CodaEQAllPresetNames();
-    for (UIButton *b in self.presetButtons) {
-        BOOL selected = [current isEqualToString:names[b.tag]];
-        b.backgroundColor = selected ? [[self accent] colorWithAlphaComponent:0.22]
-                                     : [UIColor tertiarySystemGroupedBackgroundColor];
-        [b setTitleColor:selected ? [self accent] : [UIColor labelColor] forState:UIControlStateNormal];
-        b.layer.borderWidth = selected ? 1 : 0;
-        b.layer.borderColor = [self accent].CGColor;
+    NSArray<NSDictionary *> *list = CodaEQCustomPresets();
+    for (NSInteger i = 0; i < (NSInteger)list.count; i++) {
+        UIView *rowView = [[UIView alloc] init];
+        UIButton *nameBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [nameBtn setTitle:list[i][@"name"] forState:UIControlStateNormal];
+        [nameBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        nameBtn.titleLabel.font = [UIFont systemFontOfSize:16];
+        nameBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        nameBtn.tag = i; nameBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [nameBtn addTarget:self action:@selector(customPresetTapped:) forControlEvents:UIControlEventTouchUpInside];
+        UILabel *check = [self label:[current isEqualToString:list[i][@"name"]] ? @"✓" : @""
+            size:16 weight:UIFontWeightSemibold color:[UIColor labelColor]];
+        UIButton *del = [UIButton buttonWithType:UIButtonTypeSystem];
+        [del setImage:[UIImage systemImageNamed:@"trash"] forState:UIControlStateNormal];
+        del.tintColor = [UIColor secondaryLabelColor];
+        del.tag = i; del.translatesAutoresizingMaskIntoConstraints = NO;
+        [del addTarget:self action:@selector(customPresetDeleted:) forControlEvents:UIControlEventTouchUpInside];
+        [rowView addSubview:nameBtn]; [rowView addSubview:check]; [rowView addSubview:del];
+        [NSLayoutConstraint activateConstraints:@[
+            [nameBtn.leadingAnchor constraintEqualToAnchor:rowView.leadingAnchor],
+            [nameBtn.topAnchor constraintEqualToAnchor:rowView.topAnchor],
+            [nameBtn.bottomAnchor constraintEqualToAnchor:rowView.bottomAnchor],
+            [rowView.heightAnchor constraintEqualToConstant:44],
+            [del.trailingAnchor constraintEqualToAnchor:rowView.trailingAnchor],
+            [del.centerYAnchor constraintEqualToAnchor:rowView.centerYAnchor],
+            [del.widthAnchor constraintEqualToConstant:44],
+            [check.trailingAnchor constraintEqualToAnchor:del.leadingAnchor constant:-8],
+            [check.centerYAnchor constraintEqualToAnchor:rowView.centerYAnchor],
+        ]];
+        [self.customRows addArrangedSubview:rowView];
     }
 }
 - (void)saveGains:(NSArray<NSNumber *> *)gains preset:(NSString *)preset reason:(NSString *)reason {
@@ -4333,13 +4408,19 @@ static void CodaInstallEqualizerHooks(void) {
     [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kEQEnabledDefaultsKey];
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ bypass %@ units=%lu",
         sender.isOn ? @"off" : @"on", (unsigned long)CodaEQLiveUnits().count];
+    self.enableSubtitle.text = sender.isOn ? @"正在对播放音频实时处理" : @"关闭后保持原始音频";
     CodaEQApplyAll(@"switch");
 }
 - (void)preampChanged:(UISlider *)sender {
     float v = roundf(sender.value * 2) / 2.0f;
     sender.value = v;
-    [[NSUserDefaults standardUserDefaults] setFloat:v forKey:kEQPreampDefaultsKey];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setFloat:v forKey:kEQPreampDefaultsKey];
+    [d removeObjectForKey:kEQPresetDefaultsKey];
     self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", v];
+    self.preampValue.textColor = [self valueColor:v];
+    [self refreshPresetSelectionOnly];
+    [self rebuildCustomRows];
     CodaEQApplyAll(@"preamp");
 }
 - (void)bandChanged:(UISlider *)sender {
@@ -4349,12 +4430,14 @@ static void CodaInstallEqualizerHooks(void) {
     gains[sender.tag] = @(v);
     [self saveGains:gains preset:nil reason:@"slider"];
     self.bandValues[sender.tag].text = [NSString stringWithFormat:@"%+.1f dB", v];
+    self.bandValues[sender.tag].textColor = [self valueColor:v];
     self.curveView.gains = gains;
     [self refreshPresetSelectionOnly];
+    [self rebuildCustomRows];
 }
 - (void)refreshPresetSelectionOnly {
     NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
-    NSArray<NSString *> *names = CodaEQAllPresetNames();
+    NSArray<NSString *> *names = CodaEQPresetNames();
     for (UIButton *b in self.presetButtons) {
         BOOL selected = [current isEqualToString:names[b.tag]];
         b.backgroundColor = selected ? [[self accent] colorWithAlphaComponent:0.22]
@@ -4364,24 +4447,68 @@ static void CodaInstallEqualizerHooks(void) {
     }
 }
 - (void)presetTapped:(UIButton *)sender {
-    NSArray<NSString *> *names = CodaEQAllPresetNames();
-    NSArray<NSArray<NSNumber *> *> *all = CodaEQAllPresetGains();
+    NSArray<NSString *> *names = CodaEQPresetNames();
+    NSArray<NSArray<NSNumber *> *> *all = CodaEQPresetGains();
     if (sender.tag >= (NSInteger)all.count) return;
-    if ([names[sender.tag] isEqualToString:@"自定义"])
-        [[NSUserDefaults standardUserDefaults] setFloat:
-            [[NSUserDefaults standardUserDefaults] floatForKey:kEQCustomPreampDefaultsKey]
-            forKey:kEQPreampDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] setFloat:CodaEQPresetPreamps()[sender.tag].floatValue
+        forKey:kEQPreampDefaultsKey];
     [self saveGains:all[sender.tag] preset:names[sender.tag] reason:@"preset"];
     [self refreshUI];
 }
-- (void)saveCustomPreset {
-    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    [d setObject:CodaEQGains() forKey:kEQCustomGainsDefaultsKey];
-    [d setFloat:CodaEQPreamp() forKey:kEQCustomPreampDefaultsKey];
-    [d setObject:@"自定义" forKey:kEQPresetDefaultsKey];
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ save-custom gains=%@ preamp=%.1f",
-        [CodaEQGains() componentsJoinedByString:@","], CodaEQPreamp()];
+- (void)customPresetTapped:(UIButton *)sender {
+    NSArray<NSDictionary *> *list = CodaEQCustomPresets();
+    if (sender.tag >= (NSInteger)list.count) return;
+    NSDictionary *item = list[sender.tag];
+    [[NSUserDefaults standardUserDefaults] setFloat:[item[@"preamp"] floatValue]
+        forKey:kEQPreampDefaultsKey];
+    [self saveGains:item[@"gains"] preset:item[@"name"] reason:@"custom-preset"];
     [self refreshUI];
+}
+- (void)customPresetDeleted:(UIButton *)sender {
+    NSMutableArray<NSDictionary *> *list = CodaEQCustomPresets();
+    if (sender.tag >= (NSInteger)list.count) return;
+    NSString *name = list[sender.tag][@"name"];
+    [list removeObjectAtIndex:sender.tag];
+    CodaEQSaveCustomPresets(list);
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if ([[d stringForKey:kEQPresetDefaultsKey] isEqualToString:name])
+        [d removeObjectForKey:kEQPresetDefaultsKey];
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ delete-custom name=%@ left=%lu",
+        name, (unsigned long)list.count];
+    [self refreshUI];
+}
+- (void)saveCustomPreset {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"保存自定义预设"
+        message:@"保存当前十段频响和前级增益"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"预设名称";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+        NSString *name = [alert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (!name.length) return;
+        if ([CodaEQPresetNames() containsObject:name])
+            name = [name stringByAppendingString:@"（自定义）"];
+        NSMutableArray<NSDictionary *> *list = CodaEQCustomPresets();
+        NSDictionary *item = @{@"name": name, @"gains": CodaEQGains(),
+                               @"preamp": @(CodaEQPreamp())};
+        NSInteger exist = -1;
+        for (NSInteger i = 0; i < (NSInteger)list.count; i++)
+            if ([list[i][@"name"] isEqualToString:name]) exist = i;
+        if (exist >= 0) list[exist] = item; else [list addObject:item];
+        CodaEQSaveCustomPresets(list);
+        [[NSUserDefaults standardUserDefaults] setObject:name forKey:kEQPresetDefaultsKey];
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ save-custom name=%@ gains=%@ preamp=%.1f total=%lu",
+            name, [CodaEQGains() componentsJoinedByString:@","], CodaEQPreamp(),
+            (unsigned long)list.count];
+        [weakSelf refreshUI];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 @end
 
@@ -4413,7 +4540,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版1";
+    self.title = @"CodaTweak v2.8 测试版2";
     return self;
 }
 
