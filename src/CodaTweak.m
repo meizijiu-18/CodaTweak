@@ -2017,6 +2017,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
     UILabel *_label2;
     NSInteger _scrollGeneration;
     BOOL _scrolling;
+    CAGradientLayer *_edgeFadeMask;
     CGFloat _scrollDistance;
 }
 
@@ -2072,6 +2073,36 @@ static const NSTimeInterval kScrollStartPause = 1.8;
     [self restartScroll];
 }
 
+
+/// v2.7 test12 (owner 2026-12-28): while scrolling, fade both edges
+/// so text eases in/out instead of hard-clipping at the bounds.
+/// Only while scrolling — a short static title gets no mask and
+/// stays fully readable. Fade width capped at 1/6 of the width so
+/// narrow capsules keep a solid middle.
+- (void)updateEdgeFadeMask {
+    if (!_scrolling || self.bounds.size.width <= 0) {
+        if (_edgeFadeMask) { self.layer.mask = nil; _edgeFadeMask = nil; }
+        return;
+    }
+    if (!_edgeFadeMask) {
+        _edgeFadeMask = [CAGradientLayer layer];
+        _edgeFadeMask.startPoint = CGPointMake(0, 0.5);
+        _edgeFadeMask.endPoint = CGPointMake(1, 0.5);
+        CGColorRef clear = [UIColor clearColor].CGColor;
+        CGColorRef solid = [UIColor blackColor].CGColor;
+        _edgeFadeMask.colors = @[(__bridge id)clear, (__bridge id)solid,
+                                 (__bridge id)solid, (__bridge id)clear];
+        self.layer.mask = _edgeFadeMask;
+    }
+    CGFloat w = self.bounds.size.width;
+    CGFloat fade = MIN(14.0, w / 6.0);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _edgeFadeMask.frame = self.bounds;
+    _edgeFadeMask.locations = @[@0, @(fade / w), @(1.0 - fade / w), @1];
+    [CATransaction commit];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width;
@@ -2086,6 +2117,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
     CGFloat y = (self.bounds.size.height - size.height) / 2.0;
     _label.frame = CGRectMake(0, y, size.width, size.height);
     _label2.frame = CGRectMake(_scrollDistance, y, size.width, size.height);
+    [self updateEdgeFadeMask];
 }
 
 - (CGFloat)textWidth {
@@ -2107,10 +2139,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
     _scrollContent.transform = CGAffineTransformIdentity;
     _label2.hidden = YES;
     _scrollDistance = 0;
-    if (![self needsScroll]) return;
+    if (![self needsScroll]) { [self updateEdgeFadeMask]; return; }
     _scrolling = YES;
     _scrollDistance = [self textWidth] + kScrollRepeatGap;
     _label2.hidden = NO;
+    [self updateEdgeFadeMask];
     [self setNeedsLayout];
     // One direction, constant speed, repeating, with a pause at the
     // start of each cycle: hold at 0, then scroll one text+gap
@@ -3770,7 +3803,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版11";
+    self.title = @"CodaTweak v2.7 测试版12";
     return self;
 }
 
