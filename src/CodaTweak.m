@@ -913,6 +913,7 @@
 #import <MediaPlayer/MediaPlayer.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AVFAudio/AVFAudio.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -3935,26 +3936,33 @@ static void CodaEQApplyToPreampUnit(AVAudioUnitEQ *unit) {
     unit.globalGain = CodaEQPreamp();
     unit.bypass = !CodaEQEnabled();
 }
-static NSHashTable<AVAudioUnitDynamicsProcessor *> *CodaEQLiveDynamicsUnits(void) {
+static NSHashTable<AVAudioUnitEffect *> *CodaEQLiveDynamicsUnits(void) {
     static NSHashTable *units;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
     return units;
 }
-static void CodaEQApplyToDynamicsUnit(AVAudioUnitDynamicsProcessor *unit) {
+static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
     // test3 贴耳感: gentle bus compression AFTER the EQ. Preamp
     // alone is gain staging and sounds like plain volume; the
     // close/dense feel comes from presence curve + mild dynamic
     // levelling (quiet detail lifted toward the ear) with makeup.
     // Trade-off: slight dynamic-range reduction; bypassed with
     // the master switch so off = original audio.
-    unit.threshold = -18.0f;
-    unit.headRoom = 5.0f;
-    unit.expansionRatio = 1.0f;
-    unit.expansionThreshold = -40.0f;
-    unit.attackTime = 0.01f;
-    unit.releaseTime = 0.2f;
-    unit.masterGain = 2.0f;
+    // AVAudioUnitDynamicsProcessor is macOS-only; on iOS the
+    // unit is created from its component description and
+    // parameters set by ID (Threshold/HeadRoom/ExpansionRatio/
+    // ExpansionThreshold/AttackTime/ReleaseTime/MasterGain).
+    AudioUnit au = unit.audioUnit;
+    if (au) {
+        AudioUnitSetParameter(au, 0, kAudioUnitScope_Global, 0, -18.0f, 0);
+        AudioUnitSetParameter(au, 1, kAudioUnitScope_Global, 0, 5.0f, 0);
+        AudioUnitSetParameter(au, 2, kAudioUnitScope_Global, 0, 1.0f, 0);
+        AudioUnitSetParameter(au, 3, kAudioUnitScope_Global, 0, -40.0f, 0);
+        AudioUnitSetParameter(au, 4, kAudioUnitScope_Global, 0, 0.01f, 0);
+        AudioUnitSetParameter(au, 5, kAudioUnitScope_Global, 0, 0.2f, 0);
+        AudioUnitSetParameter(au, 6, kAudioUnitScope_Global, 0, 2.0f, 0);
+    }
     unit.bypass = !CodaEQEnabled();
 }
 static NSHashTable<AVAudioUnitEQ *> *CodaEQLiveUnits(void) {
@@ -3998,7 +4006,7 @@ static void CodaEQApplyAll(NSString *reason) {
     for (AVAudioUnitEQ *eq in units) CodaEQApplyToUnit(eq);
     for (AVAudioUnitEQ *unit in CodaEQLivePreampUnits().allObjects)
         CodaEQApplyToPreampUnit(unit);
-    for (AVAudioUnitDynamicsProcessor *unit in CodaEQLiveDynamicsUnits().allObjects)
+    for (AVAudioUnitEffect *unit in CodaEQLiveDynamicsUnits().allObjects)
         CodaEQApplyToDynamicsUnit(unit);
     NSArray<NSNumber *> *g = CodaEQGains();
     float maxGain = 0;
@@ -4033,7 +4041,7 @@ static AVAudioUnitEQ *CodaEQPreampUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQPreampAssocKey);
 }
 static char kCodaEQDynamicsAssocKey;
-static AVAudioUnitDynamicsProcessor *CodaEQDynamicsUnitForEngine(AVAudioEngine *engine) {
+static AVAudioUnitEffect *CodaEQDynamicsUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQDynamicsAssocKey);
 }
 static char kCodaEQChainAssocKey;
@@ -4078,14 +4086,24 @@ static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
     CodaEQApplyToPreampUnit(preamp);
     objc_setAssociatedObject(engine, &kCodaEQPreampAssocKey, preamp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CodaEQLivePreampUnits() addObject:preamp];
-    AVAudioUnitDynamicsProcessor *dyn = [[AVAudioUnitDynamicsProcessor alloc] init];
-    CodaEQApplyToDynamicsUnit(dyn);
-    objc_setAssociatedObject(engine, &kCodaEQDynamicsAssocKey, dyn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [CodaEQLiveDynamicsUnits() addObject:dyn];
+    AudioComponentDescription dynDesc = {kAudioUnitType_Effect,
+        kAudioUnitSubType_DynamicsProcessor, kAudioUnitManufacturer_Apple, 0, 0};
+    NSError *dynErr = nil;
+    AVAudioUnit *dynUnit = [[AVAudioUnit alloc]
+        initWithAudioComponentDescription:dynDesc options:0 error:&dynErr];
+    AVAudioUnitEffect *dyn = [dynUnit isKindOfClass:[AVAudioUnitEffect class]]
+        ? (AVAudioUnitEffect *)dynUnit : nil;
+    if (dyn) {
+        CodaEQApplyToDynamicsUnit(dyn);
+        objc_setAssociatedObject(engine, &kCodaEQDynamicsAssocKey, dyn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [CodaEQLiveDynamicsUnits() addObject:dyn];
+    } else {
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ dynamics unavailable err=%@", dynErr];
+    }
     if (CodaEQOrigAttach) {
         CodaEQOrigAttach(engine, @selector(attachNode:), preamp);
         CodaEQOrigAttach(engine, @selector(attachNode:), eq);
-        CodaEQOrigAttach(engine, @selector(attachNode:), dyn);
+        if (dyn) CodaEQOrigAttach(engine, @selector(attachNode:), dyn);
     }
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert engine=%p bands=10 bypass=%d",
         engine, eq.bypass];
@@ -4103,8 +4121,11 @@ static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
         AVAudioUnitEQ *preamp = CodaEQPreampUnitForEngine(engine);
         CodaEQOrigConnect(engine, _cmd, node1, preamp, format);
         CodaEQOrigConnect(engine, _cmd, preamp, ours, nil);
-        CodaEQOrigConnect(engine, _cmd, ours, CodaEQDynamicsUnitForEngine(engine), nil);
-        CodaEQOrigConnect(engine, _cmd, CodaEQDynamicsUnitForEngine(engine), node2, nil);
+        AVAudioUnitEffect *dyn = CodaEQDynamicsUnitForEngine(engine);
+        if (dyn) {
+            CodaEQOrigConnect(engine, _cmd, ours, dyn, nil);
+            CodaEQOrigConnect(engine, _cmd, dyn, node2, nil);
+        } else CodaEQOrigConnect(engine, _cmd, ours, node2, nil);
         return;
     }
     CodaEQOrigConnect(engine, _cmd, node1, node2, format);
@@ -4123,8 +4144,11 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
                 AVAudioUnitEQ *preamp = CodaEQPreampUnitForEngine(engine);
                 CodaEQOrigConnect(engine, @selector(connect:to:format:), source, preamp, nil);
                 CodaEQOrigConnect(engine, @selector(connect:to:format:), preamp, ours, nil);
-                CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, CodaEQDynamicsUnitForEngine(engine), nil);
-                CodaEQOrigConnect(engine, @selector(connect:to:format:), CodaEQDynamicsUnitForEngine(engine), engine.mainMixerNode, nil);
+                AVAudioUnitEffect *dyn = CodaEQDynamicsUnitForEngine(engine);
+                if (dyn) {
+                    CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, dyn, nil);
+                    CodaEQOrigConnect(engine, @selector(connect:to:format:), dyn, engine.mainMixerNode, nil);
+                } else CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, engine.mainMixerNode, nil);
                 [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert-fallback engine=%p source=%@",
                     engine, NSStringFromClass(source.class)];
             }
