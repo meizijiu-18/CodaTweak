@@ -3864,6 +3864,8 @@ static NSString * const kEQPreampDefaultsKey = @"CodaTweakEQPreamp";
 static NSString * const kEQCustomGainsDefaultsKey = @"CodaTweakEQCustomGains";
 static NSString * const kEQCustomPreampDefaultsKey = @"CodaTweakEQCustomPreamp";
 static NSString * const kEQCustomPresetsDefaultsKey = @"CodaTweakEQCustomPresets";
+static NSString * const kEQSpatialDefaultsKey = @"CodaTweakEQSpatial";
+static NSString * const kEQReverbDefaultsKey = @"CodaTweakEQReverb";
 static const float kEQFrequencies[10] = {31,62,125,250,500,1000,2000,4000,8000,16000};
 static NSArray<NSString *> *CodaEQPresetNames(void) {
     return @[@"默认",@"低音增强",@"人声",@"汽水",@"流行",@"摇滚",@"古典",@"爵士",@"电子"];
@@ -3890,7 +3892,27 @@ static float CodaEQPreamp(void) {
 static NSArray<NSNumber *> *CodaEQPresetPreamps(void) {
     return @[@0, @4.5, @1.5, @1.5, @2, @2.5, @0, @1, @3];
 }
-// Multiple named custom presets: [{name, gains[10], preamp}].
+// test6 spatial width / reverb amount, percent 0-100, 0 = off.
+// Only 汽水 carries defaults: moderate widening (35%) for the
+// enveloping side image plus a light room tail (18% wet, medium
+// room) -- enough atmosphere without washing the close vocal
+// forwardness the curve gives. Every other preset stays dry.
+static NSArray<NSNumber *> *CodaEQPresetSpatial(void) {
+    return @[@0, @0, @0, @35, @0, @0, @0, @0, @0];
+}
+static NSArray<NSNumber *> *CodaEQPresetReverb(void) {
+    return @[@0, @0, @0, @18, @0, @0, @0, @0, @0];
+}
+static float CodaEQSpatial(void) {
+    float v = [[NSUserDefaults standardUserDefaults] floatForKey:kEQSpatialDefaultsKey];
+    return MAX(0.0f, MIN(100.0f, v));
+}
+static float CodaEQReverb(void) {
+    float v = [[NSUserDefaults standardUserDefaults] floatForKey:kEQReverbDefaultsKey];
+    return MAX(0.0f, MIN(100.0f, v));
+}
+// Multiple named custom presets: [{name, gains[10], preamp, spatial, reverb}].
+// Old customs without spatial/reverb read as 0.
 // Migrates the test1 single @"自定义" slot on first read.
 static NSMutableArray<NSDictionary *> *CodaEQCustomPresets(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
@@ -4017,6 +4039,98 @@ static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
     }
     unit.bypass = !CodaEQEnabled();
 }
+// test6: spatial widening via the system MatrixMixer unit
+// (kAudioUnitType_Mixer / 'mxmx') with an M/S matrix:
+//   L' = ((1+k)L - kR) / (1+k),  R' = ((1+k)R - kL) / (1+k)
+// k = spatial% * 0.006 (100% -> k=0.6). Normalising by (1+k)
+// keeps centre content at unity and avoids clip on wide
+// material. No public AVAudioUnit does M/S widening, and a
+// custom AUAudioUnit cannot be attached as an AVAudioNode, so
+// the matrix unit is pooled asynchronously like dynamics;
+// pool empty/unavailable = spatial skipped, EQ/reverb normal.
+static NSHashTable<AVAudioUnitEffect *> *CodaEQLiveSpatialUnits(void) {
+    static NSHashTable *units;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
+    return units;
+}
+static NSMutableArray<AVAudioUnitEffect *> *CodaEQSpatialPool(void) {
+    static NSMutableArray *pool;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ pool = [NSMutableArray array]; });
+    return pool;
+}
+static void CodaEQRefillSpatialPool(void) {
+    AudioComponentDescription desc = {kAudioUnitType_Mixer,
+        kAudioUnitSubType_MatrixMixer, kAudioUnitManufacturer_Apple, 0, 0};
+    [AVAudioUnit instantiateWithComponentDescription:desc options:0
+        completionHandler:^(AVAudioUnit *unit, NSError *error) {
+            if ([unit isKindOfClass:[AVAudioUnitEffect class]]) {
+                @synchronized (CodaEQSpatialPool()) {
+                    [CodaEQSpatialPool() addObject:(AVAudioUnitEffect *)unit];
+                }
+            } else {
+                [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial unavailable err=%@", error];
+            }
+        }];
+}
+static void CodaEQApplyToSpatialUnit(AVAudioUnitEffect *unit) {
+    AudioUnit au = unit.audioUnit;
+    typedef OSStatus (*CodaAUSetPropFn)(AudioUnit, AudioUnitPropertyID,
+        AudioUnitScope, AudioUnitElement, const void *, UInt32);
+    typedef OSStatus (*CodaAUSetParamFn2)(AudioUnit, AudioUnitParameterID,
+        AudioUnitScope, AudioUnitElement, AudioUnitParameterValue, UInt32);
+    static CodaAUSetPropFn setProp;
+    static CodaAUSetParamFn2 setParam;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        setProp = (CodaAUSetPropFn)dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
+        setParam = (CodaAUSetParamFn2)dlsym(RTLD_DEFAULT, "AudioUnitSetParameter");
+    });
+    float k = CodaEQSpatial() * 0.006f;
+    float diag = (1.0f + k) / (1.0f + k);
+    float cross = -k / (1.0f + k);
+    // MatrixLevels layout: (inputs+1) x (outputs+1) Float32,
+    // extra column = input masters, extra row = output
+    // masters, corner = global. Stereo in/out assumed; the
+    // deck chain is stereo end to end.
+    Float32 levels[9] = {diag, cross, 1.0f,
+                         cross, diag, 1.0f,
+                         1.0f, 1.0f, 1.0f};
+    if (au && setProp) {
+        OSStatus st = setProp(au, kAudioUnitProperty_MatrixLevels,
+            kAudioUnitScope_Global, 0, levels, sizeof(levels));
+        if (st != noErr)
+            [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial matrix failed st=%d", (int)st];
+    }
+    if (au && setParam) {
+        // kMatrixMixerParam_Volume=0, Enable=1: unmute global,
+        // both inputs and both outputs (unit starts muted).
+        setParam(au, 0, kAudioUnitScope_Global, 0, 1.0f, 0);
+        setParam(au, 1, kAudioUnitScope_Global, 0, 1.0f, 0);
+        setParam(au, 0, kAudioUnitScope_Input, 0, 1.0f, 0);
+        setParam(au, 0, kAudioUnitScope_Input, 1, 1.0f, 0);
+        setParam(au, 0, kAudioUnitScope_Output, 0, 1.0f, 0);
+        setParam(au, 0, kAudioUnitScope_Output, 1, 1.0f, 0);
+        setParam(au, 1, kAudioUnitScope_Input, 0, 1.0f, 0);
+        setParam(au, 1, kAudioUnitScope_Input, 1, 1.0f, 0);
+        setParam(au, 1, kAudioUnitScope_Output, 0, 1.0f, 0);
+        setParam(au, 1, kAudioUnitScope_Output, 1, 1.0f, 0);
+    }
+    unit.bypass = !CodaEQEnabled() || CodaEQSpatial() <= 0;
+}
+static NSHashTable<AVAudioUnitReverb *> *CodaEQLiveReverbUnits(void) {
+    static NSHashTable *units;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
+    return units;
+}
+static void CodaEQApplyToReverbUnit(AVAudioUnitReverb *unit) {
+    // Medium room: short natural tail, not a hall wash.
+    [unit loadFactoryPreset:AVAudioUnitReverbPresetMediumRoom];
+    unit.wetDryMix = CodaEQReverb();
+    unit.bypass = !CodaEQEnabled() || CodaEQReverb() <= 0;
+}
 static NSHashTable<AVAudioUnitEQ *> *CodaEQLiveUnits(void) {
     static NSHashTable *units;
     static dispatch_once_t once;
@@ -4060,6 +4174,10 @@ static void CodaEQApplyAll(NSString *reason) {
         CodaEQApplyToPreampUnit(unit);
     for (AVAudioUnitEffect *unit in CodaEQLiveDynamicsUnits().allObjects)
         CodaEQApplyToDynamicsUnit(unit);
+    for (AVAudioUnitEffect *unit in CodaEQLiveSpatialUnits().allObjects)
+        CodaEQApplyToSpatialUnit(unit);
+    for (AVAudioUnitReverb *unit in CodaEQLiveReverbUnits().allObjects)
+        CodaEQApplyToReverbUnit(unit);
     NSArray<NSNumber *> *g = CodaEQGains();
     float maxGain = 0;
     for (NSNumber *n in g) maxGain = MAX(maxGain, n.floatValue);
@@ -4069,7 +4187,8 @@ static void CodaEQApplyAll(NSString *reason) {
     // reasons apply audio every 0.5 dB step but log at most
     // once per second (log churn must not stall the drag).
     static NSTimeInterval lastDragLog = 0;
-    BOOL drag = [reason isEqualToString:@"slider"] || [reason isEqualToString:@"preamp"];
+    BOOL drag = [reason isEqualToString:@"slider"] || [reason isEqualToString:@"preamp"] ||
+        [reason isEqualToString:@"spatial"] || [reason isEqualToString:@"reverb"];
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (drag && now - lastDragLog < 1.0) return;
     if (drag) lastDragLog = now;
@@ -4077,12 +4196,13 @@ static void CodaEQApplyAll(NSString *reason) {
     AVAudioUnitEQ *first = units.firstObject;
     if (first) for (AVAudioUnitEQFilterParameters *b in first.bands)
         [readback addObject:[NSString stringWithFormat:@"%.1f", b.gain]];
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu dyn=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f dynThr=%.1f dynHeadRoom=%.1f dynMakeup=%.1f bypass=%d readback=%@ gains=%@",
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu dyn=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f dynThr=%.1f dynHeadRoom=%.1f dynMakeup=%.1f spatial=%.0f reverb=%.0f bypass=%d readback=%@ gains=%@",
         reason, (unsigned long)units.count,
         (unsigned long)CodaEQLiveDynamicsUnits().count, CodaEQEnabled(),
         CodaEQPreamp(), comp, -comp,
         CodaEQDynamicsThreshold(), CodaEQDynamicsHeadRoom(),
-        CodaEQDynamicsMakeup(), first ? first.bypass : -1,
+        CodaEQDynamicsMakeup(), CodaEQSpatial(), CodaEQReverb(),
+        first ? first.bypass : -1,
         [readback componentsJoinedByString:@","],
         [g componentsJoinedByString:@","]];
 }
@@ -4097,6 +4217,14 @@ static AVAudioUnitEQ *CodaEQPreampUnitForEngine(AVAudioEngine *engine) {
 static char kCodaEQDynamicsAssocKey;
 static AVAudioUnitEffect *CodaEQDynamicsUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQDynamicsAssocKey);
+}
+static char kCodaEQSpatialAssocKey;
+static AVAudioUnitEffect *CodaEQSpatialUnitForEngine(AVAudioEngine *engine) {
+    return objc_getAssociatedObject(engine, &kCodaEQSpatialAssocKey);
+}
+static char kCodaEQReverbAssocKey;
+static AVAudioUnitReverb *CodaEQReverbUnitForEngine(AVAudioEngine *engine) {
+    return objc_getAssociatedObject(engine, &kCodaEQReverbAssocKey);
 }
 static char kCodaEQChainAssocKey;
 static void CodaEQProbeChain(AVAudioEngine *engine, NSString *event) {
@@ -4113,6 +4241,8 @@ static NSString *CodaEQNodeDesc(AVAudioNode *node, AVAudioEngine *engine) {
     if (node == CodaEQUnitForEngine(engine)) return @"userEQ10";
     if (node == CodaEQPreampUnitForEngine(engine)) return @"preamp";
     if (node == CodaEQDynamicsUnitForEngine(engine)) return @"dynamics";
+    if (node == CodaEQSpatialUnitForEngine(engine)) return @"spatial";
+    if (node == CodaEQReverbUnitForEngine(engine)) return @"reverb";
     if ([node isKindOfClass:[AVAudioUnitEQ class]]) {
         AVAudioUnitEQ *eq = (AVAudioUnitEQ *)node;
         NSMutableArray<NSString *> *freqs = [NSMutableArray array];
@@ -4153,14 +4283,59 @@ static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
     } else {
         [[CodaTweakManager sharedManager] diagLog:@"FG EQ dynamics pool empty engine=%p", engine];
     }
+    AVAudioUnitEffect *spatial = nil;
+    @synchronized (CodaEQSpatialPool()) {
+        spatial = CodaEQSpatialPool().firstObject;
+        if (spatial) [CodaEQSpatialPool() removeObjectAtIndex:0];
+    }
+    CodaEQRefillSpatialPool();
+    if (spatial) {
+        CodaEQApplyToSpatialUnit(spatial);
+        objc_setAssociatedObject(engine, &kCodaEQSpatialAssocKey, spatial, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [CodaEQLiveSpatialUnits() addObject:spatial];
+    } else {
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial pool empty engine=%p", engine];
+    }
+    AVAudioUnitReverb *reverb = [[AVAudioUnitReverb alloc] init];
+    CodaEQApplyToReverbUnit(reverb);
+    objc_setAssociatedObject(engine, &kCodaEQReverbAssocKey, reverb, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [CodaEQLiveReverbUnits() addObject:reverb];
     if (CodaEQOrigAttach) {
         CodaEQOrigAttach(engine, @selector(attachNode:), preamp);
         CodaEQOrigAttach(engine, @selector(attachNode:), eq);
         if (dyn) CodaEQOrigAttach(engine, @selector(attachNode:), dyn);
+        if (spatial) CodaEQOrigAttach(engine, @selector(attachNode:), spatial);
+        CodaEQOrigAttach(engine, @selector(attachNode:), reverb);
     }
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert engine=%p bands=10 bypass=%d",
         engine, eq.bypass];
     return eq;
+}
+// Chain after hand-over EQ: preamp -> userEQ10 -> dynamics ->
+// spatial -> reverb -> mainMixer. Missing pooled units are
+// skipped in order; reverb always exists.
+static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
+                               AVAudioNode *dest, AVAudioFormat *format) {
+    AVAudioUnitEQ *ours = CodaEQEnsureUnit(engine);
+    NSMutableArray<AVAudioNode *> *nodes = [NSMutableArray array];
+    AVAudioNode *preamp = CodaEQPreampUnitForEngine(engine);
+    if (preamp) [nodes addObject:preamp];
+    [nodes addObject:ours];
+    AVAudioNode *dyn = CodaEQDynamicsUnitForEngine(engine);
+    if (dyn) [nodes addObject:dyn];
+    AVAudioNode *spatial = CodaEQSpatialUnitForEngine(engine);
+    if (spatial) [nodes addObject:spatial];
+    AVAudioNode *reverb = CodaEQReverbUnitForEngine(engine);
+    if (reverb) [nodes addObject:reverb];
+    AVAudioNode *prev = source;
+    BOOL firstLink = YES;
+    for (AVAudioNode *node in nodes) {
+        CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node,
+                          firstLink ? format : nil);
+        firstLink = NO;
+        prev = node;
+    }
+    CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, nil);
 }
 static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
                               AVAudioNode *node1, AVAudioNode *node2, AVAudioFormat *format) {
@@ -4170,15 +4345,7 @@ static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
     if ([node1 isKindOfClass:[AVAudioUnitEQ class]] &&
         node1 != CodaEQUnitForEngine(engine) &&
         node2 == engine.mainMixerNode) {
-        AVAudioUnitEQ *ours = CodaEQEnsureUnit(engine);
-        AVAudioUnitEQ *preamp = CodaEQPreampUnitForEngine(engine);
-        CodaEQOrigConnect(engine, _cmd, node1, preamp, format);
-        CodaEQOrigConnect(engine, _cmd, preamp, ours, nil);
-        AVAudioUnitEffect *dyn = CodaEQDynamicsUnitForEngine(engine);
-        if (dyn) {
-            CodaEQOrigConnect(engine, _cmd, ours, dyn, nil);
-            CodaEQOrigConnect(engine, _cmd, dyn, node2, nil);
-        } else CodaEQOrigConnect(engine, _cmd, ours, node2, nil);
+        CodaEQConnectChain(engine, node1, node2, format);
         return;
     }
     CodaEQOrigConnect(engine, _cmd, node1, node2, format);
@@ -4193,15 +4360,7 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
                 [engine inputConnectionPointForNode:engine.mainMixerNode inputBus:0];
             AVAudioNode *source = point.node;
             if (source && source != engine.mainMixerNode) {
-                AVAudioUnitEQ *ours = CodaEQEnsureUnit(engine);
-                AVAudioUnitEQ *preamp = CodaEQPreampUnitForEngine(engine);
-                CodaEQOrigConnect(engine, @selector(connect:to:format:), source, preamp, nil);
-                CodaEQOrigConnect(engine, @selector(connect:to:format:), preamp, ours, nil);
-                AVAudioUnitEffect *dyn = CodaEQDynamicsUnitForEngine(engine);
-                if (dyn) {
-                    CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, dyn, nil);
-                    CodaEQOrigConnect(engine, @selector(connect:to:format:), dyn, engine.mainMixerNode, nil);
-                } else CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, engine.mainMixerNode, nil);
+                CodaEQConnectChain(engine, source, engine.mainMixerNode, nil);
                 [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert-fallback engine=%p source=%@",
                     engine, NSStringFromClass(source.class)];
             }
@@ -4231,7 +4390,7 @@ static void CodaInstallEqualizerHooks(void) {
         CodaEQOrigConnect = (CodaEQConnectIMP)method_getImplementation(connect);
         CodaEQOrigAttach = (CodaEQAttachIMP)method_getImplementation(attach);
         CodaEQOrigStart = (CodaEQStartIMP)method_getImplementation(start);
-        for (NSInteger i = 0; i < 4; i++) CodaEQRefillDynamicsPool();
+        for (NSInteger i = 0; i < 4; i++) { CodaEQRefillDynamicsPool(); CodaEQRefillSpatialPool(); }
         method_setImplementation(connect, (IMP)CodaEQConnectHook);
         method_setImplementation(start, (IMP)CodaEQStartHook);
         [[CodaTweakManager sharedManager] diagLog:@"FG EQ hook installed enabled=%d", CodaEQEnabled()];
@@ -4288,6 +4447,10 @@ static void CodaInstallEqualizerHooks(void) {
 @property (nonatomic, strong) UISwitch *enableSwitch;
 @property (nonatomic, strong) UILabel *enableSubtitle;
 @property (nonatomic, strong) UIStackView *customRows;
+@property (nonatomic, strong) UISlider *spatialSlider;
+@property (nonatomic, strong) UILabel *spatialValue;
+@property (nonatomic, strong) UISlider *reverbSlider;
+@property (nonatomic, strong) UILabel *reverbValue;
 @end
 @implementation CodaEqualizerViewController
 - (UIColor *)accent { return [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1]; }
@@ -4458,6 +4621,51 @@ static void CodaInstallEqualizerHooks(void) {
         [rows addArrangedSubview:row];
     }
     [stack addArrangedSubview:presetCard];
+    // 声场 / 混响
+    UIView *spaceCard = [self card];
+    UILabel *st = [self label:@"声场与混响" size:18 weight:UIFontWeightSemibold color:[UIColor labelColor]];
+    UILabel *ss = [self label:@"0 为关闭，汽水预设带默认值" size:14 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    UILabel *spt = [self label:@"声场宽度" size:16 weight:UIFontWeightRegular color:[UIColor labelColor]];
+    self.spatialValue = [self label:@"0%" size:15 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    self.spatialSlider = [[UISlider alloc] init];
+    self.spatialSlider.minimumValue = 0; self.spatialSlider.maximumValue = 100;
+    self.spatialSlider.minimumTrackTintColor = [self accent];
+    self.spatialSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.spatialSlider.continuous = YES;
+    [self.spatialSlider addTarget:self action:@selector(spatialChanged:) forControlEvents:UIControlEventValueChanged];
+    UILabel *rvt = [self label:@"混响强度" size:16 weight:UIFontWeightRegular color:[UIColor labelColor]];
+    self.reverbValue = [self label:@"0%" size:15 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    self.reverbSlider = [[UISlider alloc] init];
+    self.reverbSlider.minimumValue = 0; self.reverbSlider.maximumValue = 100;
+    self.reverbSlider.minimumTrackTintColor = [self accent];
+    self.reverbSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.reverbSlider.continuous = YES;
+    [self.reverbSlider addTarget:self action:@selector(reverbChanged:) forControlEvents:UIControlEventValueChanged];
+    for (UIView *v in @[st, ss, spt, self.spatialValue, self.spatialSlider,
+                        rvt, self.reverbValue, self.reverbSlider])
+        [spaceCard addSubview:v];
+    [NSLayoutConstraint activateConstraints:@[
+        [st.topAnchor constraintEqualToAnchor:spaceCard.topAnchor constant:18],
+        [st.leadingAnchor constraintEqualToAnchor:spaceCard.leadingAnchor constant:20],
+        [ss.topAnchor constraintEqualToAnchor:st.bottomAnchor constant:4],
+        [ss.leadingAnchor constraintEqualToAnchor:st.leadingAnchor],
+        [spt.topAnchor constraintEqualToAnchor:ss.bottomAnchor constant:18],
+        [spt.leadingAnchor constraintEqualToAnchor:st.leadingAnchor],
+        [self.spatialValue.trailingAnchor constraintEqualToAnchor:spaceCard.trailingAnchor constant:-20],
+        [self.spatialValue.centerYAnchor constraintEqualToAnchor:spt.centerYAnchor],
+        [self.spatialSlider.topAnchor constraintEqualToAnchor:spt.bottomAnchor constant:10],
+        [self.spatialSlider.leadingAnchor constraintEqualToAnchor:st.leadingAnchor],
+        [self.spatialSlider.trailingAnchor constraintEqualToAnchor:spaceCard.trailingAnchor constant:-20],
+        [rvt.topAnchor constraintEqualToAnchor:self.spatialSlider.bottomAnchor constant:18],
+        [rvt.leadingAnchor constraintEqualToAnchor:st.leadingAnchor],
+        [self.reverbValue.trailingAnchor constraintEqualToAnchor:spaceCard.trailingAnchor constant:-20],
+        [self.reverbValue.centerYAnchor constraintEqualToAnchor:rvt.centerYAnchor],
+        [self.reverbSlider.topAnchor constraintEqualToAnchor:rvt.bottomAnchor constant:10],
+        [self.reverbSlider.leadingAnchor constraintEqualToAnchor:st.leadingAnchor],
+        [self.reverbSlider.trailingAnchor constraintEqualToAnchor:spaceCard.trailingAnchor constant:-20],
+        [self.reverbSlider.bottomAnchor constraintEqualToAnchor:spaceCard.bottomAnchor constant:-20],
+    ]];
+    [stack addArrangedSubview:spaceCard];
     // 自定义调节
     UIView *bandCard = [self card];
     UILabel *bt = [self label:@"自定义调节" size:18 weight:UIFontWeightSemibold color:[UIColor labelColor]];
@@ -4526,6 +4734,14 @@ static void CodaInstallEqualizerHooks(void) {
         self.bandValues[i].text = [NSString stringWithFormat:@"%+.1f dB", gains[i].floatValue == 0 ? 0 : gains[i].floatValue];
         self.bandValues[i].textColor = [self valueColor:gains[i].floatValue];
     }
+    float spatial = CodaEQSpatial();
+    self.spatialSlider.value = spatial;
+    self.spatialValue.text = [NSString stringWithFormat:@"%.0f%%", spatial];
+    self.spatialValue.textColor = [self valueColor:spatial];
+    float reverb = CodaEQReverb();
+    self.reverbSlider.value = reverb;
+    self.reverbValue.text = [NSString stringWithFormat:@"%.0f%%", reverb];
+    self.reverbValue.textColor = [self valueColor:reverb];
     self.curveView.gains = gains;
     [self refreshPresetSelectionOnly];
     [self rebuildCustomRows];
@@ -4644,6 +4860,30 @@ static void CodaInstallEqualizerHooks(void) {
     self.curveView.gains = gains;
     if (hadPreset) { [self refreshPresetSelectionOnly]; [self refreshCustomSelectionOnly]; }
 }
+- (void)spatialChanged:(UISlider *)sender {
+    float v = roundf(sender.value);
+    sender.value = v;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setFloat:v forKey:kEQSpatialDefaultsKey];
+    BOOL hadPreset = [d stringForKey:kEQPresetDefaultsKey] != nil;
+    [d removeObjectForKey:kEQPresetDefaultsKey];
+    self.spatialValue.text = [NSString stringWithFormat:@"%.0f%%", v];
+    self.spatialValue.textColor = [self valueColor:v];
+    if (hadPreset) { [self refreshPresetSelectionOnly]; [self refreshCustomSelectionOnly]; }
+    CodaEQApplyAll(@"spatial");
+}
+- (void)reverbChanged:(UISlider *)sender {
+    float v = roundf(sender.value);
+    sender.value = v;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setFloat:v forKey:kEQReverbDefaultsKey];
+    BOOL hadPreset = [d stringForKey:kEQPresetDefaultsKey] != nil;
+    [d removeObjectForKey:kEQPresetDefaultsKey];
+    self.reverbValue.text = [NSString stringWithFormat:@"%.0f%%", v];
+    self.reverbValue.textColor = [self valueColor:v];
+    if (hadPreset) { [self refreshPresetSelectionOnly]; [self refreshCustomSelectionOnly]; }
+    CodaEQApplyAll(@"reverb");
+}
 - (void)refreshPresetSelectionOnly {
     NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
     NSArray<NSString *> *names = CodaEQPresetNames();
@@ -4659,8 +4899,10 @@ static void CodaInstallEqualizerHooks(void) {
     NSArray<NSString *> *names = CodaEQPresetNames();
     NSArray<NSArray<NSNumber *> *> *all = CodaEQPresetGains();
     if (sender.tag >= (NSInteger)all.count) return;
-    [[NSUserDefaults standardUserDefaults] setFloat:CodaEQPresetPreamps()[sender.tag].floatValue
-        forKey:kEQPreampDefaultsKey];
+    NSUserDefaults *pd = [NSUserDefaults standardUserDefaults];
+    [pd setFloat:CodaEQPresetPreamps()[sender.tag].floatValue forKey:kEQPreampDefaultsKey];
+    [pd setFloat:CodaEQPresetSpatial()[sender.tag].floatValue forKey:kEQSpatialDefaultsKey];
+    [pd setFloat:CodaEQPresetReverb()[sender.tag].floatValue forKey:kEQReverbDefaultsKey];
     [self saveGains:all[sender.tag] preset:names[sender.tag] reason:@"preset"];
     [self refreshUI];
 }
@@ -4668,8 +4910,10 @@ static void CodaInstallEqualizerHooks(void) {
     NSArray<NSDictionary *> *list = CodaEQCustomPresets();
     if (sender.tag >= (NSInteger)list.count) return;
     NSDictionary *item = list[sender.tag];
-    [[NSUserDefaults standardUserDefaults] setFloat:[item[@"preamp"] floatValue]
-        forKey:kEQPreampDefaultsKey];
+    NSUserDefaults *cd = [NSUserDefaults standardUserDefaults];
+    [cd setFloat:[item[@"preamp"] floatValue] forKey:kEQPreampDefaultsKey];
+    [cd setFloat:[item[@"spatial"] floatValue] forKey:kEQSpatialDefaultsKey];
+    [cd setFloat:[item[@"reverb"] floatValue] forKey:kEQReverbDefaultsKey];
     [self saveGains:item[@"gains"] preset:item[@"name"] reason:@"custom-preset"];
     [self refreshUI];
 }
@@ -4689,7 +4933,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (void)saveCustomPreset {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"保存自定义预设"
-        message:@"保存当前十段频响和前级增益"
+        message:@"保存当前十段频响、前级增益、声场与混响"
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"预设名称";
@@ -4705,16 +4949,18 @@ static void CodaInstallEqualizerHooks(void) {
             name = [name stringByAppendingString:@"（自定义）"];
         NSMutableArray<NSDictionary *> *list = CodaEQCustomPresets();
         NSDictionary *item = @{@"name": name, @"gains": CodaEQGains(),
-                               @"preamp": @(CodaEQPreamp())};
+                               @"preamp": @(CodaEQPreamp()),
+                               @"spatial": @(CodaEQSpatial()),
+                               @"reverb": @(CodaEQReverb())};
         NSInteger exist = -1;
         for (NSInteger i = 0; i < (NSInteger)list.count; i++)
             if ([list[i][@"name"] isEqualToString:name]) exist = i;
         if (exist >= 0) list[exist] = item; else [list addObject:item];
         CodaEQSaveCustomPresets(list);
         [[NSUserDefaults standardUserDefaults] setObject:name forKey:kEQPresetDefaultsKey];
-        [[CodaTweakManager sharedManager] diagLog:@"FG EQ save-custom name=%@ gains=%@ preamp=%.1f total=%lu",
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ save-custom name=%@ gains=%@ preamp=%.1f spatial=%.0f reverb=%.0f total=%lu",
             name, [CodaEQGains() componentsJoinedByString:@","], CodaEQPreamp(),
-            (unsigned long)list.count];
+            CodaEQSpatial(), CodaEQReverb(), (unsigned long)list.count];
         [weakSelf refreshUI];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -4749,7 +4995,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版5";
+    self.title = @"CodaTweak v2.8 测试版6";
     return self;
 }
 
