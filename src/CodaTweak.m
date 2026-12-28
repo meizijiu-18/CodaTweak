@@ -3942,6 +3942,29 @@ static NSHashTable<AVAudioUnitEffect *> *CodaEQLiveDynamicsUnits(void) {
     dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
     return units;
 }
+static NSMutableArray<AVAudioUnitEffect *> *CodaEQDynamicsPool(void) {
+    static NSMutableArray *pool;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ pool = [NSMutableArray array]; });
+    return pool;
+}
+static void CodaEQRefillDynamicsPool(void) {
+    // AVAudioUnitDynamicsProcessor is macOS-only and the sync
+    // init is unavailable on iOS; pre-instantiate a small pool
+    // asynchronously so engine setup can pop one synchronously.
+    AudioComponentDescription desc = {kAudioUnitType_Effect,
+        kAudioUnitSubType_DynamicsProcessor, kAudioUnitManufacturer_Apple, 0, 0};
+    [AVAudioUnit instantiateWithComponentDescription:desc options:0
+        completionHandler:^(AVAudioUnit *unit, NSError *error) {
+            if ([unit isKindOfClass:[AVAudioUnitEffect class]]) {
+                @synchronized (CodaEQDynamicsPool()) {
+                    [CodaEQDynamicsPool() addObject:(AVAudioUnitEffect *)unit];
+                }
+            } else {
+                [[CodaTweakManager sharedManager] diagLog:@"FG EQ dynamics unavailable err=%@", error];
+            }
+        }];
+}
 static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
     // test3 贴耳感: gentle bus compression AFTER the EQ. Preamp
     // alone is gain staging and sounds like plain volume; the
@@ -4086,19 +4109,18 @@ static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
     CodaEQApplyToPreampUnit(preamp);
     objc_setAssociatedObject(engine, &kCodaEQPreampAssocKey, preamp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CodaEQLivePreampUnits() addObject:preamp];
-    AudioComponentDescription dynDesc = {kAudioUnitType_Effect,
-        kAudioUnitSubType_DynamicsProcessor, kAudioUnitManufacturer_Apple, 0, 0};
-    NSError *dynErr = nil;
-    AVAudioUnit *dynUnit = [[AVAudioUnit alloc]
-        initWithAudioComponentDescription:dynDesc options:0 error:&dynErr];
-    AVAudioUnitEffect *dyn = [dynUnit isKindOfClass:[AVAudioUnitEffect class]]
-        ? (AVAudioUnitEffect *)dynUnit : nil;
+    AVAudioUnitEffect *dyn = nil;
+    @synchronized (CodaEQDynamicsPool()) {
+        dyn = CodaEQDynamicsPool().firstObject;
+        if (dyn) [CodaEQDynamicsPool() removeObjectAtIndex:0];
+    }
+    CodaEQRefillDynamicsPool();
     if (dyn) {
         CodaEQApplyToDynamicsUnit(dyn);
         objc_setAssociatedObject(engine, &kCodaEQDynamicsAssocKey, dyn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [CodaEQLiveDynamicsUnits() addObject:dyn];
     } else {
-        [[CodaTweakManager sharedManager] diagLog:@"FG EQ dynamics unavailable err=%@", dynErr];
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ dynamics pool empty engine=%p", engine];
     }
     if (CodaEQOrigAttach) {
         CodaEQOrigAttach(engine, @selector(attachNode:), preamp);
@@ -4178,6 +4200,7 @@ static void CodaInstallEqualizerHooks(void) {
         CodaEQOrigConnect = (CodaEQConnectIMP)method_getImplementation(connect);
         CodaEQOrigAttach = (CodaEQAttachIMP)method_getImplementation(attach);
         CodaEQOrigStart = (CodaEQStartIMP)method_getImplementation(start);
+        for (NSInteger i = 0; i < 4; i++) CodaEQRefillDynamicsPool();
         method_setImplementation(connect, (IMP)CodaEQConnectHook);
         method_setImplementation(start, (IMP)CodaEQStartHook);
         [[CodaTweakManager sharedManager] diagLog:@"FG EQ hook installed enabled=%d", CodaEQEnabled()];
@@ -4373,7 +4396,7 @@ static void CodaInstallEqualizerHooks(void) {
         [rows.trailingAnchor constraintEqualToAnchor:presetCard.trailingAnchor constant:-20],
     ]];
     self.customRows = [[UIStackView alloc] init];
-    self.customRows.axis = UILayoutConstraintAxisVertical; self.customRows.spacing = 4;
+    self.customRows.axis = UILayoutConstraintAxisVertical; self.customRows.spacing = 0;
     self.customRows.translatesAutoresizingMaskIntoConstraints = NO;
     [presetCard addSubview:self.customRows];
     [NSLayoutConstraint activateConstraints:@[
@@ -4484,31 +4507,51 @@ static void CodaInstallEqualizerHooks(void) {
     NSArray<NSDictionary *> *list = CodaEQCustomPresets();
     for (NSInteger i = 0; i < (NSInteger)list.count; i++) {
         UIView *rowView = [[UIView alloc] init];
-        UIButton *nameBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [nameBtn setTitle:list[i][@"name"] forState:UIControlStateNormal];
-        [nameBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        nameBtn.titleLabel.font = [UIFont systemFontOfSize:16];
-        nameBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        nameBtn.tag = i; nameBtn.translatesAutoresizingMaskIntoConstraints = NO;
-        [nameBtn addTarget:self action:@selector(customPresetTapped:) forControlEvents:UIControlEventTouchUpInside];
+        // Whole row tappable except the delete button area;
+        // name is a truncating label above the tap button so a
+        // long name ellipsises before the check/delete icons.
+        UIButton *tapBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        tapBtn.tag = i; tapBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [tapBtn addTarget:self action:@selector(customPresetTapped:) forControlEvents:UIControlEventTouchUpInside];
+        UILabel *nameLabel = [self label:list[i][@"name"] size:16 weight:UIFontWeightRegular color:[UIColor labelColor]];
+        nameLabel.numberOfLines = 1;
+        nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        nameLabel.userInteractionEnabled = NO;
         UILabel *check = [self label:[current isEqualToString:list[i][@"name"]] ? @"✓" : @""
             size:16 weight:UIFontWeightSemibold color:[UIColor labelColor]];
+        check.userInteractionEnabled = NO;
         UIButton *del = [UIButton buttonWithType:UIButtonTypeSystem];
         [del setImage:[UIImage systemImageNamed:@"trash"] forState:UIControlStateNormal];
         del.tintColor = [UIColor secondaryLabelColor];
         del.tag = i; del.translatesAutoresizingMaskIntoConstraints = NO;
         [del addTarget:self action:@selector(customPresetDeleted:) forControlEvents:UIControlEventTouchUpInside];
-        [rowView addSubview:nameBtn]; [rowView addSubview:check]; [rowView addSubview:del];
+        UIView *separator = [[UIView alloc] init];
+        separator.backgroundColor = [UIColor separatorColor];
+        separator.translatesAutoresizingMaskIntoConstraints = NO;
+        separator.hidden = (i == (NSInteger)list.count - 1);
+        [rowView addSubview:tapBtn]; [rowView addSubview:nameLabel];
+        [rowView addSubview:check]; [rowView addSubview:del];
+        [rowView addSubview:separator];
         [NSLayoutConstraint activateConstraints:@[
-            [nameBtn.leadingAnchor constraintEqualToAnchor:rowView.leadingAnchor],
-            [nameBtn.topAnchor constraintEqualToAnchor:rowView.topAnchor],
-            [nameBtn.bottomAnchor constraintEqualToAnchor:rowView.bottomAnchor],
             [rowView.heightAnchor constraintEqualToConstant:44],
+            [tapBtn.leadingAnchor constraintEqualToAnchor:rowView.leadingAnchor],
+            [tapBtn.trailingAnchor constraintEqualToAnchor:del.leadingAnchor],
+            [tapBtn.topAnchor constraintEqualToAnchor:rowView.topAnchor],
+            [tapBtn.bottomAnchor constraintEqualToAnchor:rowView.bottomAnchor],
+            [nameLabel.leadingAnchor constraintEqualToAnchor:rowView.leadingAnchor],
+            [nameLabel.trailingAnchor constraintLessThanOrEqualToAnchor:check.leadingAnchor constant:-8],
+            [nameLabel.centerYAnchor constraintEqualToAnchor:rowView.centerYAnchor],
             [del.trailingAnchor constraintEqualToAnchor:rowView.trailingAnchor],
             [del.centerYAnchor constraintEqualToAnchor:rowView.centerYAnchor],
             [del.widthAnchor constraintEqualToConstant:44],
+            [del.heightAnchor constraintEqualToConstant:44],
             [check.trailingAnchor constraintEqualToAnchor:del.leadingAnchor constant:-8],
+            [check.widthAnchor constraintEqualToConstant:20],
             [check.centerYAnchor constraintEqualToAnchor:rowView.centerYAnchor],
+            [separator.leadingAnchor constraintEqualToAnchor:rowView.leadingAnchor],
+            [separator.trailingAnchor constraintEqualToAnchor:rowView.trailingAnchor],
+            [separator.bottomAnchor constraintEqualToAnchor:rowView.bottomAnchor],
+            [separator.heightAnchor constraintEqualToConstant:0.5],
         ]];
         [self.customRows addArrangedSubview:rowView];
     }
