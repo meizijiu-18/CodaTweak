@@ -4266,7 +4266,7 @@ static void CodaInstallEqualizerHooks(void) {
         [self.customRows.leadingAnchor constraintEqualToAnchor:presetCard.leadingAnchor constant:20],
         [self.customRows.trailingAnchor constraintEqualToAnchor:presetCard.trailingAnchor constant:-20],
         [self.customRows.bottomAnchor constraintEqualToAnchor:presetCard.bottomAnchor constant:-16],
-    ]]);
+    ]];
     self.presetButtons = [NSMutableArray array];
     NSArray<NSString *> *names = CodaEQPresetNames();
     for (NSInteger r = 0; r * 3 < (NSInteger)names.count; r++) {
