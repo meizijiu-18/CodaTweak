@@ -911,6 +911,7 @@
 #import <PhotosUI/PhotosUI.h>
 #import <CoreImage/CoreImage.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <AVFoundation/AVFoundation.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -3845,6 +3846,342 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 @end
 
+// v2.8 test1: user equalizer. Coda 0.1.7 source: each deck is an
+// AVAudioEngine chain input -> TimePitch -> customAttachedNodes
+// (the 3-band AutoMix hand-over EQ) -> mainMixer; a fresh engine
+// is built per load. We insert our own 10-band AVAudioUnitEQ
+// after the hand-over EQ, before mainMixer, on every engine:
+// intercept connect(handOverEQ -> mainMixer); fallback at engine
+// start: rewire whatever feeds mainMixer through our EQ. The
+// hand-over EQ is never touched. Switch = bypass, never detach.
+static NSString * const kEQEnabledDefaultsKey = @"CodaTweakEQEnabled";
+static NSString * const kEQGainsDefaultsKey = @"CodaTweakEQGains";
+static NSString * const kEQPresetDefaultsKey = @"CodaTweakEQPreset";
+static const float kEQFrequencies[10] = {32,64,125,250,500,1000,2000,4000,8000,16000};
+static NSArray<NSString *> *CodaEQPresetNames(void) {
+    return @[@"平坦",@"低音增强",@"人声",@"流行",@"摇滚",@"爵士",@"古典",@"电子"];
+}
+static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
+    return @[
+        @[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0],
+        @[@6,@5,@4,@2,@0,@0,@0,@0,@1,@2],
+        @[@-2,@-1,@0,@2,@4,@4,@3,@2,@1,@0],
+        @[@-1,@2,@4,@4,@2,@0,@-1,@-1,@2,@3],
+        @[@5,@4,@2,@-1,@-2,@-1,@1,@3,@4,@5],
+        @[@4,@3,@2,@2,@-1,@-1,@0,@2,@3,@4],
+        @[@5,@4,@3,@2,@-1,@-1,@0,@2,@3,@4],
+        @[@6,@5,@2,@0,@-2,@2,@1,@2,@4,@5],
+    ];
+}
+static BOOL CodaEQEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kEQEnabledDefaultsKey];
+}
+static NSMutableArray<NSNumber *> *CodaEQGains(void) {
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kEQGainsDefaultsKey];
+    NSMutableArray<NSNumber *> *gains = [NSMutableArray arrayWithCapacity:10];
+    for (NSInteger i = 0; i < 10; i++) {
+        float g = (saved.count > (NSUInteger)i) ? [saved[i] floatValue] : 0;
+        gains[i] = @(MAX(-12.0f, MIN(12.0f, g)));
+    }
+    return gains;
+}
+static NSHashTable<AVAudioUnitEQ *> *CodaEQLiveUnits(void) {
+    static NSHashTable *units;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
+    return units;
+}
+static void CodaEQApplyToUnit(AVAudioUnitEQ *eq) {
+    NSArray<NSNumber *> *gains = CodaEQGains();
+    float maxGain = 0;
+    for (NSInteger i = 0; i < 10 && i < (NSInteger)eq.bands.count; i++) {
+        AVAudioUnitEQFilterParameters *band = eq.bands[i];
+        band.filterType = AVAudioUnitEQFilterTypeParametric;
+        band.frequency = kEQFrequencies[i];
+        band.bandwidth = 1.0;
+        band.gain = gains[i].floatValue;
+        band.bypass = NO;
+        if (band.gain > maxGain) maxGain = band.gain;
+    }
+    // Anti-clip: compensate the largest boost so the sum cannot
+    // exceed the original level (no master limiter in the chain).
+    eq.globalGain = -maxGain;
+    eq.bypass = !CodaEQEnabled();
+}
+static void CodaEQApplyAll(NSString *reason) {
+    NSArray<AVAudioUnitEQ *> *units = CodaEQLiveUnits().allObjects;
+    for (AVAudioUnitEQ *eq in units) CodaEQApplyToUnit(eq);
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d gains=%@",
+        reason, (unsigned long)units.count, CodaEQEnabled(),
+        [CodaEQGains() componentsJoinedByString:@","]];
+}
+static char kCodaEQUnitAssocKey;
+static AVAudioUnitEQ *CodaEQUnitForEngine(AVAudioEngine *engine) {
+    return objc_getAssociatedObject(engine, &kCodaEQUnitAssocKey);
+}
+static char kCodaEQChainAssocKey;
+static void CodaEQProbeChain(AVAudioEngine *engine, NSString *event) {
+    NSMutableArray<NSString *> *chain = objc_getAssociatedObject(engine, &kCodaEQChainAssocKey);
+    if (!chain) {
+        chain = [NSMutableArray array];
+        objc_setAssociatedObject(engine, &kCodaEQChainAssocKey, chain, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (![chain containsObject:event]) [chain addObject:event];
+}
+static NSString *CodaEQNodeDesc(AVAudioNode *node, AVAudioEngine *engine) {
+    if (node == engine.mainMixerNode) return @"mainMixer";
+    if (node == engine.inputNode) return @"input";
+    if (node == CodaEQUnitForEngine(engine)) return @"userEQ10";
+    if ([node isKindOfClass:[AVAudioUnitEQ class]]) {
+        AVAudioUnitEQ *eq = (AVAudioUnitEQ *)node;
+        NSMutableArray<NSString *> *freqs = [NSMutableArray array];
+        for (AVAudioUnitEQFilterParameters *b in eq.bands) [freqs addObject:[NSString stringWithFormat:@"%g", b.frequency]];
+        return [NSString stringWithFormat:@"EQ%lu[%@]", (unsigned long)eq.bands.count,
+                [freqs componentsJoinedByString:@"/"]];
+    }
+    return NSStringFromClass(node.class);
+}
+
+typedef void (*CodaEQConnectIMP)(id, SEL, AVAudioNode *, AVAudioNode *, AVAudioFormat *);
+typedef void (*CodaEQAttachIMP)(id, SEL, AVAudioNode *);
+typedef BOOL (*CodaEQStartIMP)(id, SEL, NSError **);
+static CodaEQConnectIMP CodaEQOrigConnect;
+static CodaEQAttachIMP CodaEQOrigAttach;
+static CodaEQStartIMP CodaEQOrigStart;
+static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
+    AVAudioUnitEQ *eq = CodaEQUnitForEngine(engine);
+    if (eq) return eq;
+    eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:10];
+    CodaEQApplyToUnit(eq);
+    objc_setAssociatedObject(engine, &kCodaEQUnitAssocKey, eq, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [CodaEQLiveUnits() addObject:eq];
+    if (CodaEQOrigAttach) CodaEQOrigAttach(engine, @selector(attachNode:), eq);
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert engine=%p bands=10 bypass=%d",
+        engine, eq.bypass];
+    return eq;
+}
+static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
+                              AVAudioNode *node1, AVAudioNode *node2, AVAudioFormat *format) {
+    CodaEQProbeChain(engine, [NSString stringWithFormat:@"%@->%@",
+        CodaEQNodeDesc(node1, engine), CodaEQNodeDesc(node2, engine)]);
+    // Intercept hand-over EQ -> mainMixer: route through our EQ.
+    if ([node1 isKindOfClass:[AVAudioUnitEQ class]] &&
+        node1 != CodaEQUnitForEngine(engine) &&
+        node2 == engine.mainMixerNode) {
+        AVAudioUnitEQ *ours = CodaEQEnsureUnit(engine);
+        CodaEQOrigConnect(engine, _cmd, node1, ours, format);
+        CodaEQOrigConnect(engine, _cmd, ours, node2, nil);
+        return;
+    }
+    CodaEQOrigConnect(engine, _cmd, node1, node2, format);
+}
+static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
+    // Fallback: chain shape differed (no 3-band EQ -> mixer
+    // connect seen). Rewire whatever feeds mainMixer through
+    // our EQ before start; connecting replaces the old link.
+    @try {
+        if (!CodaEQUnitForEngine(engine) && !engine.isRunning) {
+            AVAudioConnectionPoint *point =
+                [engine inputConnectionPointForNode:engine.mainMixerNode inputBus:0];
+            AVAudioNode *source = point.node;
+            if (source && source != engine.mainMixerNode) {
+                AVAudioUnitEQ *ours = CodaEQEnsureUnit(engine);
+                CodaEQOrigConnect(engine, @selector(connect:to:format:), source, ours, nil);
+                CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, engine.mainMixerNode, nil);
+                [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert-fallback engine=%p source=%@",
+                    engine, NSStringFromClass(source.class)];
+            }
+        }
+    } @catch (NSException *e) {
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert-fallback failed %@ %@", e.name, e.reason];
+    }
+    NSArray<NSString *> *chain = objc_getAssociatedObject(engine, &kCodaEQChainAssocKey);
+    AVAudioUnitEQ *ours = CodaEQUnitForEngine(engine);
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ probe engine=%p chain=%@ inserted=%d bypass=%d enabled=%d",
+        engine, [chain componentsJoinedByString:@" "], ours != nil,
+        ours ? ours.bypass : -1, CodaEQEnabled()];
+    return CodaEQOrigStart(engine, _cmd, error);
+}
+static void CodaInstallEqualizerHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = [AVAudioEngine class];
+        Method connect = class_getInstanceMethod(cls, @selector(connect:to:format:));
+        Method attach = class_getInstanceMethod(cls, @selector(attachNode:));
+        Method start = class_getInstanceMethod(cls, @selector(startAndReturnError:));
+        if (!connect || !attach || !start) {
+            [[CodaTweakManager sharedManager] diagLog:@"FG EQ hook missing connect=%p attach=%p start=%p",
+                connect, attach, start];
+            return;
+        }
+        CodaEQOrigConnect = (CodaEQConnectIMP)method_getImplementation(connect);
+        CodaEQOrigAttach = (CodaEQAttachIMP)method_getImplementation(attach);
+        CodaEQOrigStart = (CodaEQStartIMP)method_getImplementation(start);
+        method_setImplementation(connect, (IMP)CodaEQConnectHook);
+        method_setImplementation(start, (IMP)CodaEQStartHook);
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ hook installed enabled=%d", CodaEQEnabled()];
+    });
+}
+
+@interface CodaEqualizerViewController : UITableViewController
+@end
+@implementation CodaEqualizerViewController
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (!self) return nil;
+    self.title = @"均衡器";
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.rowHeight = 54;
+    self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 4; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
+    if (s == 0) return 1;
+    if (s == 1) return (NSInteger)CodaEQPresetNames().count;
+    if (s == 2) return 10;
+    return 1;
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    if (s == 1) return @"预设";
+    if (s == 2) return @"频段增益（dB）";
+    return nil;
+}
+- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s {
+    if (s == 2) return @"为防破音，总增益会按最大提升量自动补偿，开启后整体音量可能略降。";
+    return nil;
+}
+- (NSString *)freqLabel:(NSInteger)i {
+    float f = kEQFrequencies[i];
+    return f >= 1000 ? [NSString stringWithFormat:@"%gkHz", f / 1000.0f]
+                     : [NSString stringWithFormat:@"%gHz", f];
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section == 0) {
+        UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"EQSwitch"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EQSwitch"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = @"均衡器";
+        UISwitch *sw = (UISwitch *)cell.accessoryView;
+        if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+            sw = [[UISwitch alloc] init];
+            cell.accessoryView = sw;
+        }
+        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+        [sw addTarget:self action:@selector(eqSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        sw.on = CodaEQEnabled();
+        return cell;
+    }
+    if (ip.section == 1) {
+        UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"EQPreset"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EQPreset"];
+        cell.textLabel.text = CodaEQPresetNames()[ip.row];
+        NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
+        cell.accessoryType = [current isEqualToString:CodaEQPresetNames()[ip.row]]
+            ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        cell.accessoryView = nil;
+        return cell;
+    }
+    if (ip.section == 3) {
+        UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"EQReset"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EQReset"];
+        cell.textLabel.text = @"重置";
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.accessoryView = nil;
+        return cell;
+    }
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"EQBand"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EQBand"];
+        UILabel *freq = [[UILabel alloc] init];
+        freq.tag = 9101;
+        freq.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightRegular];
+        freq.textColor = [UIColor labelColor];
+        freq.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:freq];
+        UISlider *slider = [[UISlider alloc] init];
+        slider.tag = 9102;
+        slider.minimumValue = -12;
+        slider.maximumValue = 12;
+        slider.translatesAutoresizingMaskIntoConstraints = NO;
+        [slider addTarget:self action:@selector(eqSliderChanged:) forControlEvents:UIControlEventValueChanged];
+        [cell.contentView addSubview:slider];
+        UILabel *value = [[UILabel alloc] init];
+        value.tag = 9103;
+        value.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightRegular];
+        value.textColor = [UIColor secondaryLabelColor];
+        value.textAlignment = NSTextAlignmentRight;
+        value.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:value];
+        [NSLayoutConstraint activateConstraints:@[
+            [freq.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+            [freq.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [freq.widthAnchor constraintEqualToConstant:56],
+            [slider.leadingAnchor constraintEqualToAnchor:freq.trailingAnchor constant:12],
+            [slider.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [value.leadingAnchor constraintEqualToAnchor:slider.trailingAnchor constant:12],
+            [value.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+            [value.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [value.widthAnchor constraintEqualToConstant:52],
+        ]];
+    }
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UILabel *freq = [cell.contentView viewWithTag:9101];
+    UISlider *slider = nil;
+    for (UIView *v in cell.contentView.subviews)
+        if ([v isKindOfClass:[UISlider class]]) slider = (UISlider *)v;
+    UILabel *value = [cell.contentView viewWithTag:9103];
+    float gain = CodaEQGains()[ip.row].floatValue;
+    freq.text = [self freqLabel:ip.row];
+    slider.tag = 9200 + ip.row;
+    slider.value = gain;
+    value.text = [NSString stringWithFormat:@"%+.0f dB", gain];
+    return cell;
+}
+- (void)saveGains:(NSArray<NSNumber *> *)gains preset:(NSString *)preset reason:(NSString *)reason {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:gains forKey:kEQGainsDefaultsKey];
+    if (preset) [d setObject:preset forKey:kEQPresetDefaultsKey];
+    else [d removeObjectForKey:kEQPresetDefaultsKey];
+    CodaEQApplyAll(reason);
+}
+- (void)eqSwitchChanged:(UISwitch *)sender {
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kEQEnabledDefaultsKey];
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ bypass %@ units=%lu",
+        sender.isOn ? @"off" : @"on", (unsigned long)CodaEQLiveUnits().count];
+    CodaEQApplyAll(@"switch");
+}
+- (void)eqSliderChanged:(UISlider *)sender {
+    NSInteger band = sender.tag - 9200;
+    if (band < 0 || band >= 10) return;
+    float gain = roundf(sender.value);
+    sender.value = gain;
+    NSMutableArray<NSNumber *> *gains = CodaEQGains();
+    gains[band] = @(gain);
+    [self saveGains:gains preset:nil reason:@"slider"];
+    UITableViewCell *cell = (UITableViewCell *)sender.superview.superview;
+    UILabel *value = [cell.contentView viewWithTag:9103];
+    value.text = [NSString stringWithFormat:@"%+.0f dB", gain];
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [t deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section == 1) {
+        [self saveGains:CodaEQPresetGains()[ip.row]
+                 preset:CodaEQPresetNames()[ip.row] reason:@"preset"];
+        [t reloadData];
+    } else if (ip.section == 3) {
+        [self saveGains:CodaEQPresetGains()[0] preset:@"平坦" reason:@"reset"];
+        [t reloadData];
+    }
+}
+@end
+
 @interface CodaWidgetValue1Cell : UITableViewCell
 @end
 @implementation CodaWidgetValue1Cell
@@ -3873,7 +4210,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7";
+    self.title = @"CodaTweak v2.8 测试版1";
     return self;
 }
 
@@ -4011,7 +4348,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
-    if (section == 1) return 4; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关 + 自定义背景
+    if (section == 1) return 5; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关 + 自定义背景 + 均衡器
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
@@ -4262,6 +4599,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return cell;
     }
     if (indexPath.section == 1) {
+        if (indexPath.row == 4) {
+            // v2.8 test1: 均衡器 entry, after 自定义背景.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaEqualizerEntryCell"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
+                                                      reuseIdentifier:@"CodaEqualizerEntryCell"];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"均衡器";
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = CodaEQEnabled() ? @"开启" : @"关闭";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.accessoryView = nil;
+            return cell;
+        }
         if (indexPath.row == 3) {
             // v2.6 test: 自定义背景 entry, after 探索按钮搜索开关,
             // before the 小组件 section. Detail shows on/off.
@@ -4393,6 +4745,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 1 && indexPath.row == 0) {
         CodaAutoPlayModeViewController *vc = [[CodaAutoPlayModeViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    if (indexPath.section == 1 && indexPath.row == 4) {
+        CodaEqualizerViewController *vc = [[CodaEqualizerViewController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
@@ -18263,6 +18620,8 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // playback still works) in builds other than build 15.
         if (![manager checkTargetApp]) return;
         manager.enabled = YES;
+        // v2.8 test1: EQ hooks before any deck engine is built.
+        CodaInstallEqualizerHooks();
         // v2.6 test4: custom background must be armed before
         // the first frame renders — colour swizzle + clear-base
         // flag + image preload here in the constructor, not in
