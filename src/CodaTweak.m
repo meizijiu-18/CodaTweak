@@ -3919,6 +3919,21 @@ static NSMutableArray<NSNumber *> *CodaEQGains(void) {
     }
     return gains;
 }
+static NSHashTable<AVAudioUnitEQ *> *CodaEQLivePreampUnits(void) {
+    static NSHashTable *units;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
+    return units;
+}
+static void CodaEQApplyToPreampUnit(AVAudioUnitEQ *unit) {
+    // True preamp: gain staging BEFORE the 10-band filters, so
+    // lowering it buys headroom for band boosts instead of just
+    // turning the finished signal down. One bypassed band; the
+    // unit's globalGain is the staging gain.
+    for (AVAudioUnitEQFilterParameters *band in unit.bands) band.bypass = YES;
+    unit.globalGain = CodaEQPreamp();
+    unit.bypass = !CodaEQEnabled();
+}
 static NSHashTable<AVAudioUnitEQ *> *CodaEQLiveUnits(void) {
     static NSHashTable *units;
     static dispatch_once_t once;
@@ -3948,23 +3963,33 @@ static void CodaEQApplyToUnit(AVAudioUnitEQ *eq) {
     // capped at -3 dB: normal boosts keep mids/highs untouched,
     // extreme boosts still get some clip headroom.
     float comp = MIN(3.0f, MAX(0.0f, (maxGain - 6.0f) * 0.5f));
-    eq.globalGain = CodaEQPreamp() - comp;
+    // Preamp is NOT here: globalGain sits after the filters, so
+    // putting the user preamp in it would be plain post volume.
+    // It lives in a dedicated gain unit before this EQ (see
+    // CodaEQEnsureUnit); globalGain only carries anti-clip comp.
+    eq.globalGain = -comp;
     eq.bypass = !CodaEQEnabled();
 }
 static void CodaEQApplyAll(NSString *reason) {
     NSArray<AVAudioUnitEQ *> *units = CodaEQLiveUnits().allObjects;
     for (AVAudioUnitEQ *eq in units) CodaEQApplyToUnit(eq);
+    for (AVAudioUnitEQ *unit in CodaEQLivePreampUnits().allObjects)
+        CodaEQApplyToPreampUnit(unit);
     NSArray<NSNumber *> *g = CodaEQGains();
     float maxGain = 0;
     for (NSNumber *n in g) maxGain = MAX(maxGain, n.floatValue);
     float comp = MIN(3.0f, MAX(0.0f, (maxGain - 6.0f) * 0.5f));
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d preamp=%.1f comp=%.1f global=%.1f types=shelf/para/shelf bw=0.8low/1.0 gains=%@",
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f types=shelf/para/shelf bw=0.8low/1.0 gains=%@",
         reason, (unsigned long)units.count, CodaEQEnabled(), CodaEQPreamp(), comp,
-        CodaEQPreamp() - comp, [g componentsJoinedByString:@","]];
+        -comp, [g componentsJoinedByString:@","]];
 }
 static char kCodaEQUnitAssocKey;
 static AVAudioUnitEQ *CodaEQUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQUnitAssocKey);
+}
+static char kCodaEQPreampAssocKey;
+static AVAudioUnitEQ *CodaEQPreampUnitForEngine(AVAudioEngine *engine) {
+    return objc_getAssociatedObject(engine, &kCodaEQPreampAssocKey);
 }
 static char kCodaEQChainAssocKey;
 static void CodaEQProbeChain(AVAudioEngine *engine, NSString *event) {
@@ -3979,6 +4004,7 @@ static NSString *CodaEQNodeDesc(AVAudioNode *node, AVAudioEngine *engine) {
     if (node == engine.mainMixerNode) return @"mainMixer";
     if (node == engine.inputNode) return @"input";
     if (node == CodaEQUnitForEngine(engine)) return @"userEQ10";
+    if (node == CodaEQPreampUnitForEngine(engine)) return @"preamp";
     if ([node isKindOfClass:[AVAudioUnitEQ class]]) {
         AVAudioUnitEQ *eq = (AVAudioUnitEQ *)node;
         NSMutableArray<NSString *> *freqs = [NSMutableArray array];
@@ -4002,7 +4028,14 @@ static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
     CodaEQApplyToUnit(eq);
     objc_setAssociatedObject(engine, &kCodaEQUnitAssocKey, eq, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CodaEQLiveUnits() addObject:eq];
-    if (CodaEQOrigAttach) CodaEQOrigAttach(engine, @selector(attachNode:), eq);
+    AVAudioUnitEQ *preamp = [[AVAudioUnitEQ alloc] initWithNumberOfBands:1];
+    CodaEQApplyToPreampUnit(preamp);
+    objc_setAssociatedObject(engine, &kCodaEQPreampAssocKey, preamp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [CodaEQLivePreampUnits() addObject:preamp];
+    if (CodaEQOrigAttach) {
+        CodaEQOrigAttach(engine, @selector(attachNode:), preamp);
+        CodaEQOrigAttach(engine, @selector(attachNode:), eq);
+    }
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert engine=%p bands=10 bypass=%d",
         engine, eq.bypass];
     return eq;
@@ -4016,7 +4049,9 @@ static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
         node1 != CodaEQUnitForEngine(engine) &&
         node2 == engine.mainMixerNode) {
         AVAudioUnitEQ *ours = CodaEQEnsureUnit(engine);
-        CodaEQOrigConnect(engine, _cmd, node1, ours, format);
+        AVAudioUnitEQ *preamp = CodaEQPreampUnitForEngine(engine);
+        CodaEQOrigConnect(engine, _cmd, node1, preamp, format);
+        CodaEQOrigConnect(engine, _cmd, preamp, ours, nil);
         CodaEQOrigConnect(engine, _cmd, ours, node2, nil);
         return;
     }
@@ -4033,7 +4068,9 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
             AVAudioNode *source = point.node;
             if (source && source != engine.mainMixerNode) {
                 AVAudioUnitEQ *ours = CodaEQEnsureUnit(engine);
-                CodaEQOrigConnect(engine, @selector(connect:to:format:), source, ours, nil);
+                AVAudioUnitEQ *preamp = CodaEQPreampUnitForEngine(engine);
+                CodaEQOrigConnect(engine, @selector(connect:to:format:), source, preamp, nil);
+                CodaEQOrigConnect(engine, @selector(connect:to:format:), preamp, ours, nil);
                 CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, engine.mainMixerNode, nil);
                 [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert-fallback engine=%p source=%@",
                     engine, NSStringFromClass(source.class)];
