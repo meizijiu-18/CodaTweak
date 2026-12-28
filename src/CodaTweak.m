@@ -3867,7 +3867,7 @@ static NSString * const kEQCustomPresetsDefaultsKey = @"CodaTweakEQCustomPresets
 static NSString * const kEQReverbDefaultsKey = @"CodaTweakEQReverb";
 static const float kEQFrequencies[10] = {31,62,125,250,500,1000,2000,4000,8000,16000};
 static NSArray<NSString *> *CodaEQPresetNames(void) {
-    return @[@"默认",@"低音增强",@"人声",@"汽水",@"流行",@"摇滚",@"古典",@"爵士",@"电子"];
+    return @[@"默认",@"低音增强",@"人声",@"汽水",@"流行",@"摇滚",@"古典",@"爵士",@"汽水人声"];
 }
 static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
     return @[
@@ -3879,7 +3879,7 @@ static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
         @[@5,@4,@2,@-1,@-2,@-1,@1,@3,@4,@5],
         @[@5,@4,@3,@2,@-1,@-1,@0,@2,@3,@4],
         @[@3,@3,@2,@1,@1,@2,@2,@2,@3,@3],
-        @[@6,@5,@2,@0,@-2,@2,@1,@2,@4,@5],
+        @[@0,@0,@0,@-1,@1,@2,@3,@2,@1,@0], // 汽水人声 (test12, replaces 电子; no reverb)
     ];
 }
 static float CodaEQPreamp(void) {
@@ -3889,7 +3889,7 @@ static float CodaEQPreamp(void) {
 // Presets carry their own preamp (moumusic behaviour: tapping a
 // preset applies bands + preamp together, e.g. 低音增强 +4.5).
 static NSArray<NSNumber *> *CodaEQPresetPreamps(void) {
-    return @[@0, @4.5, @1.5, @6, @2, @2.5, @0, @1, @3];
+    return @[@0, @4.5, @1.5, @6, @2, @2.5, @0, @1, @3.5];
 }
 // test6 reverb amount, percent 0-100, 0 = off. Every preset
 // stays dry; 汽水 is flat bands + preamp +6 only (owner
