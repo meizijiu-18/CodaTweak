@@ -3748,7 +3748,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版7";
+    self.title = @"CodaTweak v2.7 测试版8";
     return self;
 }
 
@@ -14642,13 +14642,34 @@ static void collectAccessibleElementsInView(UIView *view,
 /// Make the no-red state deliberate and stable: while the
 /// custom background is actually applied (enabled + image
 /// + portrait, the clear-base flag), selected uses the
-/// same foreground as unselected in expanded, collapsed
-/// capsule and press-drag lens copies. Custom bg off /
-/// no image / landscape: stock Coda red, unchanged.
+/// soft grey she had before (screenshots 2026-12-28,
+/// shots 2/4 are the old look, 1/3 test7): sampled
+/// selected icon RGB(79,83,112) on pill RGB(182,186,213)
+/// in light appearance and RGB(158,164,190) on pill
+/// RGB(82,88,113) in dark — i.e. foreground at reduced
+/// alpha over the pill (black ~57% light, white ~45%
+/// dark). Unselected stays solid black/white. Expanded,
+/// collapsed capsule and press-drag lens copies all use
+/// it. Custom bg off / no image / landscape: stock red.
 /// Safari and original styles never read this.
 - (BOOL)drawnCustomBgSuppressesAccent {
     return self.customBgEnabled && CodaCustomBgClearSystemBase &&
         [self isPortraitInterface];
+}
+
+/// Soft-grey selected colour for the custom-background
+/// state, sampled from the user's before screenshots
+/// (2026-12-28): light icon RGB(79,83,112) over pill
+/// RGB(182,186,213) = black at ~57% alpha; dark icon
+/// RGB(158,164,190) over pill RGB(82,88,113) = white at
+/// ~45% alpha. Appearance follows the same verdict as
+/// the unselected foreground.
+- (UIColor *)drawnCustomBgSelectedGrey {
+    BOOL dark = (self.sharedAppearanceStyle !=
+        UIUserInterfaceStyleUnspecified ? self.sharedAppearanceStyle
+        : self.drawnAppearanceStyle) == UIUserInterfaceStyleDark;
+    return dark ? [UIColor colorWithWhite:1.0 alpha:0.45]
+                : [UIColor colorWithWhite:0.0 alpha:0.57];
 }
 
 - (void)drawnRefreshTabSelection {
@@ -14662,7 +14683,7 @@ static void collectAccessibleElementsInView(UIView *view,
         [self diagLog:@"FG DRAWN selected-accent customBg=%@ "
             "accent=%@ sel=%ld",
             suppressAccent ? @"on" : @"off",
-            suppressAccent ? @"none" : @"red", (long)selected];
+            suppressAccent ? @"grey" : @"red", (long)selected];
     }
     UIColor *redAccent = [UIColor colorWithRed:0.925 green:0.286
                                        blue:0.286 alpha:1.0];
@@ -14675,7 +14696,8 @@ static void collectAccessibleElementsInView(UIView *view,
         UIUserInterfaceStyleUnspecified ? self.sharedAppearanceStyle
         : self.drawnAppearanceStyle) == UIUserInterfaceStyleDark
         ? [UIColor whiteColor] : [UIColor blackColor];
-    UIColor *accent = suppressAccent ? grey : redAccent;
+    UIColor *accent = suppressAccent ?
+        [self drawnCustomBgSelectedGrey] : redAccent;
     for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
         // v1.31: while press-dragging, the drag owns the live
         // red tint (nearest tab under the pill).
@@ -16076,7 +16098,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     UIColor *grey = [UIColor labelColor];
     // Same custom-bg rule as drawnRefreshTabSelection:
     // no red anywhere while the image background is applied.
-    UIColor *accent = [self drawnCustomBgSuppressesAccent] ? grey
+    UIColor *accent = [self drawnCustomBgSuppressesAccent] ?
+        [self drawnCustomBgSelectedGrey]
         : [UIColor colorWithRed:0.925 green:0.286
                            blue:0.286 alpha:1.0];
     for (NSInteger i = 0; i < 3 &&
