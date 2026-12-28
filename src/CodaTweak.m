@@ -3846,7 +3846,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 @end
 
-// v2.8 test2: user equalizer (moumusic interaction parity;
+// v2.8 test3: user equalizer (moumusic interaction parity;
 // low-band muffle fix). Coda 0.1.7 source: each deck is an
 // AVAudioEngine chain input -> TimePitch -> customAttachedNodes
 // (the 3-band AutoMix hand-over EQ) -> mainMixer; a fresh engine
@@ -3870,11 +3870,11 @@ static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
     return @[
         @[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0],
         @[@6,@5,@4,@2,@0,@0,@0,@0,@1,@2],
-        @[@-2,@-1,@0,@2,@4,@4,@3,@2,@1,@0],
-        @[@-1,@2,@4,@4,@2,@0,@-1,@-1,@2,@3],
+        @[@-3,@-2,@-1,@0,@3,@4,@5,@4,@2,@1],
+        @[@0,@2,@3,@2,@1,@2,@3,@2,@3,@3],
         @[@5,@4,@2,@-1,@-2,@-1,@1,@3,@4,@5],
         @[@5,@4,@3,@2,@-1,@-1,@0,@2,@3,@4],
-        @[@4,@3,@2,@2,@-1,@-1,@0,@2,@3,@4],
+        @[@3,@3,@2,@1,@1,@2,@2,@2,@3,@3],
         @[@6,@5,@2,@0,@-2,@2,@1,@2,@4,@5],
     ];
 }
@@ -3934,6 +3934,28 @@ static void CodaEQApplyToPreampUnit(AVAudioUnitEQ *unit) {
     unit.globalGain = CodaEQPreamp();
     unit.bypass = !CodaEQEnabled();
 }
+static NSHashTable<AVAudioUnitDynamicsProcessor *> *CodaEQLiveDynamicsUnits(void) {
+    static NSHashTable *units;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
+    return units;
+}
+static void CodaEQApplyToDynamicsUnit(AVAudioUnitDynamicsProcessor *unit) {
+    // test3 贴耳感: gentle bus compression AFTER the EQ. Preamp
+    // alone is gain staging and sounds like plain volume; the
+    // close/dense feel comes from presence curve + mild dynamic
+    // levelling (quiet detail lifted toward the ear) with makeup.
+    // Trade-off: slight dynamic-range reduction; bypassed with
+    // the master switch so off = original audio.
+    unit.threshold = -18.0f;
+    unit.headRoom = 5.0f;
+    unit.expansionRatio = 1.0f;
+    unit.expansionThreshold = -40.0f;
+    unit.attackTime = 0.01f;
+    unit.releaseTime = 0.2f;
+    unit.masterGain = 2.0f;
+    unit.bypass = !CodaEQEnabled();
+}
 static NSHashTable<AVAudioUnitEQ *> *CodaEQLiveUnits(void) {
     static NSHashTable *units;
     static dispatch_once_t once;
@@ -3975,13 +3997,31 @@ static void CodaEQApplyAll(NSString *reason) {
     for (AVAudioUnitEQ *eq in units) CodaEQApplyToUnit(eq);
     for (AVAudioUnitEQ *unit in CodaEQLivePreampUnits().allObjects)
         CodaEQApplyToPreampUnit(unit);
+    for (AVAudioUnitDynamicsProcessor *unit in CodaEQLiveDynamicsUnits().allObjects)
+        CodaEQApplyToDynamicsUnit(unit);
     NSArray<NSNumber *> *g = CodaEQGains();
     float maxGain = 0;
     for (NSNumber *n in g) maxGain = MAX(maxGain, n.floatValue);
     float comp = MIN(3.0f, MAX(0.0f, (maxGain - 6.0f) * 0.5f));
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f types=shelf/para/shelf bw=0.8low/1.0 gains=%@",
-        reason, (unsigned long)units.count, CodaEQEnabled(), CodaEQPreamp(), comp,
-        -comp, [g componentsJoinedByString:@","]];
+    // Read back what actually landed in the first live unit so
+    // the log proves band gains/bypass, not just intent. Drag
+    // reasons apply audio every 0.5 dB step but log at most
+    // once per second (log churn must not stall the drag).
+    static NSTimeInterval lastDragLog = 0;
+    BOOL drag = [reason isEqualToString:@"slider"] || [reason isEqualToString:@"preamp"];
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (drag && now - lastDragLog < 1.0) return;
+    if (drag) lastDragLog = now;
+    NSMutableArray<NSString *> *readback = [NSMutableArray array];
+    AVAudioUnitEQ *first = units.firstObject;
+    if (first) for (AVAudioUnitEQFilterParameters *b in first.bands)
+        [readback addObject:[NSString stringWithFormat:@"%.1f", b.gain]];
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu dyn=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f bypass=%d readback=%@ gains=%@",
+        reason, (unsigned long)units.count,
+        (unsigned long)CodaEQLiveDynamicsUnits().count, CodaEQEnabled(),
+        CodaEQPreamp(), comp, -comp, first ? first.bypass : -1,
+        [readback componentsJoinedByString:@","],
+        [g componentsJoinedByString:@","]];
 }
 static char kCodaEQUnitAssocKey;
 static AVAudioUnitEQ *CodaEQUnitForEngine(AVAudioEngine *engine) {
@@ -3990,6 +4030,10 @@ static AVAudioUnitEQ *CodaEQUnitForEngine(AVAudioEngine *engine) {
 static char kCodaEQPreampAssocKey;
 static AVAudioUnitEQ *CodaEQPreampUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQPreampAssocKey);
+}
+static char kCodaEQDynamicsAssocKey;
+static AVAudioUnitDynamicsProcessor *CodaEQDynamicsUnitForEngine(AVAudioEngine *engine) {
+    return objc_getAssociatedObject(engine, &kCodaEQDynamicsAssocKey);
 }
 static char kCodaEQChainAssocKey;
 static void CodaEQProbeChain(AVAudioEngine *engine, NSString *event) {
@@ -4005,6 +4049,7 @@ static NSString *CodaEQNodeDesc(AVAudioNode *node, AVAudioEngine *engine) {
     if (node == engine.inputNode) return @"input";
     if (node == CodaEQUnitForEngine(engine)) return @"userEQ10";
     if (node == CodaEQPreampUnitForEngine(engine)) return @"preamp";
+    if (node == CodaEQDynamicsUnitForEngine(engine)) return @"dynamics";
     if ([node isKindOfClass:[AVAudioUnitEQ class]]) {
         AVAudioUnitEQ *eq = (AVAudioUnitEQ *)node;
         NSMutableArray<NSString *> *freqs = [NSMutableArray array];
@@ -4032,9 +4077,14 @@ static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
     CodaEQApplyToPreampUnit(preamp);
     objc_setAssociatedObject(engine, &kCodaEQPreampAssocKey, preamp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CodaEQLivePreampUnits() addObject:preamp];
+    AVAudioUnitDynamicsProcessor *dyn = [[AVAudioUnitDynamicsProcessor alloc] init];
+    CodaEQApplyToDynamicsUnit(dyn);
+    objc_setAssociatedObject(engine, &kCodaEQDynamicsAssocKey, dyn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [CodaEQLiveDynamicsUnits() addObject:dyn];
     if (CodaEQOrigAttach) {
         CodaEQOrigAttach(engine, @selector(attachNode:), preamp);
         CodaEQOrigAttach(engine, @selector(attachNode:), eq);
+        CodaEQOrigAttach(engine, @selector(attachNode:), dyn);
     }
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert engine=%p bands=10 bypass=%d",
         engine, eq.bypass];
@@ -4052,7 +4102,8 @@ static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
         AVAudioUnitEQ *preamp = CodaEQPreampUnitForEngine(engine);
         CodaEQOrigConnect(engine, _cmd, node1, preamp, format);
         CodaEQOrigConnect(engine, _cmd, preamp, ours, nil);
-        CodaEQOrigConnect(engine, _cmd, ours, node2, nil);
+        CodaEQOrigConnect(engine, _cmd, ours, CodaEQDynamicsUnitForEngine(engine), nil);
+        CodaEQOrigConnect(engine, _cmd, CodaEQDynamicsUnitForEngine(engine), node2, nil);
         return;
     }
     CodaEQOrigConnect(engine, _cmd, node1, node2, format);
@@ -4071,7 +4122,8 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
                 AVAudioUnitEQ *preamp = CodaEQPreampUnitForEngine(engine);
                 CodaEQOrigConnect(engine, @selector(connect:to:format:), source, preamp, nil);
                 CodaEQOrigConnect(engine, @selector(connect:to:format:), preamp, ours, nil);
-                CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, engine.mainMixerNode, nil);
+                CodaEQOrigConnect(engine, @selector(connect:to:format:), ours, CodaEQDynamicsUnitForEngine(engine), nil);
+                CodaEQOrigConnect(engine, @selector(connect:to:format:), CodaEQDynamicsUnitForEngine(engine), engine.mainMixerNode, nil);
                 [[CodaTweakManager sharedManager] diagLog:@"FG EQ insert-fallback engine=%p source=%@",
                     engine, NSStringFromClass(source.class)];
             }
@@ -4236,6 +4288,7 @@ static void CodaInstallEqualizerHooks(void) {
     self.preampSlider.minimumValue = -12; self.preampSlider.maximumValue = 12;
     self.preampSlider.minimumTrackTintColor = [self accent];
     self.preampSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.preampSlider.continuous = YES;
     [self.preampSlider addTarget:self action:@selector(preampChanged:) forControlEvents:UIControlEventValueChanged];
     UILabel *pl = [self label:@"-12" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
     UILabel *pm = [self label:@"不增益" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
@@ -4357,6 +4410,7 @@ static void CodaInstallEqualizerHooks(void) {
         slider.minimumValue = -12; slider.maximumValue = 12; slider.tag = i;
         slider.minimumTrackTintColor = [self accent];
         slider.translatesAutoresizingMaskIntoConstraints = NO;
+        slider.continuous = YES;
         [slider addTarget:self action:@selector(bandChanged:) forControlEvents:UIControlEventValueChanged];
         [rowView addSubview:fl]; [rowView addSubview:vl]; [rowView addSubview:slider];
         [NSLayoutConstraint activateConstraints:@[
@@ -4394,8 +4448,7 @@ static void CodaInstallEqualizerHooks(void) {
         self.bandValues[i].textColor = [self valueColor:gains[i].floatValue];
     }
     self.curveView.gains = gains;
-    [self refreshPresetSelectionOnly];
-    [self rebuildCustomRows];
+    if (hadPreset) { [self refreshPresetSelectionOnly]; [self rebuildCustomRows]; }
 }
 - (void)rebuildCustomRows {
     for (UIView *v in self.customRows.arrangedSubviews) {
@@ -4453,16 +4506,17 @@ static void CodaInstallEqualizerHooks(void) {
     sender.value = v;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setFloat:v forKey:kEQPreampDefaultsKey];
+    BOOL hadPreset = [d stringForKey:kEQPresetDefaultsKey] != nil;
     [d removeObjectForKey:kEQPresetDefaultsKey];
     self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", v];
     self.preampValue.textColor = [self valueColor:v];
-    [self refreshPresetSelectionOnly];
-    [self rebuildCustomRows];
+    if (hadPreset) { [self refreshPresetSelectionOnly]; [self rebuildCustomRows]; }
     CodaEQApplyAll(@"preamp");
 }
 - (void)bandChanged:(UISlider *)sender {
     float v = roundf(sender.value * 2) / 2.0f;
     sender.value = v;
+    BOOL hadPreset = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey] != nil;
     NSMutableArray<NSNumber *> *gains = CodaEQGains();
     gains[sender.tag] = @(v);
     [self saveGains:gains preset:nil reason:@"slider"];
@@ -4577,7 +4631,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版2";
+    self.title = @"CodaTweak v2.8 测试版3";
     return self;
 }
 
