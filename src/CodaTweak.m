@@ -3977,14 +3977,22 @@ static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
     // parameters set by ID (Threshold/HeadRoom/ExpansionRatio/
     // ExpansionThreshold/AttackTime/ReleaseTime/MasterGain).
     AudioUnit au = unit.audioUnit;
-    if (au) {
-        AudioUnitSetParameter(au, 0, kAudioUnitScope_Global, 0, -18.0f, 0);
-        AudioUnitSetParameter(au, 1, kAudioUnitScope_Global, 0, 5.0f, 0);
-        AudioUnitSetParameter(au, 2, kAudioUnitScope_Global, 0, 1.0f, 0);
-        AudioUnitSetParameter(au, 3, kAudioUnitScope_Global, 0, -40.0f, 0);
-        AudioUnitSetParameter(au, 4, kAudioUnitScope_Global, 0, 0.01f, 0);
-        AudioUnitSetParameter(au, 5, kAudioUnitScope_Global, 0, 0.2f, 0);
-        AudioUnitSetParameter(au, 6, kAudioUnitScope_Global, 0, 2.0f, 0);
+    // AudioToolbox is not linked by the build; resolve at runtime.
+    typedef OSStatus (*CodaAUSetParamFn)(AudioUnit, AudioUnitParameterID,
+        AudioUnitScope, AudioUnitElement, AudioUnitParameterValue, UInt32);
+    static CodaAUSetParamFn setParam;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        setParam = (CodaAUSetParamFn)dlsym(RTLD_DEFAULT, "AudioUnitSetParameter");
+    });
+    if (au && setParam) {
+        setParam(au, 0, kAudioUnitScope_Global, 0, -18.0f, 0);
+        setParam(au, 1, kAudioUnitScope_Global, 0, 5.0f, 0);
+        setParam(au, 2, kAudioUnitScope_Global, 0, 1.0f, 0);
+        setParam(au, 3, kAudioUnitScope_Global, 0, -40.0f, 0);
+        setParam(au, 4, kAudioUnitScope_Global, 0, 0.01f, 0);
+        setParam(au, 5, kAudioUnitScope_Global, 0, 0.2f, 0);
+        setParam(au, 6, kAudioUnitScope_Global, 0, 2.0f, 0);
     }
     unit.bypass = !CodaEQEnabled();
 }
