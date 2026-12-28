@@ -4048,13 +4048,13 @@ static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
 // custom AUAudioUnit cannot be attached as an AVAudioNode, so
 // the matrix unit is pooled asynchronously like dynamics;
 // pool empty/unavailable = spatial skipped, EQ/reverb normal.
-static NSHashTable<AVAudioUnitEffect *> *CodaEQLiveSpatialUnits(void) {
+static NSHashTable<AVAudioUnit *> *CodaEQLiveSpatialUnits(void) {
     static NSHashTable *units;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
     return units;
 }
-static NSMutableArray<AVAudioUnitEffect *> *CodaEQSpatialPool(void) {
+static NSMutableArray<AVAudioUnit *> *CodaEQSpatialPool(void) {
     static NSMutableArray *pool;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ pool = [NSMutableArray array]; });
@@ -4065,59 +4065,103 @@ static void CodaEQRefillSpatialPool(void) {
         kAudioUnitSubType_MatrixMixer, kAudioUnitManufacturer_Apple, 0, 0};
     [AVAudioUnit instantiateWithComponentDescription:desc options:0
         completionHandler:^(AVAudioUnit *unit, NSError *error) {
-            if ([unit isKindOfClass:[AVAudioUnitEffect class]]) {
+            // test7 root cause: AVAudioUnitEffect only wraps
+            // Effect/MusicEffect/Panner types. MatrixMixer is
+            // kAudioUnitType_Mixer, so it instantiates as a
+            // plain AVAudioUnit and the old isKindOfClass check
+            // rejected every unit: pool stayed empty, spatial
+            // node was never inserted, slider did nothing.
+            if (unit) {
                 @synchronized (CodaEQSpatialPool()) {
-                    [CodaEQSpatialPool() addObject:(AVAudioUnitEffect *)unit];
+                    [CodaEQSpatialPool() addObject:unit];
                 }
+                [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial pooled class=%@ pool=%lu",
+                    NSStringFromClass(unit.class),
+                    (unsigned long)CodaEQSpatialPool().count];
             } else {
                 [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial unavailable err=%@", error];
             }
         }];
 }
-static void CodaEQApplyToSpatialUnit(AVAudioUnitEffect *unit) {
+static void CodaEQApplyToSpatialUnit(AVAudioUnit *unit) {
     AudioUnit au = unit.audioUnit;
     typedef OSStatus (*CodaAUSetPropFn)(AudioUnit, AudioUnitPropertyID,
         AudioUnitScope, AudioUnitElement, const void *, UInt32);
+    typedef OSStatus (*CodaAUGetPropFn)(AudioUnit, AudioUnitPropertyID,
+        AudioUnitScope, AudioUnitElement, void *, UInt32 *);
     typedef OSStatus (*CodaAUSetParamFn2)(AudioUnit, AudioUnitParameterID,
         AudioUnitScope, AudioUnitElement, AudioUnitParameterValue, UInt32);
     static CodaAUSetPropFn setProp;
+    static CodaAUGetPropFn getProp;
     static CodaAUSetParamFn2 setParam;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         setProp = (CodaAUSetPropFn)dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
+        getProp = (CodaAUGetPropFn)dlsym(RTLD_DEFAULT, "AudioUnitGetProperty");
         setParam = (CodaAUSetParamFn2)dlsym(RTLD_DEFAULT, "AudioUnitSetParameter");
     });
-    float k = CodaEQSpatial() * 0.006f;
-    float diag = (1.0f + k) / (1.0f + k);
-    float cross = -k / (1.0f + k);
+    // Plain AVAudioUnit has no bypass property: disabled / 0%
+    // is an identity matrix (true passthrough).
+    float pct = CodaEQEnabled() ? CodaEQSpatial() : 0;
+    // M/S widening, mid preserved before makeup scale:
+    //   L' = ((1+s)L - sR) * g,  R' = ((1+s)R - sL) * g
+    // s = pct * 0.005 (100% -> s=0.5, side/mid ratio 2.0x;
+    // 35% Qishui preset -> ratio ~1.42x, clearly audible).
+    // g = 1/(1+s/2) trims overall level so wide material
+    // does not clip. test6 k max 0.6 was not the weak point;
+    // the node simply was never inserted (see pool fix).
+    float sv = pct * 0.005f;
+    float g = 1.0f / (1.0f + sv * 0.5f);
+    float diag = (1.0f + sv) * g;
+    float cross = -sv * g;
     // MatrixLevels layout: (inputs+1) x (outputs+1) Float32,
     // extra column = input masters, extra row = output
-    // masters, corner = global. Stereo in/out assumed; the
-    // deck chain is stereo end to end.
+    // masters, corner = global. Stereo in/out.
     Float32 levels[9] = {diag, cross, 1.0f,
                          cross, diag, 1.0f,
                          1.0f, 1.0f, 1.0f};
+    OSStatus st = -1;
     if (au && setProp) {
-        OSStatus st = setProp(au, kAudioUnitProperty_MatrixLevels,
+        st = setProp(au, kAudioUnitProperty_MatrixLevels,
             kAudioUnitScope_Global, 0, levels, sizeof(levels));
         if (st != noErr)
             [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial matrix failed st=%d", (int)st];
     }
     if (au && setParam) {
-        // kMatrixMixerParam_Volume=0, Enable=1: unmute global,
-        // both inputs and both outputs (unit starts muted).
-        setParam(au, 0, kAudioUnitScope_Global, 0, 1.0f, 0);
-        setParam(au, 1, kAudioUnitScope_Global, 0, 1.0f, 0);
-        setParam(au, 0, kAudioUnitScope_Input, 0, 1.0f, 0);
-        setParam(au, 0, kAudioUnitScope_Input, 1, 1.0f, 0);
-        setParam(au, 0, kAudioUnitScope_Output, 0, 1.0f, 0);
-        setParam(au, 0, kAudioUnitScope_Output, 1, 1.0f, 0);
-        setParam(au, 1, kAudioUnitScope_Input, 0, 1.0f, 0);
-        setParam(au, 1, kAudioUnitScope_Input, 1, 1.0f, 0);
-        setParam(au, 1, kAudioUnitScope_Output, 0, 1.0f, 0);
-        setParam(au, 1, kAudioUnitScope_Output, 1, 1.0f, 0);
+        // kMatrixMixerParam_Volume=0, Enable=1. Global element
+        // is 0xFFFFFFFF (test6 used 0, which addresses nothing
+        // global); crosspoints use element (in<<16)|out and
+        // are set as a belt-and-braces duplicate of the matrix.
+        setParam(au, 0, kAudioUnitScope_Global, 0xFFFFFFFF, 1.0f, 0);
+        setParam(au, 1, kAudioUnitScope_Global, 0xFFFFFFFF, 1.0f, 0);
+        for (UInt32 ch = 0; ch < 2; ch++) {
+            setParam(au, 0, kAudioUnitScope_Input, ch, 1.0f, 0);
+            setParam(au, 1, kAudioUnitScope_Input, ch, 1.0f, 0);
+            setParam(au, 0, kAudioUnitScope_Output, ch, 1.0f, 0);
+            setParam(au, 1, kAudioUnitScope_Output, ch, 1.0f, 0);
+        }
+        setParam(au, 0, kAudioUnitScope_Global, (0 << 16) | 0, diag, 0);
+        setParam(au, 0, kAudioUnitScope_Global, (0 << 16) | 1, cross, 0);
+        setParam(au, 0, kAudioUnitScope_Global, (1 << 16) | 0, cross, 0);
+        setParam(au, 0, kAudioUnitScope_Global, (1 << 16) | 1, diag, 0);
     }
-    unit.bypass = !CodaEQEnabled() || CodaEQSpatial() <= 0;
+    // Readback for the apply log: dimensions + matrix values
+    // actually stored in the unit.
+    static float lastLoggedPct = -100;
+    BOOL logSpatial = (st != noErr) || fabsf(pct - lastLoggedPct) >= 5.0f;
+    if (logSpatial) lastLoggedPct = pct;
+    if (au && getProp && logSpatial) {
+        UInt32 dims[2] = {0, 0}; UInt32 dsz = sizeof(dims);
+        getProp(au, kAudioUnitProperty_MatrixDimensions,
+            kAudioUnitScope_Global, 0, dims, &dsz);
+        Float32 rb[9] = {0}; UInt32 rsz = sizeof(rb);
+        OSStatus rst = getProp(au, kAudioUnitProperty_MatrixLevels,
+            kAudioUnitScope_Global, 0, rb, &rsz);
+        [[CodaTweakManager sharedManager] diagLog:
+            @"FG EQ spatial unit=%p class=%@ pct=%.0f s=%.3f diag=%.3f cross=%.3f setSt=%d dims=%ux%u readSt=%d rbDiag=%.3f rbCross=%.3f rbMaster=%.2f",
+            unit, NSStringFromClass(unit.class), pct, sv, diag, cross,
+            (int)st, dims[0], dims[1], (int)rst, rb[0], rb[1], rb[8]];
+    }
 }
 static NSHashTable<AVAudioUnitReverb *> *CodaEQLiveReverbUnits(void) {
     static NSHashTable *units;
@@ -4174,7 +4218,7 @@ static void CodaEQApplyAll(NSString *reason) {
         CodaEQApplyToPreampUnit(unit);
     for (AVAudioUnitEffect *unit in CodaEQLiveDynamicsUnits().allObjects)
         CodaEQApplyToDynamicsUnit(unit);
-    for (AVAudioUnitEffect *unit in CodaEQLiveSpatialUnits().allObjects)
+    for (AVAudioUnit *unit in CodaEQLiveSpatialUnits().allObjects)
         CodaEQApplyToSpatialUnit(unit);
     for (AVAudioUnitReverb *unit in CodaEQLiveReverbUnits().allObjects)
         CodaEQApplyToReverbUnit(unit);
@@ -4196,12 +4240,13 @@ static void CodaEQApplyAll(NSString *reason) {
     AVAudioUnitEQ *first = units.firstObject;
     if (first) for (AVAudioUnitEQFilterParameters *b in first.bands)
         [readback addObject:[NSString stringWithFormat:@"%.1f", b.gain]];
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu dyn=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f dynThr=%.1f dynHeadRoom=%.1f dynMakeup=%.1f spatial=%.0f reverb=%.0f bypass=%d readback=%@ gains=%@",
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu dyn=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f dynThr=%.1f dynHeadRoom=%.1f dynMakeup=%.1f spatial=%.0f spatialUnits=%lu reverb=%.0f bypass=%d readback=%@ gains=%@",
         reason, (unsigned long)units.count,
         (unsigned long)CodaEQLiveDynamicsUnits().count, CodaEQEnabled(),
         CodaEQPreamp(), comp, -comp,
         CodaEQDynamicsThreshold(), CodaEQDynamicsHeadRoom(),
-        CodaEQDynamicsMakeup(), CodaEQSpatial(), CodaEQReverb(),
+        CodaEQDynamicsMakeup(), CodaEQSpatial(),
+        (unsigned long)CodaEQLiveSpatialUnits().count, CodaEQReverb(),
         first ? first.bypass : -1,
         [readback componentsJoinedByString:@","],
         [g componentsJoinedByString:@","]];
@@ -4219,7 +4264,7 @@ static AVAudioUnitEffect *CodaEQDynamicsUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQDynamicsAssocKey);
 }
 static char kCodaEQSpatialAssocKey;
-static AVAudioUnitEffect *CodaEQSpatialUnitForEngine(AVAudioEngine *engine) {
+static AVAudioUnit *CodaEQSpatialUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQSpatialAssocKey);
 }
 static char kCodaEQReverbAssocKey;
@@ -4283,7 +4328,7 @@ static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
     } else {
         [[CodaTweakManager sharedManager] diagLog:@"FG EQ dynamics pool empty engine=%p", engine];
     }
-    AVAudioUnitEffect *spatial = nil;
+    AVAudioUnit *spatial = nil;
     @synchronized (CodaEQSpatialPool()) {
         spatial = CodaEQSpatialPool().firstObject;
         if (spatial) [CodaEQSpatialPool() removeObjectAtIndex:0];
@@ -4336,6 +4381,8 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
         prev = node;
     }
     CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, nil);
+    AVAudioUnit *sp = CodaEQSpatialUnitForEngine(engine);
+    if (sp) CodaEQApplyToSpatialUnit(sp);
 }
 static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
                               AVAudioNode *node1, AVAudioNode *node2, AVAudioFormat *format) {
@@ -4373,7 +4420,16 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ probe engine=%p chain=%@ inserted=%d bypass=%d enabled=%d",
         engine, [chain componentsJoinedByString:@" "], ours != nil,
         ours ? ours.bypass : -1, CodaEQEnabled()];
-    return CodaEQOrigStart(engine, _cmd, error);
+    BOOL ok = CodaEQOrigStart(engine, _cmd, error);
+    // Matrix config can be reset by connect/initialise; rewrite
+    // once the engine is running so the slider value is live.
+    AVAudioUnit *sp = CodaEQSpatialUnitForEngine(engine);
+    if (ok && sp) CodaEQApplyToSpatialUnit(sp);
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ probe-started engine=%p ok=%d spatialNode=%d spatialUnits=%lu pool=%lu",
+        engine, ok, sp != nil,
+        (unsigned long)CodaEQLiveSpatialUnits().count,
+        (unsigned long)CodaEQSpatialPool().count];
+    return ok;
 }
 static void CodaInstallEqualizerHooks(void) {
     static dispatch_once_t once;
@@ -4995,7 +5051,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版6";
+    self.title = @"CodaTweak v2.8 测试版7";
     return self;
 }
 
