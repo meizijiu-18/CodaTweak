@@ -3965,6 +3965,26 @@ static void CodaEQRefillDynamicsPool(void) {
             }
         }];
 }
+// test4: the dynamics threshold TRACKS the user preamp. In
+// test3 the threshold sat fixed at -18 dB, so dragging the
+// preamp up pushed more signal over the threshold and the
+// compressor handed the extra gain straight back as gain
+// reduction -- the preamp felt weaker than test2 (which had
+// no dynamics unit). Offsetting the threshold by the preamp
+// keeps the compressor operating point (and therefore the
+// amount of levelling / 贴耳感) constant while the preamp
+// translates loudness 1:1 again, exactly like test2. HeadRoom
+// eased 5 -> 3 dB so band boosts are also squeezed less;
+// makeup stays +2 dB for the close feel. Trade-off: at high
+// preamp the threshold rises with it, so the compressor does
+// not double as a safety limiter for preamp boosts -- the
+// anti-clip comp on the EQ globalGain still covers band
+// boosts, and preamp itself is the user's explicit staging.
+static float CodaEQDynamicsThreshold(void) {
+    return MAX(-30.0f, MIN(-6.0f, -18.0f + CodaEQPreamp()));
+}
+static float CodaEQDynamicsHeadRoom(void) { return 3.0f; }
+static float CodaEQDynamicsMakeup(void) { return 2.0f; }
 static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
     // test3 贴耳感: gentle bus compression AFTER the EQ. Preamp
     // alone is gain staging and sounds like plain volume; the
@@ -3986,13 +4006,13 @@ static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
         setParam = (CodaAUSetParamFn)dlsym(RTLD_DEFAULT, "AudioUnitSetParameter");
     });
     if (au && setParam) {
-        setParam(au, 0, kAudioUnitScope_Global, 0, -18.0f, 0);
-        setParam(au, 1, kAudioUnitScope_Global, 0, 5.0f, 0);
+        setParam(au, 0, kAudioUnitScope_Global, 0, CodaEQDynamicsThreshold(), 0);
+        setParam(au, 1, kAudioUnitScope_Global, 0, CodaEQDynamicsHeadRoom(), 0);
         setParam(au, 2, kAudioUnitScope_Global, 0, 1.0f, 0);
         setParam(au, 3, kAudioUnitScope_Global, 0, -40.0f, 0);
         setParam(au, 4, kAudioUnitScope_Global, 0, 0.01f, 0);
         setParam(au, 5, kAudioUnitScope_Global, 0, 0.2f, 0);
-        setParam(au, 6, kAudioUnitScope_Global, 0, 2.0f, 0);
+        setParam(au, 6, kAudioUnitScope_Global, 0, CodaEQDynamicsMakeup(), 0);
     }
     unit.bypass = !CodaEQEnabled();
 }
@@ -4056,10 +4076,12 @@ static void CodaEQApplyAll(NSString *reason) {
     AVAudioUnitEQ *first = units.firstObject;
     if (first) for (AVAudioUnitEQFilterParameters *b in first.bands)
         [readback addObject:[NSString stringWithFormat:@"%.1f", b.gain]];
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu dyn=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f bypass=%d readback=%@ gains=%@",
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu dyn=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f dynThr=%.1f dynHeadRoom=%.1f dynMakeup=%.1f bypass=%d readback=%@ gains=%@",
         reason, (unsigned long)units.count,
         (unsigned long)CodaEQLiveDynamicsUnits().count, CodaEQEnabled(),
-        CodaEQPreamp(), comp, -comp, first ? first.bypass : -1,
+        CodaEQPreamp(), comp, -comp,
+        CodaEQDynamicsThreshold(), CodaEQDynamicsHeadRoom(),
+        CodaEQDynamicsMakeup(), first ? first.bypass : -1,
         [readback componentsJoinedByString:@","],
         [g componentsJoinedByString:@","]];
 }
@@ -4726,7 +4748,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版3";
+    self.title = @"CodaTweak v2.8 测试版4";
     return self;
 }
 
