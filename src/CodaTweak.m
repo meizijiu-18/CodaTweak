@@ -2774,6 +2774,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)drawnUpdateAppearance;
 - (void)updateSharedBarAppearance;
 - (void)drawnRefreshTabSelection;
+- (void)maintainOriginalTabAccent;
 - (void)applySafariAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
 - (void)applyDrawnAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
 - (void)appearanceResumeBurst;
@@ -3748,7 +3749,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版8";
+    self.title = @"CodaTweak v2.7 测试版9";
     return self;
 }
 
@@ -4981,6 +4982,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // original: stock bar, tab bar always visible.
         [self teardownDrawnStyleWithReason:@"style-original"];
         [self restoreStockBar];
+        [self maintainOriginalTabAccent];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
     }
 }
@@ -6045,6 +6047,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // when the custom background goes away (switch off /
     // landscape / no image), not on the next heartbeat.
     if (self.drawnHost) [self drawnRefreshTabSelection];
+    [self maintainOriginalTabAccent];
 }
 
 
@@ -6390,6 +6393,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // left dark/light by the old luminance sample flips back
     // to Coda's setting at once instead of on the next heartbeat.
     [self updateSharedBarAppearance];
+    [self maintainOriginalTabAccent];
 }
 
 
@@ -7804,6 +7808,62 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 #pragma mark - Stock bar restore (original / scrollCollapse)
 
+/// v2.7 test9 (user video 2026-12-28): original style +
+/// custom background, the native selected tab mostly read
+/// grey/white and red popped back after settings exit.
+/// test7/test8 never touched this path (drawn bar only);
+/// the wash-out is the native glass/vibrancy adapting over
+/// the image background. Original style must stay stock:
+/// selected red, stable, custom bg on or off. Pin the
+/// native tab bar tint + appearance selected colours to
+/// Coda red in original style portrait only; re-asserted
+/// on style apply, custom-bg apply/restore, page appear
+/// and heartbeat. Scroll-collapse grey rule and Safari
+/// accent are separate paths, untouched here.
+- (void)maintainOriginalTabAccent {
+    if (![NSThread isMainThread]) return;
+    if (!self.enabled || !self.tabBarController) return;
+    if (![self isPortraitInterface]) return;
+    if (![[self readStyle] isEqualToString:kStyleOriginal]) return;
+    UITabBar *bar = self.tabBarController.tabBar;
+    if (!bar) return;
+    UIColor *red = [UIColor colorWithRed:0.925 green:0.286
+                                    blue:0.286 alpha:1.0];
+    BOOL changed = NO;
+    if (![bar.tintColor isEqual:red]) { bar.tintColor = red; changed = YES; }
+    if (@available(iOS 15.0, *)) {
+        UITabBarAppearance *app = bar.standardAppearance
+            ? [bar.standardAppearance copy]
+            : [[UITabBarAppearance alloc] init];
+        BOOL appChanged = NO;
+        for (UITabBarItemAppearance *item in
+             @[app.stackedLayoutAppearance,
+               app.inlineLayoutAppearance,
+               app.compactInlineLayoutAppearance]) {
+            if (![item.selected.iconColor isEqual:red]) {
+                item.selected.iconColor = red; appChanged = YES;
+            }
+            NSDictionary *attrs = item.selected.titleTextAttributes;
+            if (![attrs[NSForegroundColorAttributeName] isEqual:red]) {
+                NSMutableDictionary *m = [attrs mutableCopy]
+                    ?: [NSMutableDictionary dictionary];
+                m[NSForegroundColorAttributeName] = red;
+                item.selected.titleTextAttributes = m;
+                appChanged = YES;
+            }
+        }
+        if (appChanged) {
+            bar.standardAppearance = app;
+            bar.scrollEdgeAppearance = app;
+            changed = YES;
+        }
+    }
+    if (changed)
+        [self diagLog:@"FG original-tab-accent pinned red sel=%ld customBg=%d",
+            (long)self.tabBarController.selectedIndex,
+            (int)self.customBgEnabled];
+}
+
 - (void)restoreStockBar {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
@@ -8923,6 +8983,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // in a non-Safari style being torn down.
         [strongSelf handleOrientationIfChanged]; [strongSelf removeAllPluginHostsForLandscape:@"heartbeat"];
         [strongSelf maintainSafariBar];
+        [strongSelf maintainOriginalTabAccent];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
 }
@@ -17474,6 +17535,7 @@ static BOOL CodaLensIsIntType(char t) {
     [[CodaTweakManager sharedManager] refreshBarVisibility];
     [[CodaTweakManager sharedManager] handleOrientationIfChanged];
     [[CodaTweakManager sharedManager] maintainSafariBar];
+    [[CodaTweakManager sharedManager] maintainOriginalTabAccent];
     [[CodaTweakManager sharedManager] removeLeakedPluginBarIfNeeded];
     // v2.6 test: new page may carry a fresh system base layer.
     [[CodaTweakManager sharedManager]
