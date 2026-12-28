@@ -3934,6 +3934,32 @@ static NSMutableArray<NSNumber *> *CodaEQGains(void) {
     }
     return gains;
 }
+// First-time default (owner direction test10): EQ switch
+// defaults OFF (boolForKey, saved choice preserved); the
+// first preset is 汽水 with its values loaded (flat bands,
+// preamp +7, reverb 0) so first enable applies it without
+// tapping a capsule, and the capsule shows 汽水 selected.
+// Seed ONLY when nothing was ever saved (no preset, gains,
+// preamp or reverb key): any saved choice -- including a
+// dragged slider that cleared the preset -- is preserved
+// untouched and never overwritten by the default.
+static void CodaEQSeedFirstTimeDefaults(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if ([d objectForKey:kEQPresetDefaultsKey] ||
+        [d objectForKey:kEQGainsDefaultsKey] ||
+        [d objectForKey:kEQPreampDefaultsKey] ||
+        [d objectForKey:kEQReverbDefaultsKey]) return;
+    NSUInteger idx = [CodaEQPresetNames() indexOfObject:@"汽水"];
+    if (idx == NSNotFound) return;
+    [d setObject:CodaEQPresetGains()[idx] forKey:kEQGainsDefaultsKey];
+    [d setFloat:CodaEQPresetPreamps()[idx].floatValue forKey:kEQPreampDefaultsKey];
+    [d setFloat:CodaEQPresetReverb()[idx].floatValue forKey:kEQReverbDefaultsKey];
+    [d setObject:@"汽水" forKey:kEQPresetDefaultsKey];
+    [[CodaTweakManager sharedManager] diagLog:
+        @"FG EQ first-default preset=汽水 preamp=%.1f reverb=%.0f enabled=%d",
+        CodaEQPresetPreamps()[idx].floatValue,
+        CodaEQPresetReverb()[idx].floatValue, CodaEQEnabled()];
+}
 static NSHashTable<AVAudioUnitEQ *> *CodaEQLivePreampUnits(void) {
     static NSHashTable *units;
     static dispatch_once_t once;
@@ -4272,6 +4298,7 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
 static void CodaInstallEqualizerHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        CodaEQSeedFirstTimeDefaults();
         Class cls = [AVAudioEngine class];
         Method connect = class_getInstanceMethod(cls, @selector(connect:to:format:));
         Method attach = class_getInstanceMethod(cls, @selector(attachNode:));
@@ -4591,6 +4618,7 @@ static void CodaInstallEqualizerHooks(void) {
         [bandRows addArrangedSubview:rowView];
     }
     [stack addArrangedSubview:bandCard];
+    CodaEQSeedFirstTimeDefaults();
     [self refreshUI];
 }
 - (UIColor *)valueColor:(float)v {
