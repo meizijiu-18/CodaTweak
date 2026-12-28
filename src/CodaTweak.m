@@ -2697,14 +2697,23 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, weak) CAShapeLayer *drawnTabHighlightEdgeDark;
 @property (nonatomic, weak) CAShapeLayer *drawnTabHighlightEdgeLight;
 @property (nonatomic, assign) BOOL drawnTabIconsLifted;
-// v2.4 privatelens test: private _UILiquidLensView probe +
-// lift-only lens for the scroll-collapse expanded tab bar.
-// Rest state, Safari/original styles, landscape, widget,
-// lyrics and autoplay are untouched; any probe/signature
-// failure falls back to the v2.3 hand-drawn pill above.
+// v2.4 privatelens: private _UILiquidLensView probe +
+// lift lens for the scroll-collapse expanded tab bar.
+// v2.7 test10 (owner 2026-12-28): the SAME lens instance
+// also renders the at-rest selected capsule (unlifted,
+// resting background = system _UITabSelectionView fill),
+// replacing the hand-drawn thin-blur frost; press-drag
+// lifts that instance exactly as before. Safari/original
+// styles, landscape, widget, lyrics and autoplay are
+// untouched; any probe/signature failure falls back to
+// the hand-drawn frost at rest + hand-drawn pill on drag.
 @property (nonatomic, assign) BOOL drawnLensProbed;
 @property (nonatomic, assign) BOOL drawnLensAvailable;
 @property (nonatomic, assign) BOOL drawnLensActive;
+@property (nonatomic, assign) BOOL drawnLensRestOn;
+@property (nonatomic, assign) BOOL drawnLensRestDetermined;
+@property (nonatomic, assign) BOOL drawnLensLiftedState;
+@property (nonatomic, copy) NSString *drawnLensRestingKind;
 @property (nonatomic, copy) NSString *drawnLensProbeSummary;
 @property (nonatomic, strong) UIView *drawnLensView;
 @property (nonatomic, strong) UIView *drawnLensContent;
@@ -2757,6 +2766,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // v2.4 privatelens (defined with the drawn tab drag code).
 - (void)drawnLensProbeIfNeeded;
 - (void)drawnLensCleanupWithReason:(NSString *)reason;
+- (BOOL)drawnLensApplyRestMaterialWithSource:(NSString *)source;
 - (void)restoreHiddenBottomViews;
 - (void)drawnForegroundReturn;
 - (void)refreshNowPlaying;
@@ -3749,7 +3759,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版9";
+    self.title = @"CodaTweak v2.7 测试版10";
     return self;
 }
 
@@ -14466,7 +14476,11 @@ static void collectAccessibleElementsInView(UIView *view,
     // v2.4 privatelens: probe once when the scroll-collapse
     // host is built; summary is re-logged at every lift so
     // turning the diagnostic log on later still captures it.
+    // v2.7 test10: install the rest lens into the highlight
+    // now (frame still zero; autoresizing follows every
+    // layout/morph/slide frame write the highlight gets).
     [self drawnLensProbeIfNeeded];
+    [self drawnLensApplyRestMaterialWithSource:@"build"];
 
     // Collapsed capsule (left) + compact pill (right).
     UIVisualEffectView *capsule = [self drawnGlassWithCornerRadius:24.0];
@@ -14638,7 +14652,7 @@ static void collectAccessibleElementsInView(UIView *view,
         self.drawnTabGlass.effect = CodaFreshGlassEffect();
         self.drawnCapsule.effect = CodaFreshGlassEffect();
         self.drawnPill.effect = CodaFreshGlassEffect();
-        if (!self.drawnTabDragLifted)
+        if (!self.drawnTabDragLifted && !self.drawnLensRestOn)
             self.drawnTabHighlightFrost.effect =
                 CodaHighlightGlassEffect(dark);
     }
@@ -14646,7 +14660,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.drawnTabGlass.layer.borderColor = border;
     self.drawnCapsule.layer.borderColor = border;
     self.drawnPill.layer.borderColor = border;
-    if (!self.drawnTabDragLifted)
+    if (!self.drawnTabDragLifted && !self.drawnLensRestOn)
         self.drawnTabHighlight.layer.borderColor =
             CodaHighlightRestBorderColor(dark).CGColor;
     // Selected highlight frosted glass: dark-tinted glass over
@@ -14671,16 +14685,17 @@ static void collectAccessibleElementsInView(UIView *view,
             "src=appearance",
             dark ? @"black0.03" : @"white0.04", (int)dark];
     } else {
-        self.drawnTabHighlight.effect = nil;
-        self.drawnTabHighlightFrost.hidden = NO;
-        self.drawnTabHighlightFrost.alpha =
-            kCodaHighlightRestFrostAlpha;
-        self.drawnTabHighlight.contentView.backgroundColor =
-            CodaHighlightWashColor(dark);
+        // v2.7 test10: rest material is the private lens
+        // (unlifted) when available, hand frost otherwise.
+        // The selection-view resting fill follows the host
+        // appearance override, so a flip needs no rebuild.
+        BOOL lensRest =
+            [self drawnLensApplyRestMaterialWithSource:
+                @"appearance"];
         [self diagLog:@"FG DRAWN highlight rest "
-            "style=thin-blur-055 wash=%@ dark=%d "
-            "src=appearance",
-            dark ? @"white0.01" : @"black0.01", (int)dark];
+            "style=%@ dark=%d src=appearance",
+            lensRest ? @"lens-rest" : @"thin-blur-055",
+            (int)dark];
     }
     [self drawnRefreshTabSelection];
     if (changed)
@@ -15789,6 +15804,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [self drawnLayoutElements];
     [self drawnUpdateAppearance];
     [self drawnRefreshTabSelection];
+    // v2.7 test10: teardown detaches the rest lens with the
+    // host; re-entry (or a geometry change) re-installs it.
+    // Idempotent, transition-only log, no-op while lifted.
+    [self drawnLensApplyRestMaterialWithSource:@"apply"];
     // Hide native tab bar + accessory (Safari machinery) and
     // keep it hidden on heartbeat + display-link drift checks.
     [self maintainSafariBar];
@@ -16335,10 +16354,22 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 // existing AND the runtime type encoding matching the
 // expected argument types, wrapped in @try/@catch. Any
 // mismatch/exception disables the lens for the process
-// and the v2.3 hand-drawn pill runs exactly as before.
-// Rest state never shows the lens (frost highlight is
-// untouched); quick taps never lift (existing 0.15s hold /
-// pan-began triggers only), so they cannot flash liquid.
+// and the hand-drawn frost/pill run exactly as before.
+// v2.7 test10: one lens instance serves both states. At
+// rest it sits unlifted inside the highlight (behind the
+// buttons, frame = highlight bounds, autoresizing), so
+// layout, tab-switch slide and collapse/expand morph move
+// it with zero extra geometry code; its resting
+// background is the system _UITabSelectionView fill (the
+// native tab bar's own rest material = 微毛玻璃， not
+// liquid). Press-drag reparents that same instance to
+// the host and lifts it (existing path); settle un-lifts
+// it travelling home and finish reparents it back into
+// the highlight in the same frame the highlight returns
+// behind the buttons — one pill at every instant, no
+// crossfade, no double layer. Quick taps never lift
+// (existing 0.15s hold / pan-began triggers only), so
+// they cannot flash liquid; the rest lens just slides.
 
 static BOOL CodaLensArgType(Method method, unsigned index,
                             char *outType) {
@@ -16515,9 +16546,41 @@ static BOOL CodaLensIsIntType(char t) {
     if (!self.drawnLensAvailable) return NO;
     @try {
         Class cls = NSClassFromString(@"_UILiquidLensView");
-        UIView *resting = [[UIView alloc]
-            initWithFrame:CGRectZero];
-        resting.backgroundColor = [UIColor clearColor];
+        // v2.7 test10 resting fill: _UITabSelectionView is
+        // the backdrop UITabBar itself puts inside the lens
+        // at rest (public-reference config, jyuuroku16/
+        // LiquidLensDemo MIT — behaviour reference only).
+        // Trait-adaptive, so light/dark flips need no swap.
+        // Missing/throwing selection view must NOT kill the
+        // drag lens: fall back to a dynamic translucent
+        // fill (light black0.08 / dark white0.14).
+        UIView *resting = nil;
+        @try {
+            Class selCls =
+                NSClassFromString(@"_UITabSelectionView");
+            if (selCls &&
+                [selCls isSubclassOfClass:[UIView class]]) {
+                resting = [[selCls alloc]
+                    initWithFrame:CGRectZero];
+                if (resting)
+                    self.drawnLensRestingKind = @"selection";
+            }
+        } @catch (NSException *e) {
+            resting = nil;
+        }
+        if (!resting) {
+            resting = [[UIView alloc]
+                initWithFrame:CGRectZero];
+            resting.backgroundColor = [UIColor
+                colorWithDynamicProvider:
+                ^UIColor *(UITraitCollection *traits) {
+                return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                    ? [UIColor colorWithWhite:1.0 alpha:0.14]
+                    : [UIColor colorWithWhite:0.0 alpha:0.08];
+            }];
+            self.drawnLensRestingKind = @"fill";
+        }
         resting.userInteractionEnabled = NO;
         SEL initSel = NSSelectorFromString(
             @"initWithRestingBackground:");
@@ -16668,6 +16731,10 @@ static BOOL CodaLensIsIntType(char t) {
 - (void)drawnLensSetLifted:(BOOL)lifted animated:(BOOL)animated
                     source:(NSString *)source {
     if (!self.drawnLensView) return;
+    // v2.7 test10: rest install re-asserts unlifted on
+    // every entry; only real transitions call/log.
+    if (self.drawnLensLiftedState == lifted) return;
+    self.drawnLensLiftedState = lifted;
     @try {
         SEL sel = NSSelectorFromString(
             @"setLifted:animated:alongsideAnimations:completion:");
@@ -16692,9 +16759,99 @@ static BOOL CodaLensIsIntType(char t) {
         [self diagLog:@"FG LENS setLifted exception %@ %@ "
             "verdict=fallback-handdrawn", e.name, e.reason];
         self.drawnLensAvailable = NO;
+        self.drawnLensLiftedState = NO;
         [self drawnLensCleanupWithReason:@"exception"];
         self.drawnTabHighlight.hidden = NO;
     }
+}
+
+/// v2.7 test10: apply the at-rest selected-capsule
+/// material. Lens available: the lens sits unlifted
+/// inside the highlight (frost hidden, no wash, no
+/// outline — the selection fill is the whole pill, like
+/// native). Lens unavailable: hand frost exactly as
+/// before (thin blur alpha 0.55 + whisper wash + soft
+/// 0.5 border). Returns YES when the lens is the rest
+/// material. Idempotent; logs only on/off transitions
+/// and the first fallback determination. Never touches
+/// anything while press-drag lifted (drag owns the pill).
+- (BOOL)drawnLensApplyRestMaterialWithSource:(NSString *)source {
+    if (!self.drawnTabHighlight || !self.drawnHost)
+        return self.drawnLensRestOn;
+    if (self.drawnTabDragLifted || self.drawnLensActive)
+        return self.drawnLensRestOn;
+    BOOL dark = (self.drawnAppearanceStyle ==
+                 UIUserInterfaceStyleDark);
+    BOOL wasOn = self.drawnLensRestOn;
+    if ([self drawnLensEnsureCreated]) {
+        @try {
+            UIView *lens = self.drawnLensView;
+            lens.frame = self.drawnTabHighlight.bounds;
+            lens.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            lens.alpha = 1.0;
+            lens.hidden = NO;
+            if (lens.superview !=
+                self.drawnTabHighlight.contentView) {
+                [lens removeFromSuperview];
+                [self.drawnTabHighlight.contentView
+                    insertSubview:lens atIndex:0];
+            }
+            self.drawnTabHighlight.effect = nil;
+            [self.drawnTabHighlightFrost.layer
+                removeAllAnimations];
+            self.drawnTabHighlightFrost.hidden = YES;
+            self.drawnTabHighlightFrost.alpha = 0.0;
+            self.drawnTabHighlight.contentView
+                .backgroundColor = [UIColor clearColor];
+            self.drawnTabHighlight.layer.borderWidth = 0.0;
+            [self drawnLensCallBoolSetter:
+                @"updateGlassPlacementIfNeededWithAnimated:"
+                value:NO];
+            [self drawnLensSetLifted:NO animated:NO
+                              source:source];
+            self.drawnLensRestOn = YES;
+            self.drawnLensRestDetermined = YES;
+            if (!wasOn)
+                [self diagLog:@"FG LENS rest on src=%@ "
+                    "resting=%@ style=1 liftedContentMode=1 "
+                    "warps=1 alpha=1 border=0 dark=%d",
+                    source,
+                    self.drawnLensRestingKind ?: @"-",
+                    (int)dark];
+            return YES;
+        } @catch (NSException *e) {
+            [self diagLog:@"FG LENS rest exception %@ %@ "
+                "verdict=fallback-frost", e.name, e.reason];
+            self.drawnLensAvailable = NO;
+            self.drawnLensLiftedState = NO;
+            [self.drawnLensView removeFromSuperview];
+        }
+    }
+    // Fallback: hand-drawn 微毛玻璃， byte-for-byte the
+    // pre-test10 rest material.
+    if (self.drawnLensView.superview ==
+        self.drawnTabHighlight.contentView)
+        [self.drawnLensView removeFromSuperview];
+    self.drawnLensRestOn = NO;
+    self.drawnTabHighlight.effect = nil;
+    self.drawnTabHighlightFrost.effect =
+        CodaHighlightGlassEffect(dark);
+    self.drawnTabHighlightFrost.hidden = NO;
+    self.drawnTabHighlightFrost.alpha =
+        kCodaHighlightRestFrostAlpha;
+    self.drawnTabHighlight.contentView.backgroundColor =
+        CodaHighlightWashColor(dark);
+    self.drawnTabHighlight.layer.borderWidth = 0.5;
+    self.drawnTabHighlight.layer.borderColor =
+        CodaHighlightRestBorderColor(dark).CGColor;
+    if (wasOn || !self.drawnLensRestDetermined)
+        [self diagLog:@"FG LENS rest off src=%@ "
+            "fallback=frost reason=%@",
+            source, self.drawnLensProbeSummary ?: @"-"];
+    self.drawnLensRestDetermined = YES;
+    return NO;
 }
 
 /// Try to put the private lens over the lifted pill.
@@ -16705,6 +16862,15 @@ static BOOL CodaLensIsIntType(char t) {
         source, self.drawnLensProbeSummary ?: @"-"];
     if (![self drawnLensEnsureCreated]) return NO;
     @try {
+        // v2.7 test10: same instance leaves the highlight
+        // for the host at the identical rect (highlight is
+        // already reparented to host coords by the lift),
+        // then setLifted:YES morphs rest fill -> liquid.
+        if (self.drawnLensRestOn) {
+            self.drawnLensRestOn = NO;
+            [self diagLog:@"FG LENS rest off reason=lift "
+                "src=%@", source];
+        }
         [self drawnLensLayoutCopies];
         [self.drawnLensContent removeFromSuperview];
         [self.drawnLensView removeFromSuperview];
@@ -16737,18 +16903,31 @@ static BOOL CodaLensIsIntType(char t) {
     }
 }
 
-- (void)drawnLensCleanupWithReason:(NSString *)reason {
-    if (!self.drawnLensActive && !self.drawnLensView.superview)
-        return;
+/// Remove only the drag copies (lifted content + idle
+/// hole copies) and restore the real icons. The lens
+/// itself stays alive for the rest state (test10).
+- (void)drawnLensRemoveDragCopies {
     self.drawnLensActive = NO;
     [self.drawnLensContent removeFromSuperview];
-    [self.drawnLensView removeFromSuperview];
     [self.drawnLensIdle removeFromSuperview];
     for (NSInteger i = 0; i < 3 &&
          i < (NSInteger)self.drawnTabIcons.count; i++) {
         self.drawnTabIcons[(NSUInteger)i].alpha = 1.0;
         self.drawnTabLabels[(NSUInteger)i].alpha = 1.0;
     }
+}
+
+- (void)drawnLensCleanupWithReason:(NSString *)reason {
+    if (!self.drawnLensActive && !self.drawnLensRestOn &&
+        !self.drawnLensView.superview)
+        return;
+    BOOL wasRestOn = self.drawnLensRestOn;
+    self.drawnLensRestOn = NO;
+    self.drawnLensLiftedState = NO;
+    [self drawnLensRemoveDragCopies];
+    [self.drawnLensView removeFromSuperview];
+    if (wasRestOn)
+        [self diagLog:@"FG LENS rest off reason=%@", reason];
     [self diagLog:@"FG LENS cleanup reason=%@", reason];
 }
 
@@ -17017,7 +17196,10 @@ static BOOL CodaLensIsIntType(char t) {
     if (self.drawnTabJellySettleGeneration !=
         self.drawnTabDragGeneration) return;
     [self drawnTabJellyStop];
-    [self drawnLensCleanupWithReason:@"settle-finish"];
+    // v2.7 test10: copies go, the lens itself returns
+    // into the highlight below (already unlifted since
+    // settle start, travelling home as the rest pill).
+    [self drawnLensRemoveDragCopies];
     self.drawnTabHighlight.hidden = NO;
     BOOL dark = (self.drawnAppearanceStyle ==
                  UIUserInterfaceStyleDark);
@@ -17035,23 +17217,21 @@ static BOOL CodaLensIsIntType(char t) {
     self.drawnTabHighlight.transform =
         CGAffineTransformIdentity;
     self.drawnTabHighlight.alpha = 1.0;
-    self.drawnTabHighlight.effect = nil;
-    self.drawnTabHighlightFrost.hidden = NO;
-    self.drawnTabHighlightFrost.alpha =
-        kCodaHighlightRestFrostAlpha;
-    self.drawnTabHighlight.contentView.backgroundColor =
-        CodaHighlightWashColor(dark);
-    self.drawnTabHighlight.layer.borderWidth = 0.5;
-    self.drawnTabHighlight.layer.borderColor =
-        CodaHighlightRestBorderColor(dark).CGColor;
     self.drawnTabJellyLift = 0;
     [self drawnTabHighlightUpdateEdgeLayers];
     [self drawnTabRestoreIconsIntoButtons];
-    [self diagLog:@"FG DRAWN highlight rest "
-        "style=thin-blur-055 wash=%@ dark=%d src=settle",
-        dark ? @"white0.01" : @"black0.01", (int)dark];
-    self.drawnTabJellySettleIndex = -1;
+    // Rest material in the same frame the highlight lands
+    // behind the buttons: lens (normal) or frost fallback.
+    // drawnTabDragLifted is still YES here; clear it first
+    // so the rest apply is not gated off as mid-drag.
     self.drawnTabDragLifted = NO;
+    BOOL lensRest =
+        [self drawnLensApplyRestMaterialWithSource:@"settle"];
+    [self diagLog:@"FG DRAWN highlight rest "
+        "style=%@ dark=%d src=settle",
+        lensRest ? @"lens-rest" : @"thin-blur-055",
+        (int)dark];
+    self.drawnTabJellySettleIndex = -1;
     self.drawnTabDragSettling = NO;
     self.drawnTabDragging = NO;
     [self drawnRefreshTabSelection];
