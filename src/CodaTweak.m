@@ -2000,7 +2000,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) UIFont *font;
 @property (nonatomic, strong) UIColor *textColor;
 @property (nonatomic, assign) CGFloat availableWidth;
-/// Edge fade width while scrolling (default 14; Safari capsule 7).
+/// Edge fade width while scrolling (default 10; Safari capsule 7).
 @property (nonatomic, assign) CGFloat edgeFadeWidth;
 
 - (instancetype)initWithFont:(UIFont *)font textColor:(UIColor *)color;
@@ -2114,7 +2114,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
         self.layer.mask = _edgeFadeMask;
     }
     CGFloat w = self.bounds.size.width;
-    CGFloat fade = MIN(self.edgeFadeWidth > 0 ? self.edgeFadeWidth : 14.0, w / 6.0);
+    CGFloat fade = MIN(self.edgeFadeWidth > 0 ? self.edgeFadeWidth : 10.0, w / 6.0);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _edgeFadeMask.frame = self.bounds;
@@ -3873,7 +3873,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版14";
+    self.title = @"CodaTweak v2.7";
     return self;
 }
 
