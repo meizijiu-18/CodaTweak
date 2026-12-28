@@ -3889,11 +3889,11 @@ static float CodaEQPreamp(void) {
 // Presets carry their own preamp (moumusic behaviour: tapping a
 // preset applies bands + preamp together, e.g. 低音增强 +4.5).
 static NSArray<NSNumber *> *CodaEQPresetPreamps(void) {
-    return @[@0, @4.5, @1.5, @6, @2, @2.5, @0, @1, @3.5];
+    return @[@0, @4.5, @1.5, @5, @2, @2.5, @0, @1, @3.5];
 }
 // test6 reverb amount, percent 0-100, 0 = off. Every preset
-// stays dry; 汽水 is flat bands + preamp +6 only (owner
-// direction test10/12: all-zero bands/reverb, preamp +6).
+// stays dry; 汽水 is flat bands + preamp +5 only (owner
+// direction test10/12: all-zero bands/reverb, preamp +5).
 static NSArray<NSNumber *> *CodaEQPresetReverb(void) {
     return @[@0, @0, @0, @0, @0, @0, @0, @0, @0];
 }
@@ -3937,7 +3937,7 @@ static NSMutableArray<NSNumber *> *CodaEQGains(void) {
 // First-time default (owner direction test10): EQ switch
 // defaults OFF (boolForKey, saved choice preserved); the
 // first preset is 汽水 with its values loaded (flat bands,
-// preamp +6, reverb 0) so first enable applies it without
+// preamp +5, reverb 0) so first enable applies it without
 // tapping a capsule, and the capsule shows 汽水 selected.
 // Seed ONLY when nothing was ever saved (no preset, gains,
 // preamp or reverb key): any saved choice -- including a
@@ -3966,7 +3966,7 @@ static void CodaEQSeedFirstTimeDefaults(void) {
 // preamp unit only when preamp != 0, 10-band EQ only when
 // any gain != 0, reverb only when reverb != 0. All-zero
 // therefore bypasses every unit and sounds exactly like
-// EQ off, and e.g. 汽水 (flat + preamp +6) runs ONLY the
+// EQ off, and e.g. 汽水 (flat + preamp +5) runs ONLY the
 // preamp unit with the EQ filters fully bypassed.
 static BOOL CodaEQGainsAllZero(void) {
     for (NSNumber *g in CodaEQGains())
