@@ -2000,6 +2000,8 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) UIFont *font;
 @property (nonatomic, strong) UIColor *textColor;
 @property (nonatomic, assign) CGFloat availableWidth;
+/// Edge fade width while scrolling (default 14; Safari capsule 7).
+@property (nonatomic, assign) CGFloat edgeFadeWidth;
 
 - (instancetype)initWithFont:(UIFont *)font textColor:(UIColor *)color;
 
@@ -2112,7 +2114,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
         self.layer.mask = _edgeFadeMask;
     }
     CGFloat w = self.bounds.size.width;
-    CGFloat fade = MIN(14.0, w / 6.0);
+    CGFloat fade = MIN(self.edgeFadeWidth > 0 ? self.edgeFadeWidth : 14.0, w / 6.0);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _edgeFadeMask.frame = self.bounds;
@@ -8782,6 +8784,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
            textColor:[UIColor labelColor]];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.text = @"未在播放";
+    title.edgeFadeWidth = 7.0; // v2.7 test14: Safari fade shorter
     self.titleMarquee = title;
 
     CodaMarqueeLabel *subtitle = [[CodaMarqueeLabel alloc]
@@ -8789,6 +8792,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
            textColor:[UIColor secondaryLabelColor]];
     subtitle.translatesAutoresizingMaskIntoConstraints = NO;
     subtitle.text = @"Coda";
+    subtitle.edgeFadeWidth = 7.0;
     self.subtitleMarquee = subtitle;
 
     UIView *texts = [[UIView alloc] init];
