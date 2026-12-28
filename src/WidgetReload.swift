@@ -23,13 +23,19 @@ import Foundation
 // macOS-only in the SDK.)
 // SideStore/AltStore: ALTAppGroups in Info.plist is the actual
 // provisioned group and wins over the provisioning profile.
-// v2.7 test: manual group choice marker (widgetGroupChoice +
-// widgetGroupChoiceStamp) in every entitled group's defaults;
-// newest marker naming an entitled group wins, else formal
-// default resolution. v2.7 test4: the newest marker being
-// "auto" (还原) also means the formal default, overriding any
-// older manual marker. Used here only to log into the same
-// bridge-log.txt the widget and bridge write.
+// v2.7 test: manual group choice marker in every entitled
+// group's defaults; newest marker naming an entitled group
+// wins, else formal default resolution. v2.7 test4: the newest
+// marker being "auto" (还原) also means the formal default,
+// overriding any older manual marker. v2.7 test5: marker keys
+// carry the host app's bundle id (widgetGroupChoice.<bundleID>)
+// so two installed Codas authorised for the same groups keep
+// separate choices; the legacy global marker is read only when
+// this app has no marker of its own yet (upgrade adoption, the
+// bridge migrates it to the per-app keys). This shim runs in
+// the host process, so Bundle.main is the host app. Used here
+// only to log into the same bridge-log.txt the widget and
+// bridge write.
 func entitledGroups()->(alt:[String],profile:[String]){
  var alt:[String]=[]
  if let raw=Bundle.main.infoDictionary?["ALTAppGroups"]{
@@ -58,20 +64,31 @@ func entitledGroups()->(alt:[String],profile:[String]){
  }
  return (alt,profile)
 }
+func newestGroupMarker(_ entitled:[String],_ choiceKey:String,_ stampKey:String)->(found:Bool,choice:String?,stamp:Double){
+ var best:String?=nil; var bestStamp=0.0; var found=false
+ for g in entitled{
+  guard let d=UserDefaults(suiteName:g) else{ continue }
+  let choice=d.string(forKey:choiceKey)
+  let stamp=d.double(forKey:stampKey)
+  if choice != nil || stamp>0{ found=true }
+  if let choice,stamp>bestStamp,(entitled.contains(choice)||choice=="auto"){
+   best=choice; bestStamp=stamp
+  }
+ }
+ return (found,best,bestStamp)
+}
 func resolvedGroupID(_ fallback:String)->(String,String){
  let (alt,profile)=entitledGroups()
  var entitled=alt
  for g in profile where !entitled.contains(g){ entitled.append(g) }
- var best:String?=nil; var bestStamp=0.0
- for g in entitled{
-  guard let d=UserDefaults(suiteName:g) else{ continue }
-  let choice=d.string(forKey:"widgetGroupChoice")
-  let stamp=d.double(forKey:"widgetGroupChoiceStamp")
-  if let choice,stamp>bestStamp,(entitled.contains(choice)||choice=="auto"){
-   best=choice=="auto" ? nil : choice; bestStamp=stamp
-  }
+ let bundleID=Bundle.main.bundleIdentifier ?? ""
+ var marker=newestGroupMarker(entitled,
+  bundleID.isEmpty ? "widgetGroupChoice" : "widgetGroupChoice.\(bundleID)",
+  bundleID.isEmpty ? "widgetGroupChoiceStamp" : "widgetGroupChoiceStamp.\(bundleID)")
+ if !marker.found && !bundleID.isEmpty{
+  marker=newestGroupMarker(entitled,"widgetGroupChoice","widgetGroupChoiceStamp")
  }
- if let best{ return (best,"manual") }
+ if let choice=marker.choice,choice != "auto"{ return (choice,"manual") }
  if let g=alt.first{ return (g,"alt") }
  if profile.contains(fallback){ return (fallback,"profile") }
  if let g=profile.first{ return (g,"profile") }

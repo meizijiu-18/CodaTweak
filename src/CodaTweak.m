@@ -2987,6 +2987,8 @@ extern NSArray<NSString *> *CWBWritableWidgetGroups(void);
 extern NSString *CWBWidgetGroupProbeDetail(void);
 extern BOOL CWBSwitchWidgetGroup(NSString *target);
 extern BOOL CWBResetWidgetGroupToDefault(void); // v2.7 test4: 还原 to automatic
+extern NSString *CWBWidgetGroupHostBundleID(void); // v2.7 test5: per-app marker
+extern NSString *CWBWidgetGroupMarkerKey(void);
 extern void CWBManualRefreshWidget(void);
 static NSString *CodaWidgetGroupID(void){ return CWBCurrentWidgetGroupID(); }
 static NSString *CodaWidgetGroupSource(void){ return CWBCurrentWidgetGroupSource(); }
@@ -3122,11 +3124,12 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     self.tableView.rowHeight=54;
     NSArray<NSString *> *groups=CWBEntitledWidgetGroups();
     NSArray<NSString *> *writable=CWBWritableWidgetGroups();
-    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group enum count=%lu groups=%@ writable=%lu writableGroups=%@ current=%@ source=%@ container=%@",
+    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group enum count=%lu groups=%@ writable=%lu writableGroups=%@ current=%@ source=%@ container=%@ bundle=%@ markerKey=%@",
         (unsigned long)groups.count,[groups componentsJoinedByString:@","],
         (unsigned long)writable.count,[writable componentsJoinedByString:@","],
         CodaWidgetGroupID(),CodaWidgetGroupSource(),
-        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
+        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil",
+        CWBWidgetGroupHostBundleID(),CWBWidgetGroupMarkerKey()];
     [[CodaTweakManager sharedManager] diagLog:@"FG widget-group probe %@",CWBWidgetGroupProbeDetail()];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 2; }
@@ -3198,9 +3201,10 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
 - (void)resetWidgetGroupTapped:(UIButton *)sender {
     NSString *from=CodaWidgetGroupID();
     BOOL ok=CWBResetWidgetGroupToDefault();
-    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group reset from=%@ ok=%d current=%@ source=%@ container=%@",
+    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group reset from=%@ ok=%d current=%@ source=%@ container=%@ bundle=%@ markerKey=%@",
         from,ok,CodaWidgetGroupID(),CodaWidgetGroupSource(),
-        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
+        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil",
+        CWBWidgetGroupHostBundleID(),CWBWidgetGroupMarkerKey()];
     self.feedbackText=ok ? @"已还原为自动选择" : @"还原失败，当前不是手动选择";
     [self.tableView reloadData];
 }
@@ -3213,9 +3217,10 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     NSString *from=CodaWidgetGroupID();
     if([target isEqualToString:from]) return;
     BOOL ok=CWBSwitchWidgetGroup(target);
-    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group switch from=%@ to=%@ ok=%d current=%@ source=%@ container=%@",
+    [[CodaTweakManager sharedManager] diagLog:@"FG widget-group switch from=%@ to=%@ ok=%d current=%@ source=%@ container=%@ bundle=%@ markerKey=%@",
         from,target,ok,CodaWidgetGroupID(),CodaWidgetGroupSource(),
-        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil"];
+        CWBWidgetGroupContainerOK(CodaWidgetGroupID())?@"ok":@"nil",
+        CWBWidgetGroupHostBundleID(),CWBWidgetGroupMarkerKey()];
     self.feedbackText=ok ? @"已切换到这个组" : @"切换失败，这个组不在授权范围内";
     [t reloadData];
 }
@@ -3742,7 +3747,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版4";
+    self.title = @"CodaTweak v2.7 测试版5";
     return self;
 }
 

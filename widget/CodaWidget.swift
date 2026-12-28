@@ -21,6 +21,18 @@ import AppIntents
 // "auto", resolution falls back to the same default as no
 // marker, overriding any older manual marker still sitting in
 // a group the main app could not enumerate.
+// v2.7 test5: marker keys carry the HOST app's bundle id
+// (widgetGroupChoice.<hostBundleID>) so two installed Codas
+// authorised for the same groups keep separate choices. The
+// host id is read from the host bundle itself: this appex lives
+// at <Host>.app/PlugIns/CodaWidget.appex, so two levels up is
+// the host bundle and its Info.plist CFBundleIdentifier is the
+// real main-app id even when the appex id was not rewritten to
+// <main>.widget (identifier misalignment). Only if that read
+// fails do we fall back to stripping a ".widget" suffix from
+// the appex's own id. The legacy global marker is read only
+// when this app has no marker of its own yet (upgrade adoption;
+// the bridge migrates it to the per-app keys on first run).
 // v2.7 test3: device evidence (2026-12-27) - after switching the
 // main app to group .2 (manual, entitled=5) the home-screen
 // widget showed no data and taps only opened the app; switching
@@ -65,22 +77,43 @@ func entitledGroups()->(alt:[String],profile:[String]){
  }
  return (alt,profile)
 }
+func hostBundleID()->String{
+ let hostURL=Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+ if let host=Bundle(url:hostURL),let bid=host.bundleIdentifier,!bid.isEmpty{ return bid }
+ let own=Bundle.main.bundleIdentifier ?? ""
+ if own.hasSuffix(".widget"){ return String(own.dropLast(".widget".count)) }
+ return own
+}
 struct GroupResolution{let id:String;let source:String;let detail:String}
 func resolveGroup(_ fallback:String)->GroupResolution{
  let (alt,profile)=entitledGroups()
  var entitled=alt
  for g in profile where !entitled.contains(g){ entitled.append(g) }
- var best:String?=nil; var bestStamp=0.0
- var markers:[String]=[]
- for g in entitled{
-  let d=UserDefaults(suiteName:g)
-  let choice=d?.string(forKey:"widgetGroupChoice")
-  let stamp=d?.double(forKey:"widgetGroupChoiceStamp") ?? 0
-  markers.append("\(g)=\(choice ?? "-")@\(stamp)")
-  if let choice,stamp>bestStamp,(entitled.contains(choice)||choice=="auto"){
-   best=choice=="auto" ? nil : choice; bestStamp=stamp
+ let bundleID=hostBundleID()
+ let choiceKey=bundleID.isEmpty ? "widgetGroupChoice" : "widgetGroupChoice.\(bundleID)"
+ let stampKey=bundleID.isEmpty ? "widgetGroupChoiceStamp" : "widgetGroupChoiceStamp.\(bundleID)"
+ func scan(_ ck:String,_ sk:String)->(found:Bool,best:String?,markers:[String]){
+  var best:String?=nil; var bestStamp=0.0; var found=false; var markers:[String]=[]
+  for g in entitled{
+   let d=UserDefaults(suiteName:g)
+   let choice=d?.string(forKey:ck)
+   let stamp=d?.double(forKey:sk) ?? 0
+   markers.append("\(g)=\(choice ?? "-")@\(stamp)")
+   if choice != nil || stamp>0{ found=true }
+   if let choice,stamp>bestStamp,(entitled.contains(choice)||choice=="auto"){
+    best=choice; bestStamp=stamp
+   }
   }
+  return (found,best,markers)
  }
+ var result=scan(choiceKey,stampKey)
+ var legacyUsed=false
+ if !result.found && !bundleID.isEmpty{
+  let legacy=scan("widgetGroupChoice","widgetGroupChoiceStamp")
+  if legacy.found{ result=legacy; legacyUsed=true }
+ }
+ let best=result.best.flatMap{ $0=="auto" ? nil : $0 }
+ let markers=result.markers
  let id:String; let source:String
  if let best{ id=best; source="manual" }
  else if let g=alt.first{ id=g; source="alt" }
@@ -88,7 +121,7 @@ func resolveGroup(_ fallback:String)->GroupResolution{
  else if let g=profile.first{ id=g; source="profile" }
  else{ id=fallback; source="fallback" }
  let container=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:id) != nil
- let detail="alt=[\(alt.joined(separator:","))] profile=[\(profile.joined(separator:","))] markers=[\(markers.joined(separator:","))] chosen=\(id) src=\(source) container=\(container)"
+ let detail="bundle=\(bundleID) appexBundle=\(Bundle.main.bundleIdentifier ?? "-") markerKey=\(choiceKey) legacyMarker=\(legacyUsed) alt=[\(alt.joined(separator:","))] profile=[\(profile.joined(separator:","))] markers=[\(markers.joined(separator:","))] chosen=\(id) src=\(source) container=\(container)"
  return GroupResolution(id:id,source:source,detail:detail)
 }
 func resolvedGroupID(_ fallback:String)->(String,String){

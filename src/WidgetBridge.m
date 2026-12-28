@@ -31,11 +31,42 @@ static NSString *const G=@"group.a4cb01159be1f588.1";
 // marker this process could not enumerate or a stale defaults
 // cache still shows one. A later manual switch overwrites it
 // the same way.
+// v2.7 test5: device evidence (2026-12-28) - changing one
+// Coda's group also changed the other Coda's group. The marker
+// was global: written into every entitled group with no app
+// identity, so a second install of the plugin authorised for
+// the same groups scanned the same marker and followed. The
+// marker keys now carry the host app's bundle id
+// (widgetGroupChoice.<bundleID> / widgetGroupChoiceStamp.
+// <bundleID>), so each installed Coda keeps its own choice;
+// switch/reset only ever write this app's keys. Migration:
+// when this app has no marker of its own yet but a legacy
+// global marker exists, its choice is adopted once (the
+// owner's manual .2 must not be lost on upgrade) and written
+// out as this app's own marker with the same stamp; after
+// that only the per-app marker is read or written, so the
+// other Coda adopting/keeping the legacy choice is unaffected
+// by this app's later switches, and vice versa.
 static NSString *cwbGroupSource=@"fallback";
 static NSArray<NSString *> *cwbAltGroups=nil;
 static NSArray<NSString *> *cwbProfileGroups=nil;
 static NSArray<NSString *> *cwbEntitledGroups=nil;
 static NSString *cwbCurrentGroup=nil;
+static NSString *cwbPendingMarkerMigrationLog=nil;
+static void blog(NSString *msg);
+static int CWBWriteGroupChoiceMarker(NSString *choice, double stamp);
+static NSString *CWBHostBundleID(void){
+ NSString *bid=[NSBundle mainBundle].bundleIdentifier;
+ return bid.length?bid:@"";
+}
+static NSString *CWBMarkerChoiceKey(void){
+ NSString *bid=CWBHostBundleID();
+ return bid.length?[NSString stringWithFormat:@"widgetGroupChoice.%@",bid]:@"widgetGroupChoice";
+}
+static NSString *CWBMarkerStampKey(void){
+ NSString *bid=CWBHostBundleID();
+ return bid.length?[NSString stringWithFormat:@"widgetGroupChoiceStamp.%@",bid]:@"widgetGroupChoiceStamp";
+}
 
 static NSArray<NSString *> *CWBGroupStrings(id raw){
  NSMutableArray<NSString *> *out=[NSMutableArray array];
@@ -93,31 +124,61 @@ static NSString *CWBDefaultGroupSource(void){
  if(cwbProfileGroups.count) return @"profile";
  return @"fallback";
 }
-// Newest marker across entitled groups: a manual group choice,
-// or nil when there is no marker or the newest marker is the
-// v2.7 test4 @"auto" reset marker. The widget runs the same
-// scan in its own process (CodaWidget.swift).
-static NSString *CWBManualGroupChoice(void){
+// Newest valid marker for one key pair across entitled groups.
+// foundAny reports whether any marker (valid or not) exists for
+// the pair, so a per-app marker naming a group this signing no
+// longer grants does not resurrect the legacy global marker.
+static BOOL CWBNewestGroupMarker(NSString *choiceKey, NSString *stampKey,
+                                 NSString **outChoice, double *outStamp){
  CWBEnumerateGroups();
- NSString *best=nil; double bestStamp=0;
+ NSString *best=nil; double bestStamp=0; BOOL foundAny=NO;
  for(NSString *g in cwbEntitledGroups){
   @try{
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:g];
-   NSString *choice=[d stringForKey:@"widgetGroupChoice"];
-   double stamp=[d doubleForKey:@"widgetGroupChoiceStamp"];
+   NSString *choice=[d stringForKey:choiceKey];
+   double stamp=[d doubleForKey:stampKey];
+   if(choice.length || stamp>0) foundAny=YES;
    if(choice.length && stamp>bestStamp &&
       ([cwbEntitledGroups containsObject:choice] || [choice isEqualToString:@"auto"])){
-    best=[choice isEqualToString:@"auto"]?nil:choice; bestStamp=stamp;
+    best=choice; bestStamp=stamp;
    }
   } @catch(id e){}
  }
- return best;
+ if(outChoice) *outChoice=best;
+ if(outStamp) *outStamp=bestStamp;
+ return foundAny;
+}
+// This app's manual group choice, or nil for automatic/default:
+// newest per-app marker wins (@"auto" = 还原 = default). Only
+// when this app has no marker of its own at all is the legacy
+// global marker adopted (once, migrated to the per-app keys
+// with its original stamp). The widget runs the same scan in
+// its own process (CodaWidget.swift), read-only there.
+static NSString *CWBManualGroupChoice(void){
+ CWBEnumerateGroups();
+ NSString *choice=nil; double stamp=0;
+ BOOL ownFound=CWBNewestGroupMarker(CWBMarkerChoiceKey(),CWBMarkerStampKey(),&choice,&stamp);
+ if(ownFound) return [choice isEqualToString:@"auto"]?nil:choice;
+ if(!CWBHostBundleID().length) return nil; // keys already legacy
+ NSString *legacy=nil; double legacyStamp=0;
+ BOOL legacyFound=CWBNewestGroupMarker(@"widgetGroupChoice",@"widgetGroupChoiceStamp",&legacy,&legacyStamp);
+ if(!legacyFound || !legacy.length) return nil;
+ int markerGroups=CWBWriteGroupChoiceMarker(legacy,legacyStamp);
+ cwbPendingMarkerMigrationLog=[NSString stringWithFormat:
+  @"group-marker migrate-legacy bundle=%@ markerKey=%@ choice=%@ stamp=%.3f markerGroups=%d",
+  CWBHostBundleID(),CWBMarkerChoiceKey(),legacy,legacyStamp,markerGroups];
+ return [legacy isEqualToString:@"auto"]?nil:legacy;
 }
 static NSString *WG(void){
  if(!cwbCurrentGroup){
   NSString *manual=CWBManualGroupChoice();
   if(manual){ cwbCurrentGroup=[manual copy]; cwbGroupSource=@"manual"; }
   else { cwbCurrentGroup=[CWBDefaultGroupID() copy]; cwbGroupSource=CWBDefaultGroupSource(); }
+  if(cwbPendingMarkerMigrationLog){
+   NSString *msg=cwbPendingMarkerMigrationLog;
+   cwbPendingMarkerMigrationLog=nil;
+   blog(msg);
+  }
  }
  return cwbCurrentGroup;
 }
@@ -127,6 +188,8 @@ static NSString *WGSource(void){ (void)WG(); return cwbGroupSource; }
 NSArray<NSString *> *CWBEntitledWidgetGroups(void){ CWBEnumerateGroups(); return cwbEntitledGroups; }
 NSString *CWBCurrentWidgetGroupID(void){ return WG(); }
 NSString *CWBCurrentWidgetGroupSource(void){ return WGSource(); }
+NSString *CWBWidgetGroupHostBundleID(void){ return CWBHostBundleID(); }
+NSString *CWBWidgetGroupMarkerKey(void){ return CWBMarkerChoiceKey(); }
 // v2.7 test2: device evidence (2026-12-27) - entitled=5 and the
 // bridge was writing group .1 fine, yet every group judged
 // unwritable. isWritableFileAtPath: (access W_OK) does not honour
@@ -175,7 +238,6 @@ NSArray<NSString *> *CWBWritableWidgetGroups(void){
  return out;
 }
 static double launchTime=0; static double lastCommand=0; static double handledStamp=0; static BOOL desiredPlaying=NO; static NSString *lastKey=nil;
-static void blog(NSString *msg);
 static void scheduleQueueRefresh(NSString *reason);
 static void scheduleLyricRefresh(NSString *reason);
 static BOOL lyricScheduleReady=NO; static NSString *lyricScheduleTitle=nil;
@@ -550,7 +612,7 @@ static void forceRefresh(NSString *reason){
 // Bypasses the foreground/background debounce: the user tapped.
 void CWBManualRefreshWidget(void){
  lastForceRefreshFg=0; lastForceRefreshBg=0;
- blog([NSString stringWithFormat:@"manual-refresh group=%@ groupSrc=%@ entitled=%lu app=%@ %@",WG(),WGSource(),(unsigned long)CWBEntitledWidgetGroups().count,appStateStr(),sharedStateStr()]);
+ blog([NSString stringWithFormat:@"manual-refresh group=%@ groupSrc=%@ entitled=%lu bundle=%@ markerKey=%@ app=%@ %@",WG(),WGSource(),(unsigned long)CWBEntitledWidgetGroups().count,CWBHostBundleID(),CWBMarkerChoiceKey(),appStateStr(),sharedStateStr()]);
  forceRefresh(@"manual-refresh");
 }
 
@@ -592,17 +654,20 @@ static void CWBMigrateWidgetGroup(NSString *from, NSString *target, NSString *lo
  }
  blog([NSString stringWithFormat:@"%@ migrate from=%@ to=%@ keys=%d files=%d srcContainer=%d dstContainer=%d",logPrefix,from,target,copiedKeys,copiedFiles,srcDir!=nil,dstDir!=nil]);
 }
-// 3) Marker into every entitled group, newest stamp wins in
-// both processes. Synchronize each so the widget sees it on
-// its next timeline load. choice is a group id for a manual
-// switch, @"auto" for the v2.7 test4 reset.
+// 3) This app's marker into every entitled group, newest stamp
+// wins in both processes. Synchronize each so the widget sees
+// it on its next timeline load. choice is a group id for a
+// manual switch, @"auto" for the v2.7 test4 reset. v2.7 test5:
+// keys carry this host app's bundle id, so another Coda
+// authorised for the same groups never reads or overwrites
+// this app's choice; the legacy global keys are never written.
 static int CWBWriteGroupChoiceMarker(NSString *choice, double stamp){
  int markerGroups=0;
  for(NSString *g in cwbEntitledGroups){
   @try{
    NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:g];
-   [d setObject:choice forKey:@"widgetGroupChoice"];
-   [d setDouble:stamp forKey:@"widgetGroupChoiceStamp"];
+   [d setObject:choice forKey:CWBMarkerChoiceKey()];
+   [d setDouble:stamp forKey:CWBMarkerStampKey()];
    [d synchronize];
    markerGroups++;
   } @catch(id e){}
@@ -631,7 +696,7 @@ BOOL CWBSwitchWidgetGroup(NSString *target){
  cwbCurrentGroup=[target copy];
  cwbGroupSource=@"manual";
  loadHandledStamp();
- blog([NSString stringWithFormat:@"group-switch done from=%@ to=%@ markerGroups=%d stamp=%.3f group=%@ groupSrc=%@",from,target,markerGroups,stamp,WG(),WGSource()]);
+ blog([NSString stringWithFormat:@"group-switch done from=%@ to=%@ markerGroups=%d stamp=%.3f group=%@ groupSrc=%@ bundle=%@ markerKey=%@",from,target,markerGroups,stamp,WG(),WGSource(),CWBHostBundleID(),CWBMarkerChoiceKey()]);
  lastForceRefreshFg=0; lastForceRefreshBg=0;
  forceRefresh(@"group-switch");
  return YES;
@@ -656,7 +721,7 @@ BOOL CWBResetWidgetGroupToDefault(void){
  NSString *fromSource=WGSource();
  NSString *target=CWBDefaultGroupID();
  NSString *targetSource=CWBDefaultGroupSource();
- blog([NSString stringWithFormat:@"group-reset triggered from=%@ source=%@ default=%@ defaultSource=%@ entitled=%lu",from,fromSource,target,targetSource,(unsigned long)cwbEntitledGroups.count]);
+ blog([NSString stringWithFormat:@"group-reset triggered from=%@ source=%@ default=%@ defaultSource=%@ entitled=%lu bundle=%@ markerKey=%@",from,fromSource,target,targetSource,(unsigned long)cwbEntitledGroups.count,CWBHostBundleID(),CWBMarkerChoiceKey()]);
  if(![fromSource isEqualToString:@"manual"]){
   blog([NSString stringWithFormat:@"group-reset REJECTED not-manual from=%@ source=%@",from,fromSource]);
   return NO;
@@ -676,7 +741,7 @@ BOOL CWBResetWidgetGroupToDefault(void){
  // holds triggered (copied over by the migration) +
  // marker-cleared + done together.
  blog([NSString stringWithFormat:@"group-reset marker-cleared choice=auto markerGroups=%d stamp=%.3f",markerGroups,stamp]);
- blog([NSString stringWithFormat:@"group-reset done from=%@ to=%@ sameGroup=%d markerGroups=%d stamp=%.3f group=%@ groupSrc=%@",from,target,sameGroup,markerGroups,stamp,WG(),WGSource()]);
+ blog([NSString stringWithFormat:@"group-reset done from=%@ to=%@ sameGroup=%d markerGroups=%d stamp=%.3f group=%@ groupSrc=%@ bundle=%@ markerKey=%@",from,target,sameGroup,markerGroups,stamp,WG(),WGSource(),CWBHostBundleID(),CWBMarkerChoiceKey()]);
  lastForceRefreshFg=0; lastForceRefreshBg=0;
  forceRefresh(@"group-reset");
  return YES;
