@@ -654,16 +654,35 @@ static void CWBMigrateWidgetGroup(NSString *from, NSString *target, NSString *lo
  int copiedKeys=0;
  for(NSString *k in keys){ id v=[src objectForKey:k]; if(v){ [dst setObject:v forKey:k]; copiedKeys++; } }
  [dst synchronize];
- // 2) Copy container files (covers, heartbeat, logs). command.txt
- // is dropped on purpose: a stale tap command must not replay
- // against the new group; handled-stamp.txt moves with the rest.
- int copiedFiles=0;
+ // 2) Copy only the container files the migrated keys/state
+ // actually reference (v2.7 test6 whitelist). Device evidence
+ // (2026-12-28): copying the whole container moved 2968 files
+ // (~10s stall) because cover-*.jpg / next-cover-*.jpg /
+ // prev-cover-*.jpg cache files accumulate per song and are
+ // never cleaned. Only the covers named by coverName /
+ // nextCoverName / prevCoverName in the source defaults are
+ // live; heartbeat.txt, handled-stamp.txt and bridge-log.txt
+ // carry liveness, command dedupe and the log across.
+ // Transient tap files (command.txt, ack.txt, result.txt,
+ // tap-state.txt, skip-state.txt) are dropped on purpose: a
+ // stale tap command/verdict must not replay against the new
+ // group. Source-group files are never deleted, so switching
+ // back finds its cache intact.
+ int copiedFiles=0; int skippedFiles=0;
  NSURL *srcDir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:from];
  NSURL *dstDir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:target];
  if(srcDir && dstDir){
+  NSMutableSet<NSString *> *wanted=[NSMutableSet setWithObjects:
+   @"heartbeat.txt",@"handled-stamp.txt",@"bridge-log.txt",nil];
+  for(NSString *coverKey in @[@"coverName",@"nextCoverName",@"prevCoverName"]){
+   NSString *cover=[src stringForKey:coverKey];
+   // Plain file name only; never let a defaults value walk
+   // out of the container.
+   if(cover.length && ![cover containsString:@"/"]) [wanted addObject:cover];
+  }
   NSArray<NSString *> *names=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:srcDir.path error:nil]?:@[];
   for(NSString *name in names){
-   if([name isEqualToString:@"command.txt"]) continue;
+   if(![wanted containsObject:name]){ skippedFiles++; continue; }
    NSURL *s=[srcDir URLByAppendingPathComponent:name];
    NSURL *d=[dstDir URLByAppendingPathComponent:name];
    BOOL isDir=NO;
@@ -672,7 +691,7 @@ static void CWBMigrateWidgetGroup(NSString *from, NSString *target, NSString *lo
    if([[NSFileManager defaultManager] copyItemAtURL:s toURL:d error:nil]) copiedFiles++;
   }
  }
- blog([NSString stringWithFormat:@"%@ migrate from=%@ to=%@ keys=%d files=%d srcContainer=%d dstContainer=%d",logPrefix,from,target,copiedKeys,copiedFiles,srcDir!=nil,dstDir!=nil]);
+ blog([NSString stringWithFormat:@"%@ migrate from=%@ to=%@ keys=%d files=%d skipped=%d srcContainer=%d dstContainer=%d",logPrefix,from,target,copiedKeys,copiedFiles,skippedFiles,srcDir!=nil,dstDir!=nil]);
 }
 // 3) This app's marker into every entitled group, newest stamp
 // wins in both processes. Synchronize each so the widget sees
@@ -1015,6 +1034,34 @@ static void *qPlayerService(void){
  if((p&0xF)||p<0x100000000ULL||!expected||(*(void**)p!=expected&&*(void**)(p+8)!=expected)) return NULL;
  return raw;
 }
+// v2.7 test6 (log only): actual field-name list for a metadata
+// descriptor whose numFields/fdNum disagrees with expectation
+// (LyricLine reports 9 fields vs the 8 expected - pre-existing,
+// not fixed here), so the next build can adapt from the log
+// instead of guessing. Guarded like the validation below:
+// bounded count/record size, name pointers must land in
+// __TEXT and read as short printable ASCII, else "?".
+static NSString *qActualFieldNames(const unsigned char *desc,uint32_t numFields){
+ if(!desc||numFields==0||numFields>32) return @"?";
+ int32_t fieldsRel=*(const int32_t*)(desc+16);
+ const unsigned char *fd=desc+16+fieldsRel;
+ if(((uintptr_t)fd&3)||(uintptr_t)fd<0x100000000ULL) return @"?";
+ uint16_t fdKind=*(const uint16_t*)(fd+8);
+ uint16_t recSize=*(const uint16_t*)(fd+10);
+ uint32_t fdNum=*(const uint32_t*)(fd+12);
+ if(fdKind!=0||recSize<12||recSize>64||fdNum==0||fdNum>32) return @"?";
+ uint32_t n=numFields<fdNum?numFields:fdNum;
+ NSMutableString *out=[NSMutableString string];
+ for(uint32_t i=0;i<n;i++){
+  const unsigned char *rec=fd+16+i*recSize;
+  int32_t fnRel=*(const int32_t*)(rec+8);
+  const char *fn=(const char*)(rec+8+fnRel);
+  BOOL sane=inSeg((uintptr_t)fn,"__TEXT");
+  if(sane){ sane=NO; for(int j=0;j<64;j++){ unsigned char c=(unsigned char)fn[j]; if(c==0){ sane=j>0; break; } if(c<0x20||c>0x7e) break; } }
+  [out appendFormat:@"%s%s",i?",":"",sane?fn:"?"];
+ }
+ return out;
+}
 static BOOL qValidateMeta(uintptr_t accessor,const char *expectName,const char *const *expectFields,uint32_t expectCount,
                           uint32_t *offsetsOut,uint64_t *sizeOut,uint64_t *strideOut){
  // Struct metadata: [kind=0x200][descriptor][field offsets uint32...].
@@ -1032,14 +1079,14 @@ static BOOL qValidateMeta(uintptr_t accessor,const char *expectName,const char *
  uint32_t numFields=*(const uint32_t*)(desc+20);
  uint32_t fovOff=*(const uint32_t*)(desc+24);
  if(strcmp(name,expectName)!=0||numFields!=expectCount||fovOff<1||fovOff>16){
-  blog([NSString stringWithFormat:@"queue-meta %s fail name=%s numFields=%u fovOff=%u",expectName,name,numFields,fovOff]); return NO; }
+  blog([NSString stringWithFormat:@"queue-meta %s fail name=%s numFields=%u expectFields=%u fovOff=%u fields=[%@]",expectName,name,numFields,expectCount,fovOff,qActualFieldNames(desc,numFields)]); return NO; }
  int32_t fieldsRel=*(const int32_t*)(desc+16);
  const unsigned char *fd=desc+16+fieldsRel;
  uint16_t fdKind=*(const uint16_t*)(fd+8);
  uint16_t recSize=*(const uint16_t*)(fd+10);
  uint32_t fdNum=*(const uint32_t*)(fd+12);
  if(fdKind!=0||recSize<12||recSize>64||fdNum!=expectCount){
-  blog([NSString stringWithFormat:@"queue-meta %s fail fdKind=%u recSize=%u fdNum=%u",expectName,fdKind,recSize,fdNum]); return NO; }
+  blog([NSString stringWithFormat:@"queue-meta %s fail fdKind=%u recSize=%u fdNum=%u expectFields=%u fields=[%@]",expectName,fdKind,recSize,fdNum,expectCount,qActualFieldNames(desc,numFields)]); return NO; }
  for(uint32_t i=0;i<expectCount;i++){
   const unsigned char *rec=fd+16+i*recSize;
   int32_t fnRel=*(const int32_t*)(rec+8);
