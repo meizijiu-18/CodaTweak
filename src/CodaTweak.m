@@ -2773,6 +2773,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)safariUpdateAppearance;
 - (void)drawnUpdateAppearance;
 - (void)updateSharedBarAppearance;
+- (void)drawnRefreshTabSelection;
 - (void)applySafariAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
 - (void)applyDrawnAppearanceStyle:(UIUserInterfaceStyle)style detail:(NSString *)detail;
 - (void)appearanceResumeBurst;
@@ -3747,7 +3748,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版6";
+    self.title = @"CodaTweak v2.7 测试版7";
     return self;
 }
 
@@ -6040,6 +6041,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self diagLog:@"FG custom-bg restore reason=%@ restored=%lu",
             reason ?: @"-", (unsigned long)restored];
     }
+    // v2.7 test7: red selected accent returns immediately
+    // when the custom background goes away (switch off /
+    // landscape / no image), not on the next heartbeat.
+    if (self.drawnHost) [self drawnRefreshTabSelection];
 }
 
 
@@ -14630,11 +14635,36 @@ static void collectAccessibleElementsInView(UIView *view,
 /// drawnTabIconAtIndex (template rendering) so a late-appearing
 /// native item image replaces the fallback without losing the
 /// tint.
+/// v2.7 test7 (user video 2026-12-28): with the custom
+/// background on, the selected tab mostly lost its red
+/// (which she likes — more immersive) but red popped back
+/// inconsistently after settings exit / scroll / expand.
+/// Make the no-red state deliberate and stable: while the
+/// custom background is actually applied (enabled + image
+/// + portrait, the clear-base flag), selected uses the
+/// same foreground as unselected in expanded, collapsed
+/// capsule and press-drag lens copies. Custom bg off /
+/// no image / landscape: stock Coda red, unchanged.
+/// Safari and original styles never read this.
+- (BOOL)drawnCustomBgSuppressesAccent {
+    return self.customBgEnabled && CodaCustomBgClearSystemBase &&
+        [self isPortraitInterface];
+}
+
 - (void)drawnRefreshTabSelection {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || !self.drawnHost) return;
     NSInteger selected = tabs.selectedIndex;
-    UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
+    BOOL suppressAccent = [self drawnCustomBgSuppressesAccent];
+    static int lastSuppressAccent = -1;
+    if (lastSuppressAccent != (int)suppressAccent) {
+        lastSuppressAccent = (int)suppressAccent;
+        [self diagLog:@"FG DRAWN selected-accent customBg=%@ "
+            "accent=%@ sel=%ld",
+            suppressAccent ? @"on" : @"off",
+            suppressAccent ? @"none" : @"red", (long)selected];
+    }
+    UIColor *redAccent = [UIColor colorWithRed:0.925 green:0.286
                                        blue:0.286 alpha:1.0];
     // Unselected follows native: label colour — black/dark in
     // light mode, white in dark mode (comparison screenshots
@@ -14645,6 +14675,7 @@ static void collectAccessibleElementsInView(UIView *view,
         UIUserInterfaceStyleUnspecified ? self.sharedAppearanceStyle
         : self.drawnAppearanceStyle) == UIUserInterfaceStyleDark
         ? [UIColor whiteColor] : [UIColor blackColor];
+    UIColor *accent = suppressAccent ? grey : redAccent;
     for (NSInteger i = 0; i < (NSInteger)self.drawnTabButtons.count; i++) {
         // v1.31: while press-dragging, the drag owns the live
         // red tint (nearest tab under the pill).
@@ -14664,6 +14695,19 @@ static void collectAccessibleElementsInView(UIView *view,
         }
         icon.tintColor = isSelected ? accent : grey;
         self.drawnTabLabels[(NSUInteger)i].textColor = isSelected ? accent : grey;
+    }
+    // Lens copies (press-drag) must not keep a stale red
+    // after the custom background toggles.
+    for (NSInteger i = 0; i < 3; i++) {
+        BOOL isSelected = self.drawnTabDragging
+            ? (i == self.drawnTabDragNearest) : (i == selected);
+        UIColor *c = isSelected ? accent : grey;
+        if (i < (NSInteger)self.drawnLensContentIcons.count) {
+            self.drawnLensContentIcons[(NSUInteger)i].tintColor = c;
+            self.drawnLensContentLabels[(NSUInteger)i].textColor = c;
+            self.drawnLensIdleIcons[(NSUInteger)i].tintColor = c;
+            self.drawnLensIdleLabels[(NSUInteger)i].textColor = c;
+        }
     }
     if (selected >= 0 && selected < 3) {
         UIImage *icon = [self drawnTabIconAtIndex:selected source:NULL];
@@ -16029,9 +16073,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     return nearest;
 }
 - (void)drawnTabDragApplyTintForNearest:(NSInteger)nearest {
-    UIColor *accent = [UIColor colorWithRed:0.925 green:0.286
-                                       blue:0.286 alpha:1.0];
     UIColor *grey = [UIColor labelColor];
+    // Same custom-bg rule as drawnRefreshTabSelection:
+    // no red anywhere while the image background is applied.
+    UIColor *accent = [self drawnCustomBgSuppressesAccent] ? grey
+        : [UIColor colorWithRed:0.925 green:0.286
+                           blue:0.286 alpha:1.0];
     for (NSInteger i = 0; i < 3 &&
          i < (NSInteger)self.drawnTabIcons.count; i++) {
         UIColor *c = (i == nearest) ? accent : grey;
