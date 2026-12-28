@@ -4020,7 +4020,8 @@ static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
     // parameters set by ID (Threshold/HeadRoom/ExpansionRatio/
     // ExpansionThreshold/AttackTime/ReleaseTime/MasterGain).
     AudioUnit au = unit.audioUnit;
-    // AudioToolbox is not linked by the build; resolve at runtime.
+    // Resolve at runtime (AudioToolbox linked since test9 for
+    // the custom spatial AUAudioUnit subclass).
     typedef OSStatus (*CodaAUSetParamFn)(AudioUnit, AudioUnitParameterID,
         AudioUnitScope, AudioUnitElement, AudioUnitParameterValue, UInt32);
     static CodaAUSetParamFn setParam;
@@ -4039,179 +4040,257 @@ static void CodaEQApplyToDynamicsUnit(AVAudioUnitEffect *unit) {
     }
     unit.bypass = !CodaEQEnabled();
 }
-// test6: spatial widening via the system MatrixMixer unit
-// (kAudioUnitType_Mixer / 'mxmx') with an M/S matrix:
-//   L' = ((1+k)L - kR) / (1+k),  R' = ((1+k)R - kL) / (1+k)
-// k = spatial% * 0.006 (100% -> k=0.6). Normalising by (1+k)
-// keeps centre content at unity and avoids clip on wide
-// material. No public AVAudioUnit does M/S widening, and a
-// custom AUAudioUnit cannot be attached as an AVAudioNode, so
-// the matrix unit is pooled asynchronously like dynamics;
-// pool empty/unavailable = spatial skipped, EQ/reverb normal.
-static NSHashTable<AVAudioUnit *> *CodaEQLiveSpatialUnits(void) {
+// test9: spatial widening via an in-process custom AUAudioUnit
+// effect doing exact per-sample M/S widening. This REPLACES
+// the test6-test8 MatrixMixer route entirely (removed, not
+// layered): test8's device log proved the matrix write landed
+// (setSt=0, rbCross/cp01 correct at 97%, 2ch in/out) yet the
+// owner still heard no difference 1% -> 97%, so that route is
+// closed. Here the widening math runs in our own render block
+// and the log carries render-frame counts plus in/out side/mid
+// energy ratios, so the next log proves whether render ran
+// and whether the side image actually grew.
+//   s = pct * 0.005, g = 1 / (1 + s/2)
+//   diag = (1+s)*g, cross = -s*g
+//   L' = diag*L + cross*R, R' = cross*L + diag*R
+// Mid scales by g, side by (1+2s)*g; at 97% side amplitude
+// x1.59 and side/mid ratio x1.97 vs input. Centre content
+// stays near unity and wide material does not clip.
+// Owner direction: spatial 0% (or EQ disabled) does not
+// process -- unit bypassed and render pct 0 identity even if
+// called; >0 unbypasses. Pool empty/unavailable = spatial
+// skipped, EQ/dynamics/reverb normal.
+static volatile float CodaEQSpatialRenderPct = 0;
+// Render-thread stats (aggregate over live decks; benign races
+// on the doubles are fine, these only feed the diagnostic log).
+static volatile int64_t CodaEQSpatialRenderFrames = 0;
+static volatile double CodaEQSpatialInMidEnergy = 0;
+static volatile double CodaEQSpatialInSideEnergy = 0;
+static volatile double CodaEQSpatialOutMidEnergy = 0;
+static volatile double CodaEQSpatialOutSideEnergy = 0;
+
+@interface CodaEQSpatialAudioUnit : AUAudioUnit
+@end
+@implementation CodaEQSpatialAudioUnit {
+    AUAudioUnitBusArray *_inputBusArray;
+    AUAudioUnitBusArray *_outputBusArray;
+}
+- (instancetype)initWithComponentDescription:(AudioComponentDescription)componentDescription
+                                     options:(AudioComponentInstantiationOptions)options
+                                       error:(NSError **)outError {
+    self = [super initWithComponentDescription:componentDescription
+                                       options:options error:outError];
+    if (self) {
+        AVAudioFormat *format = [[AVAudioFormat alloc]
+            initStandardFormatWithSampleRate:44100 channels:2];
+        NSError *busError = nil;
+        AUAudioUnitBus *inputBus = [[AUAudioUnitBus alloc]
+            initWithFormat:format error:&busError];
+        AUAudioUnitBus *outputBus = inputBus ? [[AUAudioUnitBus alloc]
+            initWithFormat:format error:&busError] : nil;
+        if (!inputBus || !outputBus) {
+            if (outError) *outError = busError;
+            return nil;
+        }
+        _inputBusArray = [[AUAudioUnitBusArray alloc]
+            initWithAudioUnit:self busType:AUAudioUnitBusTypeInput
+                       busses:@[inputBus]];
+        _outputBusArray = [[AUAudioUnitBusArray alloc]
+            initWithAudioUnit:self busType:AUAudioUnitBusTypeOutput
+                       busses:@[outputBus]];
+        self.maximumFramesToRender = 4096;
+    }
+    return self;
+}
+- (AUAudioUnitBusArray *)inputBusses { return _inputBusArray; }
+- (AUAudioUnitBusArray *)outputBusses { return _outputBusArray; }
+- (BOOL)canProcessInPlace { return YES; }
+- (BOOL)shouldChangeToFormat:(AVAudioFormat *)format forBus:(AUAudioUnitBus *)bus {
+    // Stereo at any sample rate; anything else keeps the
+    // current format and render passes through untouched.
+    return format.channelCount == 2;
+}
+- (BOOL)allocateRenderResourcesAndReturnError:(NSError **)outError {
+    if (![super allocateRenderResourcesAndReturnError:outError]) return NO;
+    AVAudioFormat *inFormat = self.inputBusses[0].format;
+    AVAudioFormat *outFormat = self.outputBusses[0].format;
+    [[CodaTweakManager sharedManager] diagLog:
+        @"FG EQ spatial custom allocate in=%uch/%.0f out=%uch/%.0f maxFrames=%lu",
+        (unsigned)inFormat.channelCount, inFormat.sampleRate,
+        (unsigned)outFormat.channelCount, outFormat.sampleRate,
+        (unsigned long)self.maximumFramesToRender];
+    return YES;
+}
+- (void)deallocateRenderResources {
+    [super deallocateRenderResources];
+}
+- (AUInternalRenderBlock)internalRenderBlock {
+    return ^AUAudioUnitStatus(AudioUnitRenderActionFlags *actionFlags,
+                              const AudioTimeStamp *timestamp,
+                              AVAudioFrameCount frameCount,
+                              NSInteger outputBusNumber,
+                              AudioBufferList *outputData,
+                              const AURenderEvent *realtimeEventListHead,
+                              AURenderPullInputBlock pullInputBlock) {
+        AUAudioUnitStatus err = pullInputBlock(actionFlags, timestamp,
+                                               frameCount, 0, outputData);
+        if (err != noErr) return err;
+        __sync_fetch_and_add(&CodaEQSpatialRenderFrames, (int64_t)frameCount);
+        float pct = CodaEQSpatialRenderPct;
+        float sv = pct * 0.005f;
+        float g = 1.0f / (1.0f + sv * 0.5f);
+        float diag = (1.0f + sv) * g;
+        float cross = -sv * g;
+        // Deinterleaved stereo: 2 buffers x 1 channel.
+        if (outputData->mNumberBuffers == 2 &&
+            outputData->mBuffers[0].mNumberChannels == 1 &&
+            outputData->mBuffers[1].mNumberChannels == 1 &&
+            outputData->mBuffers[0].mData &&
+            outputData->mBuffers[1].mData &&
+            outputData->mBuffers[0].mDataByteSize >= frameCount * sizeof(float) &&
+            outputData->mBuffers[1].mDataByteSize >= frameCount * sizeof(float)) {
+            float *left = (float *)outputData->mBuffers[0].mData;
+            float *right = (float *)outputData->mBuffers[1].mData;
+            double inMid = 0, inSide = 0, outMid = 0, outSide = 0;
+            for (AVAudioFrameCount i = 0; i < frameCount; i++) {
+                float l = left[i], r = right[i];
+                float mid = (l + r) * 0.5f, side = (l - r) * 0.5f;
+                inMid += (double)mid * mid;
+                inSide += (double)side * side;
+                float nl = diag * l + cross * r;
+                float nr = cross * l + diag * r;
+                left[i] = nl;
+                right[i] = nr;
+                float oMid = (nl + nr) * 0.5f, oSide = (nl - nr) * 0.5f;
+                outMid += (double)oMid * oMid;
+                outSide += (double)oSide * oSide;
+            }
+            CodaEQSpatialInMidEnergy += inMid;
+            CodaEQSpatialInSideEnergy += inSide;
+            CodaEQSpatialOutMidEnergy += outMid;
+            CodaEQSpatialOutSideEnergy += outSide;
+            return noErr;
+        }
+        // Interleaved stereo: 1 buffer x 2 channels.
+        if (outputData->mNumberBuffers == 1 &&
+            outputData->mBuffers[0].mNumberChannels == 2 &&
+            outputData->mBuffers[0].mData &&
+            outputData->mBuffers[0].mDataByteSize >= frameCount * 2 * sizeof(float)) {
+            float *data = (float *)outputData->mBuffers[0].mData;
+            double inMid = 0, inSide = 0, outMid = 0, outSide = 0;
+            for (AVAudioFrameCount i = 0; i < frameCount; i++) {
+                float l = data[i * 2], r = data[i * 2 + 1];
+                float mid = (l + r) * 0.5f, side = (l - r) * 0.5f;
+                inMid += (double)mid * mid;
+                inSide += (double)side * side;
+                float nl = diag * l + cross * r;
+                float nr = cross * l + diag * r;
+                data[i * 2] = nl;
+                data[i * 2 + 1] = nr;
+                float oMid = (nl + nr) * 0.5f, oSide = (nl - nr) * 0.5f;
+                outMid += (double)oMid * oMid;
+                outSide += (double)oSide * oSide;
+            }
+            CodaEQSpatialInMidEnergy += inMid;
+            CodaEQSpatialInSideEnergy += inSide;
+            CodaEQSpatialOutMidEnergy += outMid;
+            CodaEQSpatialOutSideEnergy += outSide;
+            return noErr;
+        }
+        // Anything else: passthrough untouched, never silence.
+        return noErr;
+    };
+}
+@end
+
+static AudioComponentDescription CodaEQSpatialComponentDescription(void) {
+    AudioComponentDescription desc = {kAudioUnitType_Effect, 'fgsp', 'fgct', 0, 0};
+    return desc;
+}
+static void CodaEQRegisterSpatialUnit(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [AUAudioUnit registerSubclass:[CodaEQSpatialAudioUnit class]
+             asComponentDescription:CodaEQSpatialComponentDescription()
+                               name:@"CodaTweak Spatial" version:1];
+        [[CodaTweakManager sharedManager] diagLog:
+            @"FG EQ spatial custom registered subtype=fgsp manufacturer=fgct"];
+    });
+}
+static NSHashTable<AVAudioUnitEffect *> *CodaEQLiveSpatialUnits(void) {
     static NSHashTable *units;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ units = [NSHashTable weakObjectsHashTable]; });
     return units;
 }
-static NSMutableArray<AVAudioUnit *> *CodaEQSpatialPool(void) {
+static NSMutableArray<AVAudioUnitEffect *> *CodaEQSpatialPool(void) {
     static NSMutableArray *pool;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ pool = [NSMutableArray array]; });
     return pool;
 }
 static void CodaEQRefillSpatialPool(void) {
-    AudioComponentDescription desc = {kAudioUnitType_Mixer,
-        kAudioUnitSubType_MatrixMixer, kAudioUnitManufacturer_Apple, 0, 0};
-    [AVAudioUnit instantiateWithComponentDescription:desc options:0
+    CodaEQRegisterSpatialUnit();
+    [AVAudioUnit instantiateWithComponentDescription:CodaEQSpatialComponentDescription()
+        options:0
         completionHandler:^(AVAudioUnit *unit, NSError *error) {
-            // test7 root cause: AVAudioUnitEffect only wraps
-            // Effect/MusicEffect/Panner types. MatrixMixer is
-            // kAudioUnitType_Mixer, so it instantiates as a
-            // plain AVAudioUnit and the old isKindOfClass check
-            // rejected every unit: pool stayed empty, spatial
-            // node was never inserted, slider did nothing.
-            if (unit) {
+            if ([unit isKindOfClass:[AVAudioUnitEffect class]]) {
                 @synchronized (CodaEQSpatialPool()) {
-                    [CodaEQSpatialPool() addObject:unit];
+                    [CodaEQSpatialPool() addObject:(AVAudioUnitEffect *)unit];
                 }
-                [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial pooled class=%@ pool=%lu",
+                [[CodaTweakManager sharedManager] diagLog:
+                    @"FG EQ spatial custom pooled class=%@ pool=%lu",
                     NSStringFromClass(unit.class),
                     (unsigned long)CodaEQSpatialPool().count];
             } else {
-                [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial unavailable err=%@", error];
+                [[CodaTweakManager sharedManager] diagLog:
+                    @"FG EQ spatial custom unavailable class=%@ err=%@",
+                    unit ? NSStringFromClass(unit.class) : @"nil", error];
             }
         }];
 }
-static void CodaEQApplyToSpatialUnit(AVAudioUnit *unit) {
-    AudioUnit au = unit.audioUnit;
-    typedef OSStatus (*CodaAUSetPropFn)(AudioUnit, AudioUnitPropertyID,
-        AudioUnitScope, AudioUnitElement, const void *, UInt32);
-    typedef OSStatus (*CodaAUGetPropFn)(AudioUnit, AudioUnitPropertyID,
-        AudioUnitScope, AudioUnitElement, void *, UInt32 *);
-    typedef OSStatus (*CodaAUSetParamFn2)(AudioUnit, AudioUnitParameterID,
-        AudioUnitScope, AudioUnitElement, AudioUnitParameterValue, UInt32);
-    typedef OSStatus (*CodaAUGetParamFn)(AudioUnit, AudioUnitParameterID,
-        AudioUnitScope, AudioUnitElement, AudioUnitParameterValue *);
-    static CodaAUSetPropFn setProp;
-    static CodaAUGetPropFn getProp;
-    static CodaAUSetParamFn2 setParam;
-    static CodaAUGetParamFn getParam;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        setProp = (CodaAUSetPropFn)dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
-        getProp = (CodaAUGetPropFn)dlsym(RTLD_DEFAULT, "AudioUnitGetProperty");
-        setParam = (CodaAUSetParamFn2)dlsym(RTLD_DEFAULT, "AudioUnitSetParameter");
-        getParam = (CodaAUGetParamFn)dlsym(RTLD_DEFAULT, "AudioUnitGetParameter");
-    });
-    // Plain AVAudioUnit has no bypass property: disabled / 0%
-    // is an identity matrix (true passthrough).
-    float pct = CodaEQEnabled() ? CodaEQSpatial() : 0;
-    // Owner direction: at 0% do not touch the matrix at all --
-    // original passthrough. Only >0 applies widening; dragging
-    // back to 0 restores identity once, then leaves it alone.
-    static char kSpatialAppliedKey;
-    BOOL wasApplied = [objc_getAssociatedObject(unit, &kSpatialAppliedKey) boolValue];
-    if (pct <= 0 && !wasApplied) return;
-    // M/S widening: L' = ((1+s)L - sR) * g, R' likewise.
+static void CodaEQLogSpatialCustom(float pct, BOOL bypass) {
+    int64_t frames = __sync_lock_test_and_set(&CodaEQSpatialRenderFrames, 0);
+    double inMid = CodaEQSpatialInMidEnergy;
+    double inSide = CodaEQSpatialInSideEnergy;
+    double outMid = CodaEQSpatialOutMidEnergy;
+    double outSide = CodaEQSpatialOutSideEnergy;
+    CodaEQSpatialInMidEnergy = 0;
+    CodaEQSpatialInSideEnergy = 0;
+    CodaEQSpatialOutMidEnergy = 0;
+    CodaEQSpatialOutSideEnergy = 0;
     float sv = pct * 0.005f;
     float g = 1.0f / (1.0f + sv * 0.5f);
-    float diag = (1.0f + sv) * g;
-    float cross = -sv * g;
-    // test7 device log proved the bug: dims=2x8 and every
-    // MatrixLevels write failed st=-10851. The unit negotiates
-    // 2 input x 8 output channels, so the levels array must be
-    // (2+1)*(8+1)=27 Float32; test7 wrote 9 (assumed 2x2) and
-    // the write was rejected, leaving default routing. Layout:
-    // volumes[input][output], stride = outputs+1, last column =
-    // input masters, last row = output masters, corner = global.
-    UInt32 dims[2] = {2, 2};
-    if (au && getProp) {
-        UInt32 dsz = sizeof(dims);
-        getProp(au, kAudioUnitProperty_MatrixDimensions,
-            kAudioUnitScope_Global, 0, dims, &dsz);
+    [[CodaTweakManager sharedManager] diagLog:
+        @"FG EQ spatial custom pct=%.0f s=%.3f diag=%.3f cross=%.3f bypass=%d renderFrames=%lld inSideMid=%.3f sideMid=%.3f",
+        pct, sv, (1.0f + sv) * g, -sv * g, bypass,
+        (long long)frames,
+        inMid > 0 ? sqrt(inSide / inMid) : 0,
+        outMid > 0 ? sqrt(outSide / outMid) : 0];
+}
+static void CodaEQApplyToSpatialUnit(AVAudioUnitEffect *unit) {
+    float pct = CodaEQEnabled() ? CodaEQSpatial() : 0;
+    CodaEQSpatialRenderPct = pct;
+    unit.bypass = pct <= 0;
+    // Decisive line, throttled to ~1/s, with one trailing log
+    // after a drag settles so the final pct gets render stats
+    // accumulated over the following second.
+    static NSTimeInterval lastLog = 0;
+    static BOOL trailingScheduled = NO;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastLog >= 1.0) {
+        lastLog = now;
+        CodaEQLogSpatialCustom(pct, unit.bypass);
+    } else if (!trailingScheduled) {
+        trailingScheduled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            trailingScheduled = NO;
+            lastLog = [NSDate timeIntervalSinceReferenceDate];
+            float current = CodaEQSpatialRenderPct;
+            CodaEQLogSpatialCustom(current, current <= 0);
+        });
     }
-    UInt32 inCh = dims[0], outCh = dims[1];
-    if (inCh < 1 || inCh > 32) inCh = 2;
-    if (outCh < 1 || outCh > 32) outCh = 2;
-    UInt32 stride = outCh + 1;
-    Float32 *levels = calloc((inCh + 1) * stride, sizeof(Float32));
-    if (inCh >= 2 && outCh >= 2) {
-        levels[0 * stride + 0] = diag;
-        levels[0 * stride + 1] = cross;
-        levels[1 * stride + 0] = cross;
-        levels[1 * stride + 1] = diag;
-    } else if (inCh >= 1 && outCh >= 1) {
-        levels[0] = 1.0f;
-    }
-    for (UInt32 i = 0; i < inCh; i++) levels[i * stride + outCh] = 1.0f;
-    for (UInt32 j = 0; j < outCh; j++)
-        levels[inCh * stride + j] = (j < 2) ? 1.0f : 0.0f;
-    levels[inCh * stride + outCh] = 1.0f;
-    OSStatus st = -1;
-    if (au && setProp && levels) {
-        st = setProp(au, kAudioUnitProperty_MatrixLevels,
-            kAudioUnitScope_Global, 0, levels,
-            (inCh + 1) * stride * sizeof(Float32));
-        if (st != noErr)
-            [[CodaTweakManager sharedManager] diagLog:@"FG EQ spatial matrix failed st=%d dims=%ux%u", (int)st, inCh, outCh];
-    }
-    OSStatus paramSt = -1, enableSt = -1;
-    if (au && setParam) {
-        // kMatrixMixerParam_Volume=0, Enable=1. Global master
-        // element 0xFFFFFFFF; crosspoints (input<<16)|output,
-        // set Volume AND Enable per crosspoint (test7 never set
-        // crosspoint Enable).
-        setParam(au, 0, kAudioUnitScope_Global, 0xFFFFFFFF, 1.0f, 0);
-        setParam(au, 1, kAudioUnitScope_Global, 0xFFFFFFFF, 1.0f, 0);
-        for (UInt32 ch = 0; ch < MAX(inCh, outCh); ch++) {
-            if (ch < inCh) {
-                setParam(au, 0, kAudioUnitScope_Input, ch, 1.0f, 0);
-                setParam(au, 1, kAudioUnitScope_Input, ch, 1.0f, 0);
-            }
-            if (ch < outCh) {
-                setParam(au, 0, kAudioUnitScope_Output, ch, (ch < 2) ? 1.0f : 0.0f, 0);
-                setParam(au, 1, kAudioUnitScope_Output, ch, 1.0f, 0);
-            }
-        }
-        float cp[2][2] = {{diag, cross}, {cross, diag}};
-        for (UInt32 i = 0; i < 2 && i < inCh; i++)
-            for (UInt32 j = 0; j < outCh; j++) {
-                float v = (j < 2) ? cp[i][j] : 0.0f;
-                OSStatus pst = setParam(au, 0, kAudioUnitScope_Global, (i << 16) | j, v, 0);
-                if (i < 2 && j < 2) paramSt = pst;
-                OSStatus est = setParam(au, 1, kAudioUnitScope_Global, (i << 16) | j, 1.0f, 0);
-                if (i < 2 && j < 2) enableSt = est;
-            }
-    }
-    static float lastLoggedPct = -100;
-    BOOL logSpatial = (st != noErr) || fabsf(pct - lastLoggedPct) >= 5.0f;
-    if (logSpatial) lastLoggedPct = pct;
-    if (au && getProp && logSpatial) {
-        Float32 *rb = calloc((inCh + 1) * stride, sizeof(Float32));
-        UInt32 rsz = (inCh + 1) * stride * sizeof(Float32);
-        OSStatus rst = getProp(au, kAudioUnitProperty_MatrixLevels,
-            kAudioUnitScope_Global, 0, rb, &rsz);
-        AudioUnitParameterValue cp01 = 0, en01 = 0;
-        OSStatus cpSt = getParam ? getParam(au, 0, kAudioUnitScope_Global, (0 << 16) | 1, &cp01) : -1;
-        OSStatus enSt = getParam ? getParam(au, 1, kAudioUnitScope_Global, (0 << 16) | 1, &en01) : -1;
-        AVAudioFormat *inFmt = [unit inputFormatForBus:0];
-        AVAudioFormat *outFmt = [unit outputFormatForBus:0];
-        [[CodaTweakManager sharedManager] diagLog:
-            @"FG EQ spatial unit=%p class=%@ pct=%.0f s=%.3f diag=%.3f cross=%.3f setSt=%d dims=%ux%u readSt=%d rbDiag=%.3f rbCross=%.3f rbMaster=%.2f paramSt=%d enableSt=%d cp01=%.3f cpSt=%d en01=%.0f enSt=%d buses=%lu/%lu inFmt=%uch/%.0f outFmt=%uch/%.0f",
-            unit, NSStringFromClass(unit.class), pct, sv, diag, cross,
-            (int)st, inCh, outCh, (int)rst,
-            rb ? rb[0] : 0, (rb && outCh >= 2) ? rb[1] : 0,
-            rb ? rb[inCh * stride + outCh] : 0,
-            (int)paramSt, (int)enableSt, cp01, (int)cpSt, en01, (int)enSt,
-            (unsigned long)unit.numberOfInputs, (unsigned long)unit.numberOfOutputs,
-            (unsigned)inFmt.channelCount, inFmt.sampleRate,
-            (unsigned)outFmt.channelCount, outFmt.sampleRate];
-        free(rb);
-    }
-    free(levels);
-    objc_setAssociatedObject(unit, &kSpatialAppliedKey, @(pct > 0),
-        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static NSHashTable<AVAudioUnitReverb *> *CodaEQLiveReverbUnits(void) {
     static NSHashTable *units;
@@ -4268,7 +4347,7 @@ static void CodaEQApplyAll(NSString *reason) {
         CodaEQApplyToPreampUnit(unit);
     for (AVAudioUnitEffect *unit in CodaEQLiveDynamicsUnits().allObjects)
         CodaEQApplyToDynamicsUnit(unit);
-    for (AVAudioUnit *unit in CodaEQLiveSpatialUnits().allObjects)
+    for (AVAudioUnitEffect *unit in CodaEQLiveSpatialUnits().allObjects)
         CodaEQApplyToSpatialUnit(unit);
     for (AVAudioUnitReverb *unit in CodaEQLiveReverbUnits().allObjects)
         CodaEQApplyToReverbUnit(unit);
@@ -4314,7 +4393,7 @@ static AVAudioUnitEffect *CodaEQDynamicsUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQDynamicsAssocKey);
 }
 static char kCodaEQSpatialAssocKey;
-static AVAudioUnit *CodaEQSpatialUnitForEngine(AVAudioEngine *engine) {
+static AVAudioUnitEffect *CodaEQSpatialUnitForEngine(AVAudioEngine *engine) {
     return objc_getAssociatedObject(engine, &kCodaEQSpatialAssocKey);
 }
 static char kCodaEQReverbAssocKey;
@@ -4378,7 +4457,7 @@ static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
     } else {
         [[CodaTweakManager sharedManager] diagLog:@"FG EQ dynamics pool empty engine=%p", engine];
     }
-    AVAudioUnit *spatial = nil;
+    AVAudioUnitEffect *spatial = nil;
     @synchronized (CodaEQSpatialPool()) {
         spatial = CodaEQSpatialPool().firstObject;
         if (spatial) [CodaEQSpatialPool() removeObjectAtIndex:0];
@@ -4422,9 +4501,9 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
     if (spatial) [nodes addObject:spatial];
     AVAudioNode *reverb = CodaEQReverbUnitForEngine(engine);
     if (reverb) [nodes addObject:reverb];
-    // Explicit stereo format on every link: nil format let the
-    // MatrixMixer negotiate 8 output channels (test7 log
-    // dims=2x8), diluting/bypassing the 2x2 widening matrix.
+    // Explicit stereo format on every link: the custom spatial
+    // unit is stereo-only, and nil format let nodes negotiate
+    // unexpected channel counts (test7 log dims=2x8).
     AVAudioFormat *linkFormat = format;
     if (!linkFormat || linkFormat.channelCount != 2)
         linkFormat = [engine.mainMixerNode outputFormatForBus:0];
@@ -4436,7 +4515,7 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
         prev = node;
     }
     CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, linkFormat);
-    AVAudioUnit *sp = CodaEQSpatialUnitForEngine(engine);
+    AVAudioUnitEffect *sp = CodaEQSpatialUnitForEngine(engine);
     if (sp) CodaEQApplyToSpatialUnit(sp);
 }
 static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
@@ -4476,9 +4555,9 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
         engine, [chain componentsJoinedByString:@" "], ours != nil,
         ours ? ours.bypass : -1, CodaEQEnabled()];
     BOOL ok = CodaEQOrigStart(engine, _cmd, error);
-    // Matrix config can be reset by connect/initialise; rewrite
-    // once the engine is running so the slider value is live.
-    AVAudioUnit *sp = CodaEQSpatialUnitForEngine(engine);
+    // Re-apply pct/bypass once the engine is running so the
+    // slider value is live on the custom spatial unit.
+    AVAudioUnitEffect *sp = CodaEQSpatialUnitForEngine(engine);
     if (ok && sp) CodaEQApplyToSpatialUnit(sp);
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ probe-started engine=%p ok=%d spatialNode=%d spatialUnits=%lu pool=%lu",
         engine, ok, sp != nil,
@@ -5106,7 +5185,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版8";
+    self.title = @"CodaTweak v2.8 测试版9";
     return self;
 }
 
