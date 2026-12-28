@@ -3960,17 +3960,22 @@ static void CodaEQSeedFirstTimeDefaults(void) {
         CodaEQPresetPreamps()[idx].floatValue,
         CodaEQPresetReverb()[idx].floatValue, CodaEQEnabled()];
 }
-// Owner direction test11: with every setting at 0 (all ten
-// gains, preamp and reverb) the enabled chain must sound
-// exactly like EQ off -- true passthrough, every unit
-// bypassed, not 0 dB filters assumed identity. Any non-zero
-// gain/preamp/reverb un-bypasses per the enabled state.
-static BOOL CodaEQAllZero(void) {
-    if (fabsf(CodaEQPreamp()) > 0.001f) return NO;
-    if (CodaEQReverb() > 0.001f) return NO;
+// Owner principle test11: a configuration change is only
+// that change -- nothing extra is added. Each unit is
+// active only for its own non-zero setting (and EQ enabled):
+// preamp unit only when preamp != 0, 10-band EQ only when
+// any gain != 0, reverb only when reverb != 0. All-zero
+// therefore bypasses every unit and sounds exactly like
+// EQ off, and e.g. 汽水 (flat + preamp +7) runs ONLY the
+// preamp unit with the EQ filters fully bypassed.
+static BOOL CodaEQGainsAllZero(void) {
     for (NSNumber *g in CodaEQGains())
         if (fabsf(g.floatValue) > 0.001f) return NO;
     return YES;
+}
+static BOOL CodaEQAllZero(void) {
+    return CodaEQGainsAllZero() &&
+        fabsf(CodaEQPreamp()) <= 0.001f && CodaEQReverb() <= 0.001f;
 }
 static NSHashTable<AVAudioUnitEQ *> *CodaEQLivePreampUnits(void) {
     static NSHashTable *units;
@@ -3985,7 +3990,7 @@ static void CodaEQApplyToPreampUnit(AVAudioUnitEQ *unit) {
     // unit's globalGain is the staging gain.
     for (AVAudioUnitEQFilterParameters *band in unit.bands) band.bypass = YES;
     unit.globalGain = CodaEQPreamp();
-    unit.bypass = !CodaEQEnabled() || CodaEQAllZero();
+    unit.bypass = !CodaEQEnabled() || fabsf(CodaEQPreamp()) <= 0.001f;
 }
 static NSHashTable<AVAudioUnitReverb *> *CodaEQLiveReverbUnits(void) {
     static NSHashTable *units;
@@ -4007,7 +4012,6 @@ static NSHashTable<AVAudioUnitEQ *> *CodaEQLiveUnits(void) {
 }
 static void CodaEQApplyToUnit(AVAudioUnitEQ *eq) {
     NSArray<NSNumber *> *gains = CodaEQGains();
-    float maxGain = 0;
     for (NSInteger i = 0; i < 10 && i < (NSInteger)eq.bands.count; i++) {
         AVAudioUnitEQFilterParameters *band = eq.bands[i];
         // Shelf at both ends, parametric in between (graphic-EQ
@@ -4019,21 +4023,16 @@ static void CodaEQApplyToUnit(AVAudioUnitEQ *eq) {
         band.frequency = kEQFrequencies[i];
         band.bandwidth = (i <= 3 || i == 9) ? 0.8 : 1.0;
         band.gain = gains[i].floatValue;
-        band.bypass = NO;
-        if (band.gain > maxGain) maxGain = band.gain;
+        // A 0 dB band is bypassed individually too: only the
+        // configured bands process, nothing else.
+        band.bypass = fabsf(band.gain) <= 0.001f;
     }
-    // test1 muffle bug: globalGain = preamp - maxGain meant a
-    // +6 dB bass boost pulled mids/highs down 6 dB overall.
-    // Compensate only the excess above +6 dB, at half rate,
-    // capped at -3 dB: normal boosts keep mids/highs untouched,
-    // extreme boosts still get some clip headroom.
-    float comp = MIN(3.0f, MAX(0.0f, (maxGain - 6.0f) * 0.5f));
-    // Preamp is NOT here: globalGain sits after the filters, so
-    // putting the user preamp in it would be plain post volume.
-    // It lives in a dedicated gain unit before this EQ (see
-    // CodaEQEnsureUnit); globalGain only carries anti-clip comp.
-    eq.globalGain = -comp;
-    eq.bypass = !CodaEQEnabled() || CodaEQAllZero();
+    // No anti-clip compensation (owner principle test11): a
+    // boost is exactly the configured boost, nothing else is
+    // added or taken away. globalGain stays 0; the preamp
+    // lives in its own unit before this EQ.
+    eq.globalGain = 0;
+    eq.bypass = !CodaEQEnabled() || CodaEQGainsAllZero();
 }
 static void CodaEQApplyAll(NSString *reason) {
     NSArray<AVAudioUnitEQ *> *units = CodaEQLiveUnits().allObjects;
@@ -4043,9 +4042,6 @@ static void CodaEQApplyAll(NSString *reason) {
     for (AVAudioUnitReverb *unit in CodaEQLiveReverbUnits().allObjects)
         CodaEQApplyToReverbUnit(unit);
     NSArray<NSNumber *> *g = CodaEQGains();
-    float maxGain = 0;
-    for (NSNumber *n in g) maxGain = MAX(maxGain, n.floatValue);
-    float comp = MIN(3.0f, MAX(0.0f, (maxGain - 6.0f) * 0.5f));
     // Read back what actually landed in the first live unit so
     // the log proves band gains/bypass, not just intent. Drag
     // reasons apply audio every 0.5 dB step but log at most
@@ -4060,10 +4056,14 @@ static void CodaEQApplyAll(NSString *reason) {
     AVAudioUnitEQ *first = units.firstObject;
     if (first) for (AVAudioUnitEQFilterParameters *b in first.bands)
         [readback addObject:[NSString stringWithFormat:@"%.1f", b.gain]];
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d allZero=%d preampStage=%.1f comp=%.1f global=%.1f reverb=%.0f bypass=%d readback=%@ gains=%@",
+    AVAudioUnitEQ *firstPreamp = CodaEQLivePreampUnits().allObjects.firstObject;
+    AVAudioUnitReverb *firstReverb = CodaEQLiveReverbUnits().allObjects.firstObject;
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d allZero=%d preampStage=%.1f reverb=%.0f bypass=%d preampBypass=%d reverbBypass=%d readback=%@ gains=%@",
         reason, (unsigned long)units.count, CodaEQEnabled(), CodaEQAllZero(),
-        CodaEQPreamp(), comp, -comp, CodaEQReverb(),
+        CodaEQPreamp(), CodaEQReverb(),
         first ? first.bypass : -1,
+        firstPreamp ? firstPreamp.bypass : -1,
+        firstReverb ? firstReverb.bypass : -1,
         [readback componentsJoinedByString:@","],
         [g componentsJoinedByString:@","]];
 }
