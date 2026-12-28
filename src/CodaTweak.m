@@ -2011,6 +2011,12 @@ static const CGFloat kScrollRepeatGap = 40.0;
 /// Pause at the start of each scroll cycle, text at rest.
 static const NSTimeInterval kScrollStartPause = 1.8;
 
+@interface CodaMarqueeLabel ()
+- (void)startEdgeFadeCycleWithScrollDuration:(NSTimeInterval)scrollDuration
+                               cycleDuration:(NSTimeInterval)cycleDuration
+                                   beginTime:(CFTimeInterval)beginTime;
+@end
+
 @implementation CodaMarqueeLabel {
     UIView *_scrollContent;
     UILabel *_label;
@@ -2019,6 +2025,9 @@ static const NSTimeInterval kScrollStartPause = 1.8;
     BOOL _scrolling;
     CAGradientLayer *_edgeFadeMask;
     CGFloat _scrollDistance;
+    NSTimeInterval _fadeScrollDuration;
+    NSTimeInterval _fadeCycleDuration;
+    CFTimeInterval _fadeBeginTime;
 }
 
 - (instancetype)initWithFont:(UIFont *)font textColor:(UIColor *)color {
@@ -2074,11 +2083,16 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 }
 
 
-/// v2.7 test12 (owner 2026-12-28): while scrolling, fade both edges
-/// so text eases in/out instead of hard-clipping at the bounds.
-/// Only while scrolling — a short static title gets no mask and
-/// stays fully readable. Fade width capped at 1/6 of the width so
-/// narrow capsules keep a solid middle.
+/// v2.7 test12/test13 (owner 2026-12-28): while scrolling, fade
+/// the edges so text eases in/out instead of hard-clipping. During
+/// the start-of-cycle pause the LEFT edge stays solid so the first
+/// characters read fully (test13); the left fade eases in over the
+/// first moments of scrolling and back out before the loop returns
+/// to the pause. The right fade stays the whole cycle, hinting
+/// more text follows. Only while scrolling — a short static title
+/// gets no mask. Fade width capped at 1/6 of the width so narrow
+/// capsules keep a solid middle; mask overlays the original bounds,
+/// display area/length unchanged.
 - (void)updateEdgeFadeMask {
     if (!_scrolling || self.bounds.size.width <= 0) {
         if (_edgeFadeMask) { self.layer.mask = nil; _edgeFadeMask = nil; }
@@ -2090,7 +2104,10 @@ static const NSTimeInterval kScrollStartPause = 1.8;
         _edgeFadeMask.endPoint = CGPointMake(1, 0.5);
         CGColorRef clear = [UIColor clearColor].CGColor;
         CGColorRef solid = [UIColor blackColor].CGColor;
-        _edgeFadeMask.colors = @[(__bridge id)clear, (__bridge id)solid,
+        // Resting (pause) colours: left solid, right faded. The
+        // cycle-synced animation in restartScroll drives the left
+        // stop clear while actually scrolling.
+        _edgeFadeMask.colors = @[(__bridge id)solid, (__bridge id)solid,
                                  (__bridge id)solid, (__bridge id)clear];
         self.layer.mask = _edgeFadeMask;
     }
@@ -2101,6 +2118,48 @@ static const NSTimeInterval kScrollStartPause = 1.8;
     _edgeFadeMask.frame = self.bounds;
     _edgeFadeMask.locations = @[@0, @(fade / w), @(1.0 - fade / w), @1];
     [CATransaction commit];
+    // Mask created after the cycle already started (bounds were
+    // zero at restart): join the same cycle timeline.
+    if (_fadeBeginTime > 0 &&
+        ![_edgeFadeMask animationForKey:@"CodaEdgeFadeCycle"]) {
+        [self startEdgeFadeCycleWithScrollDuration:_fadeScrollDuration
+                                     cycleDuration:_fadeCycleDuration
+                                         beginTime:_fadeBeginTime];
+    }
+}
+
+/// Left-edge fade synced to the scroll cycle: solid through the
+/// start pause, easing to clear once scrolling begins, back to
+/// solid just before the loop lands on the pause again.
+- (void)startEdgeFadeCycleWithScrollDuration:(NSTimeInterval)scrollDuration
+                               cycleDuration:(NSTimeInterval)cycleDuration
+                                   beginTime:(CFTimeInterval)beginTime {
+    if (!_edgeFadeMask || cycleDuration <= 0) return;
+    [_edgeFadeMask removeAnimationForKey:@"CodaEdgeFadeCycle"];
+    NSTimeInterval ramp = MIN(0.6, scrollDuration / 3.0);
+    if (ramp <= 0) return;
+    CGColorRef clear = [UIColor clearColor].CGColor;
+    CGColorRef solid = [UIColor blackColor].CGColor;
+    NSArray *leftSolid = @[(__bridge id)solid, (__bridge id)solid,
+                           (__bridge id)solid, (__bridge id)clear];
+    NSArray *leftFaded = @[(__bridge id)clear, (__bridge id)solid,
+                           (__bridge id)solid, (__bridge id)clear];
+    CAKeyframeAnimation *fadeAnim =
+        [CAKeyframeAnimation animationWithKeyPath:@"colors"];
+    fadeAnim.values = @[leftSolid, leftSolid, leftFaded,
+                        leftFaded, leftSolid];
+    fadeAnim.keyTimes = @[@0,
+                          @(kScrollStartPause / cycleDuration),
+                          @((kScrollStartPause + ramp) / cycleDuration),
+                          @((cycleDuration - ramp) / cycleDuration),
+                          @1];
+    fadeAnim.duration = cycleDuration;
+    fadeAnim.repeatCount = HUGE_VALF;
+    fadeAnim.timingFunction =
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    fadeAnim.removedOnCompletion = NO;
+    fadeAnim.beginTime = beginTime;
+    [_edgeFadeMask addAnimation:fadeAnim forKey:@"CodaEdgeFadeCycle"];
 }
 
 - (void)layoutSubviews {
@@ -2132,6 +2191,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)restartScroll {
     _scrollGeneration++;
     _scrolling = NO;
+    _fadeBeginTime = 0;
     // A lyric line replaces the title mid-scroll; cancel the old
     // scroll animation first or it keeps dragging the label under
     // the new text.
@@ -2162,7 +2222,15 @@ static const NSTimeInterval kScrollStartPause = 1.8;
     scroll.timingFunction =
         [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
     scroll.removedOnCompletion = NO;
+    CFTimeInterval beginTime = CACurrentMediaTime();
+    scroll.beginTime = beginTime;
     [_scrollContent.layer addAnimation:scroll forKey:@"CodaContinuousScroll"];
+    _fadeScrollDuration = scrollDuration;
+    _fadeCycleDuration = cycleDuration;
+    _fadeBeginTime = beginTime;
+    [self startEdgeFadeCycleWithScrollDuration:scrollDuration
+                                 cycleDuration:cycleDuration
+                                     beginTime:beginTime];
 }
 
 - (void)didMoveToWindow {
@@ -3803,7 +3871,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版12";
+    self.title = @"CodaTweak v2.7 测试版13";
     return self;
 }
 
