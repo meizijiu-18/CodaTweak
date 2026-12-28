@@ -3879,7 +3879,7 @@ static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
         @[@5,@4,@2,@-1,@-2,@-1,@1,@3,@4,@4], // 摇滚
         @[@1,@1,@0,@0,@0,@0,@0,@0,@1,@1], // 古典
         @[@3,@3,@2,@1,@1,@2,@2,@2,@2,@1], // 爵士
-        @[@3,@3,@2,@1,@1,@2,@3,@2,@1,@0], // 汽水人声 (test13: bass merged into vocal; no reverb)
+        @[@3,@3,@2,@-1,@1,@2,@3,@2,@1,@0], // 汽水人声 (test13: bass merged into vocal, 250Hz -1; no reverb)
     ];
 }
 static float CodaEQPreamp(void) {
