@@ -3857,9 +3857,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 static NSString * const kEQEnabledDefaultsKey = @"CodaTweakEQEnabled";
 static NSString * const kEQGainsDefaultsKey = @"CodaTweakEQGains";
 static NSString * const kEQPresetDefaultsKey = @"CodaTweakEQPreset";
-static const float kEQFrequencies[10] = {32,64,125,250,500,1000,2000,4000,8000,16000};
+static NSString * const kEQPreampDefaultsKey = @"CodaTweakEQPreamp";
+static NSString * const kEQCustomGainsDefaultsKey = @"CodaTweakEQCustomGains";
+static NSString * const kEQCustomPreampDefaultsKey = @"CodaTweakEQCustomPreamp";
+static const float kEQFrequencies[10] = {31,62,125,250,500,1000,2000,4000,8000,16000};
 static NSArray<NSString *> *CodaEQPresetNames(void) {
-    return @[@"平坦",@"低音增强",@"人声",@"流行",@"摇滚",@"爵士",@"古典",@"电子"];
+    return @[@"默认",@"低音增强",@"人声",@"流行",@"摇滚",@"古典",@"爵士",@"电子"];
 }
 static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
     return @[
@@ -3868,10 +3871,26 @@ static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
         @[@-2,@-1,@0,@2,@4,@4,@3,@2,@1,@0],
         @[@-1,@2,@4,@4,@2,@0,@-1,@-1,@2,@3],
         @[@5,@4,@2,@-1,@-2,@-1,@1,@3,@4,@5],
-        @[@4,@3,@2,@2,@-1,@-1,@0,@2,@3,@4],
         @[@5,@4,@3,@2,@-1,@-1,@0,@2,@3,@4],
+        @[@4,@3,@2,@2,@-1,@-1,@0,@2,@3,@4],
         @[@6,@5,@2,@0,@-2,@2,@1,@2,@4,@5],
     ];
+}
+static float CodaEQPreamp(void) {
+    float v = [[NSUserDefaults standardUserDefaults] floatForKey:kEQPreampDefaultsKey];
+    return MAX(-12.0f, MIN(12.0f, v));
+}
+static NSArray<NSString *> *CodaEQAllPresetNames(void) {
+    NSMutableArray *names = [CodaEQPresetNames() mutableCopy];
+    if ([[NSUserDefaults standardUserDefaults] arrayForKey:kEQCustomGainsDefaultsKey])
+        [names addObject:@"自定义"];
+    return names;
+}
+static NSArray<NSArray<NSNumber *> *> *CodaEQAllPresetGains(void) {
+    NSMutableArray *all = [CodaEQPresetGains() mutableCopy];
+    NSArray *custom = [[NSUserDefaults standardUserDefaults] arrayForKey:kEQCustomGainsDefaultsKey];
+    if (custom) [all addObject:custom];
+    return all;
 }
 static BOOL CodaEQEnabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:kEQEnabledDefaultsKey];
@@ -3905,7 +3924,7 @@ static void CodaEQApplyToUnit(AVAudioUnitEQ *eq) {
     }
     // Anti-clip: compensate the largest boost so the sum cannot
     // exceed the original level (no master limiter in the chain).
-    eq.globalGain = -maxGain;
+    eq.globalGain = CodaEQPreamp() - maxGain;
     eq.bypass = !CodaEQEnabled();
 }
 static void CodaEQApplyAll(NSString *reason) {
@@ -4023,126 +4042,285 @@ static void CodaInstallEqualizerHooks(void) {
     });
 }
 
-@interface CodaEqualizerViewController : UITableViewController
+@interface CodaEQCurveView : UIView
+@property (nonatomic, strong) NSArray<NSNumber *> *gains;
+@end
+@implementation CodaEQCurveView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) { self.backgroundColor = [UIColor tertiarySystemGroupedBackgroundColor];
+        self.layer.cornerRadius = 16; self.layer.masksToBounds = YES; }
+    return self;
+}
+- (void)setGains:(NSArray<NSNumber *> *)gains { _gains = gains; [self setNeedsDisplay]; }
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGFloat pad = 16, w = rect.size.width - pad * 2, h = rect.size.height - 24;
+    [[UIColor separatorColor] setStroke];
+    CGContextSetLineWidth(ctx, 0.5);
+    for (NSInteger i = 0; i < 5; i++) {
+        CGFloat y = 12 + h * i / 4.0;
+        CGContextMoveToPoint(ctx, pad, y); CGContextAddLineToPoint(ctx, pad + w, y); CGContextStrokePath(ctx);
+    }
+    if (self.gains.count < 10) return;
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    for (NSInteger i = 0; i < 10; i++) {
+        CGFloat x = pad + w * i / 9.0;
+        CGFloat y = 12 + h * (0.5 - self.gains[i].floatValue / 24.0);
+        if (i == 0) [path moveToPoint:CGPointMake(x, y)];
+        else {
+            CGFloat px = pad + w * (i - 1) / 9.0;
+            CGFloat py = 12 + h * (0.5 - self.gains[i - 1].floatValue / 24.0);
+            [path addCurveToPoint:CGPointMake(x, y)
+                    controlPoint1:CGPointMake((px + x) / 2, py)
+                    controlPoint2:CGPointMake((px + x) / 2, y)];
+        }
+    }
+    [[UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1] setStroke];
+    path.lineWidth = 2.5; path.lineCapStyle = kCGLineCapRound;
+    [path stroke];
+}
+@end
+
+@interface CodaEqualizerViewController : UIViewController
+@property (nonatomic, strong) CodaEQCurveView *curveView;
+@property (nonatomic, strong) NSMutableArray<UISlider *> *bandSliders;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *bandValues;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *presetButtons;
+@property (nonatomic, strong) UISlider *preampSlider;
+@property (nonatomic, strong) UILabel *preampValue;
+@property (nonatomic, strong) UISwitch *enableSwitch;
 @end
 @implementation CodaEqualizerViewController
-- (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
-    if (!self) return nil;
-    self.title = @"均衡器";
-    return self;
+- (UIColor *)accent { return [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1]; }
+- (UILabel *)label:(NSString *)text size:(CGFloat)size weight:(UIFontWeight)w color:(UIColor *)c {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text; l.font = [UIFont systemFontOfSize:size weight:w]; l.textColor = c;
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    return l;
+}
+- (UIView *)card {
+    UIView *v = [[UIView alloc] init];
+    v.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    v.layer.cornerRadius = 24; v.layer.masksToBounds = YES;
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    return v;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.title = @"均衡器";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.tableView.rowHeight = 54;
-    self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 20);
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 4; }
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
-    if (s == 0) return 1;
-    if (s == 1) return (NSInteger)CodaEQPresetNames().count;
-    if (s == 2) return 10;
-    return 1;
-}
-- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
-    if (s == 1) return @"预设";
-    if (s == 2) return @"频段增益（dB）";
-    return nil;
-}
-- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s {
-    if (s == 2) return @"为防破音，总增益会按最大提升量自动补偿，开启后整体音量可能略降。";
-    return nil;
-}
-- (NSString *)freqLabel:(NSInteger)i {
-    float f = kEQFrequencies[i];
-    return f >= 1000 ? [NSString stringWithFormat:@"%gkHz", f / 1000.0f]
-                     : [NSString stringWithFormat:@"%gHz", f];
-}
-- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
-    if (ip.section == 0) {
-        UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"EQSwitch"];
-        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EQSwitch"];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = @"均衡器";
-        UISwitch *sw = (UISwitch *)cell.accessoryView;
-        if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
-            sw = [[UISwitch alloc] init];
-            cell.accessoryView = sw;
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scroll];
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical; stack.spacing = 18;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24],
+    ]];
+    // 频响预览
+    UIView *curveCard = [self card];
+    UILabel *ct = [self label:@"频响预览" size:18 weight:UIFontWeightSemibold color:[UIColor labelColor]];
+    UILabel *cs = [self label:@"调整下方频段，实时塑造声音" size:14 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    self.curveView = [[CodaEQCurveView alloc] init];
+    self.curveView.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *f1 = [self label:@"31 Hz" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    UILabel *f2 = [self label:@"1 kHz" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    UILabel *f3 = [self label:@"16 kHz" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    for (UIView *v in @[ct, cs, self.curveView, f1, f2, f3]) [curveCard addSubview:v];
+    [NSLayoutConstraint activateConstraints:@[
+        [ct.topAnchor constraintEqualToAnchor:curveCard.topAnchor constant:18],
+        [ct.leadingAnchor constraintEqualToAnchor:curveCard.leadingAnchor constant:20],
+        [cs.topAnchor constraintEqualToAnchor:ct.bottomAnchor constant:4],
+        [cs.leadingAnchor constraintEqualToAnchor:ct.leadingAnchor],
+        [self.curveView.topAnchor constraintEqualToAnchor:cs.bottomAnchor constant:14],
+        [self.curveView.leadingAnchor constraintEqualToAnchor:curveCard.leadingAnchor constant:20],
+        [self.curveView.trailingAnchor constraintEqualToAnchor:curveCard.trailingAnchor constant:-20],
+        [self.curveView.heightAnchor constraintEqualToConstant:150],
+        [f1.topAnchor constraintEqualToAnchor:self.curveView.bottomAnchor constant:10],
+        [f1.leadingAnchor constraintEqualToAnchor:self.curveView.leadingAnchor],
+        [f1.bottomAnchor constraintEqualToAnchor:curveCard.bottomAnchor constant:-16],
+        [f2.centerXAnchor constraintEqualToAnchor:curveCard.centerXAnchor],
+        [f2.topAnchor constraintEqualToAnchor:f1.topAnchor],
+        [f3.trailingAnchor constraintEqualToAnchor:self.curveView.trailingAnchor],
+        [f3.topAnchor constraintEqualToAnchor:f1.topAnchor],
+    ]];
+    [stack addArrangedSubview:curveCard];
+    // 启用 + 前级增益
+    UIView *enableCard = [self card];
+    UILabel *et = [self label:@"启用均衡器" size:18 weight:UIFontWeightSemibold color:[UIColor labelColor]];
+    UILabel *es = [self label:@"关闭后保持原始音频" size:14 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    self.enableSwitch = [[UISwitch alloc] init];
+    self.enableSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    self.enableSwitch.onTintColor = [self accent];
+    [self.enableSwitch addTarget:self action:@selector(eqSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    UILabel *pt = [self label:@"前级增益" size:16 weight:UIFontWeightRegular color:[UIColor labelColor]];
+    self.preampValue = [self label:@"+0.0 dB" size:15 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    self.preampSlider = [[UISlider alloc] init];
+    self.preampSlider.minimumValue = -12; self.preampSlider.maximumValue = 12;
+    self.preampSlider.minimumTrackTintColor = [self accent];
+    self.preampSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.preampSlider addTarget:self action:@selector(preampChanged:) forControlEvents:UIControlEventValueChanged];
+    UILabel *pl = [self label:@"-12" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    UILabel *pm = [self label:@"不增益" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    UILabel *pr = [self label:@"+12" size:13 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    for (UIView *v in @[et, es, self.enableSwitch, pt, self.preampValue, self.preampSlider, pl, pm, pr])
+        [enableCard addSubview:v];
+    [NSLayoutConstraint activateConstraints:@[
+        [et.topAnchor constraintEqualToAnchor:enableCard.topAnchor constant:18],
+        [et.leadingAnchor constraintEqualToAnchor:enableCard.leadingAnchor constant:20],
+        [es.topAnchor constraintEqualToAnchor:et.bottomAnchor constant:3],
+        [es.leadingAnchor constraintEqualToAnchor:et.leadingAnchor],
+        [self.enableSwitch.trailingAnchor constraintEqualToAnchor:enableCard.trailingAnchor constant:-20],
+        [self.enableSwitch.centerYAnchor constraintEqualToAnchor:et.centerYAnchor],
+        [pt.topAnchor constraintEqualToAnchor:es.bottomAnchor constant:22],
+        [pt.leadingAnchor constraintEqualToAnchor:et.leadingAnchor],
+        [self.preampValue.trailingAnchor constraintEqualToAnchor:enableCard.trailingAnchor constant:-20],
+        [self.preampValue.centerYAnchor constraintEqualToAnchor:pt.centerYAnchor],
+        [self.preampSlider.topAnchor constraintEqualToAnchor:pt.bottomAnchor constant:10],
+        [self.preampSlider.leadingAnchor constraintEqualToAnchor:et.leadingAnchor],
+        [self.preampSlider.trailingAnchor constraintEqualToAnchor:enableCard.trailingAnchor constant:-20],
+        [pl.topAnchor constraintEqualToAnchor:self.preampSlider.bottomAnchor constant:4],
+        [pl.leadingAnchor constraintEqualToAnchor:et.leadingAnchor],
+        [pl.bottomAnchor constraintEqualToAnchor:enableCard.bottomAnchor constant:-16],
+        [pm.centerXAnchor constraintEqualToAnchor:enableCard.centerXAnchor],
+        [pm.topAnchor constraintEqualToAnchor:pl.topAnchor],
+        [pr.trailingAnchor constraintEqualToAnchor:enableCard.trailingAnchor constant:-20],
+        [pr.topAnchor constraintEqualToAnchor:pl.topAnchor],
+    ]];
+    [stack addArrangedSubview:enableCard];
+    // 预设
+    UIView *presetCard = [self card];
+    UILabel *prt = [self label:@"预设" size:18 weight:UIFontWeightSemibold color:[UIColor labelColor]];
+    UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem];
+    [save setTitle:@"保存当前" forState:UIControlStateNormal];
+    [save setTitleColor:[self accent] forState:UIControlStateNormal];
+    save.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    save.backgroundColor = [[self accent] colorWithAlphaComponent:0.18];
+    save.layer.cornerRadius = 18; save.layer.masksToBounds = YES;
+    save.translatesAutoresizingMaskIntoConstraints = NO;
+    [save addTarget:self action:@selector(saveCustomPreset) forControlEvents:UIControlEventTouchUpInside];
+    [presetCard addSubview:prt]; [presetCard addSubview:save];
+    [NSLayoutConstraint activateConstraints:@[
+        [prt.topAnchor constraintEqualToAnchor:presetCard.topAnchor constant:18],
+        [prt.leadingAnchor constraintEqualToAnchor:presetCard.leadingAnchor constant:20],
+        [save.trailingAnchor constraintEqualToAnchor:presetCard.trailingAnchor constant:-20],
+        [save.centerYAnchor constraintEqualToAnchor:prt.centerYAnchor],
+        [save.widthAnchor constraintEqualToConstant:104],
+        [save.heightAnchor constraintEqualToConstant:36],
+    ]];
+    UIStackView *rows = [[UIStackView alloc] init];
+    rows.axis = UILayoutConstraintAxisVertical; rows.spacing = 12;
+    rows.translatesAutoresizingMaskIntoConstraints = NO;
+    [presetCard addSubview:rows];
+    [NSLayoutConstraint activateConstraints:@[
+        [rows.topAnchor constraintEqualToAnchor:prt.bottomAnchor constant:16],
+        [rows.leadingAnchor constraintEqualToAnchor:presetCard.leadingAnchor constant:20],
+        [rows.trailingAnchor constraintEqualToAnchor:presetCard.trailingAnchor constant:-20],
+        [rows.bottomAnchor constraintEqualToAnchor:presetCard.bottomAnchor constant:-20],
+    ]];
+    self.presetButtons = [NSMutableArray array];
+    NSArray<NSString *> *names = CodaEQAllPresetNames();
+    for (NSInteger r = 0; r * 3 < (NSInteger)names.count; r++) {
+        UIStackView *row = [[UIStackView alloc] init];
+        row.axis = UILayoutConstraintAxisHorizontal; row.spacing = 12;
+        row.distribution = UIStackViewDistributionFillEqually;
+        for (NSInteger c = 0; c < 3; c++) {
+            NSInteger idx = r * 3 + c;
+            if (idx >= (NSInteger)names.count) { [row addArrangedSubview:[[UIView alloc] init]]; continue; }
+            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+            [b setTitle:names[idx] forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont systemFontOfSize:16];
+            b.layer.cornerRadius = 22; b.layer.masksToBounds = YES;
+            b.tag = idx;
+            [b.heightAnchor constraintEqualToConstant:44].active = YES;
+            [b addTarget:self action:@selector(presetTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [self.presetButtons addObject:b];
+            [row addArrangedSubview:b];
         }
-        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
-        [sw addTarget:self action:@selector(eqSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-        sw.on = CodaEQEnabled();
-        return cell;
+        [rows addArrangedSubview:row];
     }
-    if (ip.section == 1) {
-        UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"EQPreset"];
-        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EQPreset"];
-        cell.textLabel.text = CodaEQPresetNames()[ip.row];
-        NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
-        cell.accessoryType = [current isEqualToString:CodaEQPresetNames()[ip.row]]
-            ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-        cell.accessoryView = nil;
-        return cell;
-    }
-    if (ip.section == 3) {
-        UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"EQReset"];
-        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EQReset"];
-        cell.textLabel.text = @"重置";
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        cell.textLabel.textColor = [UIColor systemRedColor];
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.accessoryView = nil;
-        return cell;
-    }
-    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"EQBand"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EQBand"];
-        UILabel *freq = [[UILabel alloc] init];
-        freq.tag = 9101;
-        freq.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightRegular];
-        freq.textColor = [UIColor labelColor];
-        freq.translatesAutoresizingMaskIntoConstraints = NO;
-        [cell.contentView addSubview:freq];
+    [stack addArrangedSubview:presetCard];
+    // 自定义调节
+    UIView *bandCard = [self card];
+    UILabel *bt = [self label:@"自定义调节" size:18 weight:UIFontWeightSemibold color:[UIColor labelColor]];
+    UILabel *bs = [self label:@"范围 -12 dB 至 +12 dB" size:14 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    [bandCard addSubview:bt]; [bandCard addSubview:bs];
+    UIStackView *bandRows = [[UIStackView alloc] init];
+    bandRows.axis = UILayoutConstraintAxisVertical; bandRows.spacing = 8;
+    bandRows.translatesAutoresizingMaskIntoConstraints = NO;
+    [bandCard addSubview:bandRows];
+    [NSLayoutConstraint activateConstraints:@[
+        [bt.topAnchor constraintEqualToAnchor:bandCard.topAnchor constant:18],
+        [bt.leadingAnchor constraintEqualToAnchor:bandCard.leadingAnchor constant:20],
+        [bs.topAnchor constraintEqualToAnchor:bt.bottomAnchor constant:4],
+        [bs.leadingAnchor constraintEqualToAnchor:bt.leadingAnchor],
+        [bandRows.topAnchor constraintEqualToAnchor:bs.bottomAnchor constant:16],
+        [bandRows.leadingAnchor constraintEqualToAnchor:bandCard.leadingAnchor constant:20],
+        [bandRows.trailingAnchor constraintEqualToAnchor:bandCard.trailingAnchor constant:-20],
+        [bandRows.bottomAnchor constraintEqualToAnchor:bandCard.bottomAnchor constant:-20],
+    ]];
+    self.bandSliders = [NSMutableArray array];
+    self.bandValues = [NSMutableArray array];
+    NSArray<NSString *> *freqs = @[@"31 Hz",@"62 Hz",@"125 Hz",@"250 Hz",@"500 Hz",
+                                   @"1 kHz",@"2 kHz",@"4 kHz",@"8 kHz",@"16 kHz"];
+    for (NSInteger i = 0; i < 10; i++) {
+        UIView *rowView = [[UIView alloc] init];
+        UILabel *fl = [self label:freqs[i] size:16 weight:UIFontWeightRegular color:[UIColor labelColor]];
+        UILabel *vl = [self label:@"+0.0 dB" size:15 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
         UISlider *slider = [[UISlider alloc] init];
-        slider.tag = 9102;
-        slider.minimumValue = -12;
-        slider.maximumValue = 12;
+        slider.minimumValue = -12; slider.maximumValue = 12; slider.tag = i;
+        slider.minimumTrackTintColor = [self accent];
         slider.translatesAutoresizingMaskIntoConstraints = NO;
-        [slider addTarget:self action:@selector(eqSliderChanged:) forControlEvents:UIControlEventValueChanged];
-        [cell.contentView addSubview:slider];
-        UILabel *value = [[UILabel alloc] init];
-        value.tag = 9103;
-        value.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightRegular];
-        value.textColor = [UIColor secondaryLabelColor];
-        value.textAlignment = NSTextAlignmentRight;
-        value.translatesAutoresizingMaskIntoConstraints = NO;
-        [cell.contentView addSubview:value];
+        [slider addTarget:self action:@selector(bandChanged:) forControlEvents:UIControlEventValueChanged];
+        [rowView addSubview:fl]; [rowView addSubview:vl]; [rowView addSubview:slider];
         [NSLayoutConstraint activateConstraints:@[
-            [freq.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
-            [freq.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-            [freq.widthAnchor constraintEqualToConstant:56],
-            [slider.leadingAnchor constraintEqualToAnchor:freq.trailingAnchor constant:12],
-            [slider.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-            [value.leadingAnchor constraintEqualToAnchor:slider.trailingAnchor constant:12],
-            [value.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
-            [value.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-            [value.widthAnchor constraintEqualToConstant:52],
+            [fl.topAnchor constraintEqualToAnchor:rowView.topAnchor],
+            [fl.leadingAnchor constraintEqualToAnchor:rowView.leadingAnchor],
+            [vl.trailingAnchor constraintEqualToAnchor:rowView.trailingAnchor],
+            [vl.centerYAnchor constraintEqualToAnchor:fl.centerYAnchor],
+            [slider.topAnchor constraintEqualToAnchor:fl.bottomAnchor constant:6],
+            [slider.leadingAnchor constraintEqualToAnchor:rowView.leadingAnchor],
+            [slider.trailingAnchor constraintEqualToAnchor:rowView.trailingAnchor],
+            [slider.bottomAnchor constraintEqualToAnchor:rowView.bottomAnchor],
         ]];
+        [self.bandSliders addObject:slider];
+        [self.bandValues addObject:vl];
+        [bandRows addArrangedSubview:rowView];
     }
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    UILabel *freq = [cell.contentView viewWithTag:9101];
-    UISlider *slider = nil;
-    for (UIView *v in cell.contentView.subviews)
-        if ([v isKindOfClass:[UISlider class]]) slider = (UISlider *)v;
-    UILabel *value = [cell.contentView viewWithTag:9103];
-    float gain = CodaEQGains()[ip.row].floatValue;
-    freq.text = [self freqLabel:ip.row];
-    slider.tag = 9200 + ip.row;
-    slider.value = gain;
-    value.text = [NSString stringWithFormat:@"%+.0f dB", gain];
-    return cell;
+    [stack addArrangedSubview:bandCard];
+    [self refreshUI];
+}
+- (void)refreshUI {
+    self.enableSwitch.on = CodaEQEnabled();
+    float preamp = CodaEQPreamp();
+    self.preampSlider.value = preamp;
+    self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", preamp];
+    NSArray<NSNumber *> *gains = CodaEQGains();
+    for (NSInteger i = 0; i < 10; i++) {
+        self.bandSliders[i].value = gains[i].floatValue;
+        self.bandValues[i].text = [NSString stringWithFormat:@"%+.1f dB", gains[i].floatValue];
+    }
+    self.curveView.gains = gains;
+    NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
+    NSArray<NSString *> *names = CodaEQAllPresetNames();
+    for (UIButton *b in self.presetButtons) {
+        BOOL selected = [current isEqualToString:names[b.tag]];
+        b.backgroundColor = selected ? [[self accent] colorWithAlphaComponent:0.22]
+                                     : [UIColor tertiarySystemGroupedBackgroundColor];
+        [b setTitleColor:selected ? [self accent] : [UIColor labelColor] forState:UIControlStateNormal];
+        b.layer.borderWidth = selected ? 1 : 0;
+        b.layer.borderColor = [self accent].CGColor;
+    }
 }
 - (void)saveGains:(NSArray<NSNumber *> *)gains preset:(NSString *)preset reason:(NSString *)reason {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
@@ -4157,28 +4335,53 @@ static void CodaInstallEqualizerHooks(void) {
         sender.isOn ? @"off" : @"on", (unsigned long)CodaEQLiveUnits().count];
     CodaEQApplyAll(@"switch");
 }
-- (void)eqSliderChanged:(UISlider *)sender {
-    NSInteger band = sender.tag - 9200;
-    if (band < 0 || band >= 10) return;
-    float gain = roundf(sender.value);
-    sender.value = gain;
-    NSMutableArray<NSNumber *> *gains = CodaEQGains();
-    gains[band] = @(gain);
-    [self saveGains:gains preset:nil reason:@"slider"];
-    UITableViewCell *cell = (UITableViewCell *)sender.superview.superview;
-    UILabel *value = [cell.contentView viewWithTag:9103];
-    value.text = [NSString stringWithFormat:@"%+.0f dB", gain];
+- (void)preampChanged:(UISlider *)sender {
+    float v = roundf(sender.value * 2) / 2.0f;
+    sender.value = v;
+    [[NSUserDefaults standardUserDefaults] setFloat:v forKey:kEQPreampDefaultsKey];
+    self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", v];
+    CodaEQApplyAll(@"preamp");
 }
-- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
-    [t deselectRowAtIndexPath:ip animated:YES];
-    if (ip.section == 1) {
-        [self saveGains:CodaEQPresetGains()[ip.row]
-                 preset:CodaEQPresetNames()[ip.row] reason:@"preset"];
-        [t reloadData];
-    } else if (ip.section == 3) {
-        [self saveGains:CodaEQPresetGains()[0] preset:@"平坦" reason:@"reset"];
-        [t reloadData];
+- (void)bandChanged:(UISlider *)sender {
+    float v = roundf(sender.value * 2) / 2.0f;
+    sender.value = v;
+    NSMutableArray<NSNumber *> *gains = CodaEQGains();
+    gains[sender.tag] = @(v);
+    [self saveGains:gains preset:nil reason:@"slider"];
+    self.bandValues[sender.tag].text = [NSString stringWithFormat:@"%+.1f dB", v];
+    self.curveView.gains = gains;
+    [self refreshPresetSelectionOnly];
+}
+- (void)refreshPresetSelectionOnly {
+    NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
+    NSArray<NSString *> *names = CodaEQAllPresetNames();
+    for (UIButton *b in self.presetButtons) {
+        BOOL selected = [current isEqualToString:names[b.tag]];
+        b.backgroundColor = selected ? [[self accent] colorWithAlphaComponent:0.22]
+                                     : [UIColor tertiarySystemGroupedBackgroundColor];
+        [b setTitleColor:selected ? [self accent] : [UIColor labelColor] forState:UIControlStateNormal];
+        b.layer.borderWidth = selected ? 1 : 0;
     }
+}
+- (void)presetTapped:(UIButton *)sender {
+    NSArray<NSString *> *names = CodaEQAllPresetNames();
+    NSArray<NSArray<NSNumber *> *> *all = CodaEQAllPresetGains();
+    if (sender.tag >= (NSInteger)all.count) return;
+    if ([names[sender.tag] isEqualToString:@"自定义"])
+        [[NSUserDefaults standardUserDefaults] setFloat:
+            [[NSUserDefaults standardUserDefaults] floatForKey:kEQCustomPreampDefaultsKey]
+            forKey:kEQPreampDefaultsKey];
+    [self saveGains:all[sender.tag] preset:names[sender.tag] reason:@"preset"];
+    [self refreshUI];
+}
+- (void)saveCustomPreset {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:CodaEQGains() forKey:kEQCustomGainsDefaultsKey];
+    [d setFloat:CodaEQPreamp() forKey:kEQCustomPreampDefaultsKey];
+    [d setObject:@"自定义" forKey:kEQPresetDefaultsKey];
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ save-custom gains=%@ preamp=%.1f",
+        [CodaEQGains() componentsJoinedByString:@","], CodaEQPreamp()];
+    [self refreshUI];
 }
 @end
 
