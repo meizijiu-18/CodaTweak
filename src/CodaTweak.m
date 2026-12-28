@@ -4107,6 +4107,12 @@ static void CodaEQApplyToSpatialUnit(AVAudioUnit *unit) {
     // Plain AVAudioUnit has no bypass property: disabled / 0%
     // is an identity matrix (true passthrough).
     float pct = CodaEQEnabled() ? CodaEQSpatial() : 0;
+    // Owner direction: at 0% do not touch the matrix at all --
+    // original passthrough. Only >0 applies widening; dragging
+    // back to 0 restores identity once, then leaves it alone.
+    static char kSpatialAppliedKey;
+    BOOL wasApplied = [objc_getAssociatedObject(unit, &kSpatialAppliedKey) boolValue];
+    if (pct <= 0 && !wasApplied) return;
     // M/S widening: L' = ((1+s)L - sR) * g, R' likewise.
     float sv = pct * 0.005f;
     float g = 1.0f / (1.0f + sv * 0.5f);
@@ -4204,6 +4210,8 @@ static void CodaEQApplyToSpatialUnit(AVAudioUnit *unit) {
         free(rb);
     }
     free(levels);
+    objc_setAssociatedObject(unit, &kSpatialAppliedKey, @(pct > 0),
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static NSHashTable<AVAudioUnitReverb *> *CodaEQLiveReverbUnits(void) {
     static NSHashTable *units;
