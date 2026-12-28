@@ -4105,6 +4105,21 @@ static NSString *CodaEQNodeDesc(AVAudioNode *node, AVAudioEngine *engine) {
     return NSStringFromClass(node.class);
 }
 
+
+// test15 diagnostic only (master-quality speed/pitch bug):
+// describe an AVAudioFormat compactly for FG EQ fmt logs.
+static NSString *CodaEQFormatDesc(AVAudioFormat *format) {
+    if (!format) return @"nil";
+    return [NSString stringWithFormat:@"%.0fHz/%uch/cf%d/int%d",
+        format.sampleRate, (unsigned)format.channelCount,
+        (int)format.commonFormat, format.isInterleaved ? 1 : 0];
+}
+static NSString *CodaEQNodeFormatDesc(AVAudioNode *node) {
+    if (!node) return @"nonode";
+    return [NSString stringWithFormat:@"in=%@ out=%@",
+        CodaEQFormatDesc([node inputFormatForBus:0]),
+        CodaEQFormatDesc([node outputFormatForBus:0])];
+}
 typedef void (*CodaEQConnectIMP)(id, SEL, AVAudioNode *, AVAudioNode *, AVAudioFormat *);
 typedef void (*CodaEQAttachIMP)(id, SEL, AVAudioNode *);
 typedef BOOL (*CodaEQStartIMP)(id, SEL, NSError **);
@@ -4154,12 +4169,23 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
         linkFormat = [engine.mainMixerNode outputFormatForBus:0];
     if (linkFormat.channelCount != 2)
         linkFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:linkFormat.sampleRate channels:2];
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ fmt connect passed=%@ link=%@ source=%@ dest=%@ mixerOut=%@ enabled=%d eqBypass=%d",
+        CodaEQFormatDesc(format), CodaEQFormatDesc(linkFormat),
+        CodaEQNodeFormatDesc(source), CodaEQNodeFormatDesc(dest),
+        CodaEQFormatDesc([engine.mainMixerNode outputFormatForBus:0]),
+        CodaEQEnabled(), ours.bypass];
     AVAudioNode *prev = source;
     for (AVAudioNode *node in nodes) {
         CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node, linkFormat);
         prev = node;
     }
     CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, linkFormat);
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ fmt connected source=%@ preamp=%@ userEQ=%@ reverb=%@ dest=%@",
+        CodaEQNodeFormatDesc(source),
+        CodaEQNodeFormatDesc(CodaEQPreampUnitForEngine(engine)),
+        CodaEQNodeFormatDesc(ours),
+        CodaEQNodeFormatDesc(CodaEQReverbUnitForEngine(engine)),
+        CodaEQNodeFormatDesc(dest)];
 }
 static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
                               AVAudioNode *node1, AVAudioNode *node2, AVAudioFormat *format) {
@@ -4200,6 +4226,13 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
     BOOL ok = CodaEQOrigStart(engine, _cmd, error);
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ probe-started engine=%p ok=%d",
         engine, ok];
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ fmt start running=%d enabled=%d input=%@ mixer=%@ preamp=%@ userEQ=%@ reverb=%@",
+        engine.isRunning, CodaEQEnabled(),
+        CodaEQNodeFormatDesc(engine.inputNode),
+        CodaEQNodeFormatDesc(engine.mainMixerNode),
+        CodaEQNodeFormatDesc(CodaEQPreampUnitForEngine(engine)),
+        CodaEQNodeFormatDesc(ours),
+        CodaEQNodeFormatDesc(CodaEQReverbUnitForEngine(engine))];
     return ok;
 }
 static void CodaInstallEqualizerHooks(void) {
@@ -4786,7 +4819,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版14";
+    self.title = @"CodaTweak v2.8 测试版15";
     return self;
 }
 
