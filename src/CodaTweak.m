@@ -3889,7 +3889,7 @@ static float CodaEQPreamp(void) {
 // Presets carry their own preamp (moumusic behaviour: tapping a
 // preset applies bands + preamp together, e.g. 汽水 +5).
 static NSArray<NSNumber *> *CodaEQPresetPreamps(void) {
-    return @[@0, @0.5, @1.5, @5, @2, @1, @0, @1, @3.5];
+    return @[@0, @0.5, @1.5, @5, @2, @1, @0, @1, @2.5];
 }
 // test6 reverb amount, percent 0-100, 0 = off. Every preset
 // stays dry; 汽水 is flat bands + preamp +5 only (owner
@@ -4786,7 +4786,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版13";
+    self.title = @"CodaTweak v2.8 测试版14";
     return self;
 }
 
