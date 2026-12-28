@@ -3866,12 +3866,13 @@ static NSString * const kEQCustomPreampDefaultsKey = @"CodaTweakEQCustomPreamp";
 static NSString * const kEQCustomPresetsDefaultsKey = @"CodaTweakEQCustomPresets";
 static const float kEQFrequencies[10] = {31,62,125,250,500,1000,2000,4000,8000,16000};
 static NSArray<NSString *> *CodaEQPresetNames(void) {
-    return @[@"默认",@"低音增强",@"人声",@"流行",@"摇滚",@"古典",@"爵士",@"电子"];
+    return @[@"默认",@"低音增强",@"人声",@"汽水",@"流行",@"摇滚",@"古典",@"爵士",@"电子"];
 }
 static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
     return @[
         @[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0],
         @[@6,@5,@4,@2,@0,@0,@0,@0,@1,@2],
+        @[@-2,@-1,@0,@2,@4,@4,@3,@2,@1,@0],
         @[@-3,@-2,@-1,@0,@3,@4,@5,@4,@2,@1],
         @[@0,@2,@3,@2,@1,@2,@3,@2,@3,@3],
         @[@5,@4,@2,@-1,@-2,@-1,@1,@3,@4,@5],
@@ -3887,7 +3888,7 @@ static float CodaEQPreamp(void) {
 // Presets carry their own preamp (moumusic behaviour: tapping a
 // preset applies bands + preamp together, e.g. 低音增强 +4.5).
 static NSArray<NSNumber *> *CodaEQPresetPreamps(void) {
-    return @[@0, @4.5, @1.5, @2, @2.5, @0, @1, @3];
+    return @[@0, @4.5, @1.5, @1.5, @2, @2.5, @0, @1, @3];
 }
 // Multiple named custom presets: [{name, gains[10], preamp}].
 // Migrates the test1 single @"自定义" slot on first read.
@@ -4748,7 +4749,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版4";
+    self.title = @"CodaTweak v2.8 测试版5";
     return self;
 }
 
