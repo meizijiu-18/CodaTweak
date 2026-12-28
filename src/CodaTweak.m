@@ -3960,6 +3960,18 @@ static void CodaEQSeedFirstTimeDefaults(void) {
         CodaEQPresetPreamps()[idx].floatValue,
         CodaEQPresetReverb()[idx].floatValue, CodaEQEnabled()];
 }
+// Owner direction test11: with every setting at 0 (all ten
+// gains, preamp and reverb) the enabled chain must sound
+// exactly like EQ off -- true passthrough, every unit
+// bypassed, not 0 dB filters assumed identity. Any non-zero
+// gain/preamp/reverb un-bypasses per the enabled state.
+static BOOL CodaEQAllZero(void) {
+    if (fabsf(CodaEQPreamp()) > 0.001f) return NO;
+    if (CodaEQReverb() > 0.001f) return NO;
+    for (NSNumber *g in CodaEQGains())
+        if (fabsf(g.floatValue) > 0.001f) return NO;
+    return YES;
+}
 static NSHashTable<AVAudioUnitEQ *> *CodaEQLivePreampUnits(void) {
     static NSHashTable *units;
     static dispatch_once_t once;
@@ -3973,7 +3985,7 @@ static void CodaEQApplyToPreampUnit(AVAudioUnitEQ *unit) {
     // unit's globalGain is the staging gain.
     for (AVAudioUnitEQFilterParameters *band in unit.bands) band.bypass = YES;
     unit.globalGain = CodaEQPreamp();
-    unit.bypass = !CodaEQEnabled();
+    unit.bypass = !CodaEQEnabled() || CodaEQAllZero();
 }
 static NSHashTable<AVAudioUnitReverb *> *CodaEQLiveReverbUnits(void) {
     static NSHashTable *units;
@@ -4021,7 +4033,7 @@ static void CodaEQApplyToUnit(AVAudioUnitEQ *eq) {
     // It lives in a dedicated gain unit before this EQ (see
     // CodaEQEnsureUnit); globalGain only carries anti-clip comp.
     eq.globalGain = -comp;
-    eq.bypass = !CodaEQEnabled();
+    eq.bypass = !CodaEQEnabled() || CodaEQAllZero();
 }
 static void CodaEQApplyAll(NSString *reason) {
     NSArray<AVAudioUnitEQ *> *units = CodaEQLiveUnits().allObjects;
@@ -4048,8 +4060,8 @@ static void CodaEQApplyAll(NSString *reason) {
     AVAudioUnitEQ *first = units.firstObject;
     if (first) for (AVAudioUnitEQFilterParameters *b in first.bands)
         [readback addObject:[NSString stringWithFormat:@"%.1f", b.gain]];
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d preampStage=%.1f comp=%.1f global=%.1f reverb=%.0f bypass=%d readback=%@ gains=%@",
-        reason, (unsigned long)units.count, CodaEQEnabled(),
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ apply reason=%@ units=%lu enabled=%d allZero=%d preampStage=%.1f comp=%.1f global=%.1f reverb=%.0f bypass=%d readback=%@ gains=%@",
+        reason, (unsigned long)units.count, CodaEQEnabled(), CodaEQAllZero(),
         CodaEQPreamp(), comp, -comp, CodaEQReverb(),
         first ? first.bypass : -1,
         [readback componentsJoinedByString:@","],
