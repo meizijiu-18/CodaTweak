@@ -2970,6 +2970,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy;
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
 - (void)prepareCustomBgForLaunch;
+- (void)prepareCustomBgForLaunchDeferred:(NSNotification *)note;
 - (void)customBgEarlyApply:(NSNotification *)note;
 - (void)customBgPresentedWillAppear:(BOOL)presented;
 - (void)customBgMakePresentedPanelOpaque:(UIViewController *)vc
@@ -4106,19 +4107,13 @@ static NSString *CodaEQNodeDesc(AVAudioNode *node, AVAudioEngine *engine) {
 }
 
 
-// test15 diagnostic only (master-quality speed/pitch bug):
-// describe an AVAudioFormat compactly for FG EQ fmt logs.
+// Describe an AVAudioFormat compactly for the FG EQ fmt
+// connect log (kept from test15 to verify link rate).
 static NSString *CodaEQFormatDesc(AVAudioFormat *format) {
     if (!format) return @"nil";
     return [NSString stringWithFormat:@"%.0fHz/%uch/cf%d/int%d",
         format.sampleRate, (unsigned)format.channelCount,
         (int)format.commonFormat, format.isInterleaved ? 1 : 0];
-}
-static NSString *CodaEQNodeFormatDesc(AVAudioNode *node) {
-    if (!node) return @"nonode";
-    return [NSString stringWithFormat:@"in=%@ out=%@",
-        CodaEQFormatDesc([node inputFormatForBus:0]),
-        CodaEQFormatDesc([node outputFormatForBus:0])];
 }
 typedef void (*CodaEQConnectIMP)(id, SEL, AVAudioNode *, AVAudioNode *, AVAudioFormat *);
 typedef void (*CodaEQAttachIMP)(id, SEL, AVAudioNode *);
@@ -4162,30 +4157,29 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
     [nodes addObject:ours];
     AVAudioNode *reverb = CodaEQReverbUnitForEngine(engine);
     if (reverb) [nodes addObject:reverb];
-    // Explicit stereo format on every link: nil format let
-    // nodes negotiate unexpected channel counts.
-    AVAudioFormat *linkFormat = format;
-    if (!linkFormat || linkFormat.channelCount != 2)
-        linkFormat = [engine.mainMixerNode outputFormatForBus:0];
-    if (linkFormat.channelCount != 2)
-        linkFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:linkFormat.sampleRate channels:2];
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ fmt connect passed=%@ link=%@ source=%@ dest=%@ mixerOut=%@ enabled=%d eqBypass=%d",
+    // test16 fix (master-quality speedup, owner log
+    // 2026-12-29): link format must follow the SOURCE rate.
+    // test15 log: source out=44100Hz but link was forced to
+    // mainMixer output 192000Hz, so 44.1k frames were read at
+    // 192k = ~4.35x speed/pitch. Never use mixer/hardware
+    // rate here; if neither source nor passed format is
+    // stereo, pass nil and let the system negotiate like
+    // the official chain does.
+    AVAudioFormat *sourceFormat = [source outputFormatForBus:0];
+    AVAudioFormat *linkFormat = nil;
+    if (sourceFormat.channelCount == 2) linkFormat = sourceFormat;
+    else if (format.channelCount == 2) linkFormat = format;
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ fmt connect passed=%@ link=%@ sourceOut=%@ mixerOut=%@ enabled=%d",
         CodaEQFormatDesc(format), CodaEQFormatDesc(linkFormat),
-        CodaEQNodeFormatDesc(source), CodaEQNodeFormatDesc(dest),
+        CodaEQFormatDesc(sourceFormat),
         CodaEQFormatDesc([engine.mainMixerNode outputFormatForBus:0]),
-        CodaEQEnabled(), ours.bypass];
+        CodaEQEnabled()];
     AVAudioNode *prev = source;
     for (AVAudioNode *node in nodes) {
         CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node, linkFormat);
         prev = node;
     }
     CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, linkFormat);
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ fmt connected source=%@ preamp=%@ userEQ=%@ reverb=%@ dest=%@",
-        CodaEQNodeFormatDesc(source),
-        CodaEQNodeFormatDesc(CodaEQPreampUnitForEngine(engine)),
-        CodaEQNodeFormatDesc(ours),
-        CodaEQNodeFormatDesc(CodaEQReverbUnitForEngine(engine)),
-        CodaEQNodeFormatDesc(dest)];
 }
 static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
                               AVAudioNode *node1, AVAudioNode *node2, AVAudioFormat *format) {
@@ -4226,13 +4220,6 @@ static BOOL CodaEQStartHook(AVAudioEngine *engine, SEL _cmd, NSError **error) {
     BOOL ok = CodaEQOrigStart(engine, _cmd, error);
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ probe-started engine=%p ok=%d",
         engine, ok];
-    [[CodaTweakManager sharedManager] diagLog:@"FG EQ fmt start running=%d enabled=%d input=%@ mixer=%@ preamp=%@ userEQ=%@ reverb=%@",
-        engine.isRunning, CodaEQEnabled(),
-        CodaEQNodeFormatDesc(engine.inputNode),
-        CodaEQNodeFormatDesc(engine.mainMixerNode),
-        CodaEQNodeFormatDesc(CodaEQPreampUnitForEngine(engine)),
-        CodaEQNodeFormatDesc(ours),
-        CodaEQNodeFormatDesc(CodaEQReverbUnitForEngine(engine))];
     return ok;
 }
 static void CodaInstallEqualizerHooks(void) {
@@ -4819,7 +4806,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版15";
+    self.title = @"CodaTweak v2.8 测试版16";
     return self;
 }
 
@@ -7168,6 +7155,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)prepareCustomBgForLaunch {
     self.customBgLaunchT0 = CFAbsoluteTimeGetCurrent();
     if (!self.customBgEnabled || ![self customBgHasImage]) {
+        CodaCustomBgClearSystemBase = NO;
         [self diagLog:@"FG custom-bg launch-prepare skipped enabled=%d hasImage=%d",
             (int)self.customBgEnabled, (int)[self customBgHasImage]];
         return;
@@ -7176,6 +7164,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [UIApplication sharedApplication].statusBarOrientation;
     if (sb == UIInterfaceOrientationLandscapeLeft ||
         sb == UIInterfaceOrientationLandscapeRight) {
+        CodaCustomBgClearSystemBase = NO;
         [self diagLog:@"FG custom-bg launch-prepare skipped why=landscape"];
         return;
     }
@@ -7199,6 +7188,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (int)lround(self.customBgBlurRadius),
         (int)lround(self.customBgOpacity * 100.0),
         CodaCustomBgTextOnDark ? @"white" : @"black", lum];
+}
+
+/// test16 fix (LoadControl launch crash, owner ips
+/// 2026-12-29): the constructor must not touch UIKit.
+/// LoadControl loads the dylib from dyld initializers before
+/// UIKit is up; prepareCustomBgForLaunch there reached
+/// UIGraphicsImageRendererFormat -> UIScreen initialize ->
+/// UIApplicationConfigurationLoader dispatch_once deadlock
+/// (watchdog 0x8BADF00D). The constructor now only sets the
+/// clear-base flag (plain BOOL, defaults/file check); the
+/// real prep runs once, after launch, from whichever comes
+/// first: DidFinishLaunching or the main-queue block.
+- (void)prepareCustomBgForLaunchDeferred:(NSNotification *)note {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    [self diagLog:@"FG custom-bg launch-prep deferred"];
+    [self prepareCustomBgForLaunch];
 }
 
 /// Window-visible / did-become-active, registered before the
@@ -19237,7 +19244,13 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // the main-queue block below (user video 2026-12-26:
         // stock white base flashed before the custom image).
         CodaInstallCustomBgColorSwizzle();
-        [manager prepareCustomBgForLaunch];
+        // test16: no UIKit work in the constructor (LoadControl
+        // loads us before UIKit init; image prep there
+        // deadlocked launch). Only arm the clear-base flag from
+        // defaults + file existence; deferred prep after launch
+        // resets it if landscape/corrupt/disabled.
+        if (manager.customBgEnabled && [manager customBgHasImage])
+            CodaCustomBgClearSystemBase = YES;
         // v1.33 test (lyrics toggle): hook Now Playing writes
         // now, synchronously at load, so the first track-start
         // write is seen and cached.
@@ -19255,6 +19268,10 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         if (lastAcc) [manager diagLogBreadcrumb:@"CRUMB last accessory: %@", lastAcc];
 
         NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserver:manager
+                   selector:@selector(prepareCustomBgForLaunchDeferred:)
+                       name:UIApplicationDidFinishLaunchingNotification
+                     object:nil];
         // v2.6 test4: earliest window moment, registered before
         // installIfNeeded so the image layer is inserted before
         // the tab-bar-gated install path runs.
@@ -19300,6 +19317,9 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // Install on the main queue, and keep retrying briefly in case
         // the app sets up its root view controller late (v1 fix).
         dispatch_async(dispatch_get_main_queue(), ^{
+            // test16: deferred custom-bg launch prep (once;
+            // no-op if DidFinishLaunching already ran it).
+            [manager prepareCustomBgForLaunchDeferred:nil];
             // v7: check the Settings entry on EVERY page appearance,
             // not just on the 1s poll (beta3's Settings page must be
             // caught the moment it opens).
