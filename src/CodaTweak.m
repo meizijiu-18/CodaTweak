@@ -4220,6 +4220,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UISegmentedControl *seg = [[UISegmentedControl alloc]
             initWithItems:@[@"原始版本", @"滚动收缩", @"Safari 风格"]];
         seg.translatesAutoresizingMaskIntoConstraints = NO;
+        // v2.7 test5: segment titles stayed black on the dark
+        // settings page (owner screenshot 2026-12-28) while all
+        // other text turned white. Pin both states to the
+        // dynamic label colour so they follow light/dark; no
+        // font key, so size/weight/geometry are unchanged, and
+        // light mode renders exactly as before.
+        [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor]}
+                           forState:UIControlStateNormal];
+        [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor]}
+                           forState:UIControlStateSelected];
         [seg addTarget:self action:@selector(segmentedControlChanged:) forControlEvents:UIControlEventValueChanged];
         self.styleSegmentedControl = seg;
     }
