@@ -641,6 +641,7 @@ void CWBManualRefreshWidget(void){
 // moves exactly the same keys/files the switch moves.
 // 1) Copy the shared keys the bridge/widget/settings use.
 static void CWBMigrateWidgetGroup(NSString *from, NSString *target, NSString *logPrefix){
+ double migrateStart=[NSDate date].timeIntervalSince1970;
  static NSArray<NSString *> *keys=nil;
  if(!keys) keys=@[@"title",@"artist",@"album",@"elapsed",@"duration",@"playing",@"desiredPlaying",@"tapLink",@"stamp",
   @"lyricLine",@"lyricStamp",@"lyricSchedule",@"lyricScheduleForTitle",@"lyricScheduleForDuration",@"lyricScheduleStamp",
@@ -655,11 +656,13 @@ static void CWBMigrateWidgetGroup(NSString *from, NSString *target, NSString *lo
  for(NSString *k in keys){ id v=[src objectForKey:k]; if(v){ [dst setObject:v forKey:k]; copiedKeys++; } }
  [dst synchronize];
  // 2) Copy only the container files the migrated keys/state
- // actually reference (v2.7 test6 whitelist). Device evidence
- // (2026-12-28): copying the whole container moved 2968 files
- // (~10s stall) because cover-*.jpg / next-cover-*.jpg /
- // prev-cover-*.jpg cache files accumulate per song and are
- // never cleaned. Only the covers named by coverName /
+ // actually reference (v2.7 test6 whitelist, optimisation
+ // only - the owner noticed no stall; the log's elapsedMs=
+ // now measures the real cost). Device log (2026-12-28):
+ // copying the whole container moved 2968 files because
+ // cover-*.jpg / next-cover-*.jpg / prev-cover-*.jpg cache
+ // files accumulate per song and are never cleaned. Only
+ // the covers named by coverName /
  // nextCoverName / prevCoverName in the source defaults are
  // live; heartbeat.txt, handled-stamp.txt and bridge-log.txt
  // carry liveness, command dedupe and the log across.
@@ -691,7 +694,7 @@ static void CWBMigrateWidgetGroup(NSString *from, NSString *target, NSString *lo
    if([[NSFileManager defaultManager] copyItemAtURL:s toURL:d error:nil]) copiedFiles++;
   }
  }
- blog([NSString stringWithFormat:@"%@ migrate from=%@ to=%@ keys=%d files=%d skipped=%d srcContainer=%d dstContainer=%d",logPrefix,from,target,copiedKeys,copiedFiles,skippedFiles,srcDir!=nil,dstDir!=nil]);
+ blog([NSString stringWithFormat:@"%@ migrate from=%@ to=%@ keys=%d files=%d skipped=%d elapsedMs=%.0f srcContainer=%d dstContainer=%d",logPrefix,from,target,copiedKeys,copiedFiles,skippedFiles,([NSDate date].timeIntervalSince1970-migrateStart)*1000.0,srcDir!=nil,dstDir!=nil]);
 }
 // 3) This app's marker into every entitled group, newest stamp
 // wins in both processes. Synchronize each so the widget sees
