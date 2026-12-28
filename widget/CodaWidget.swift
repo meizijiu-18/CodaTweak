@@ -26,16 +26,28 @@ import AppIntents
 // authorised for the same groups keep separate choices. The
 // host id is read from the host bundle itself: this appex lives
 // at <Host>.app/PlugIns/CodaWidget.appex, so two levels up is
-// host bundle. First choice is the host profile's
-// application-identifier (TEAMID.<hostID>; the host
-// embedded.mobileprovision is already read for groups), then
-// the host bundle's Info.plist CFBundleIdentifier - both give
-// the real main-app id even when the appex id was not
-// rewritten to <main>.widget (identifier misalignment). Only
-// then do we fall back to stripping a ".widget" suffix from
-// the appex's own id. The legacy global marker is read only
-// when this app has no marker of its own yet (upgrade adoption;
-// the bridge migrates it to the per-app keys on first run).
+// host bundle. The legacy global marker is read only when this
+// app has no marker of its own yet (upgrade adoption; the
+// bridge migrates it to the per-app keys on first run).
+// v2.7 test6: host-id priority corrected. FIRST is the host
+// bundle's Info.plist CFBundleIdentifier - signing rewrites the
+// plist when it changes the main id, so this is the real
+// main-app id, the same NSBundle.mainBundle id the bridge and
+// settings use for their marker key, even when the appex id
+// was not rewritten to <main>.widget (identifier misalignment).
+// The host profile's application-identifier is only a fallback
+// when the plist cannot be read: that value is the certificate
+// profile's OWN id (TEAMID.<profileID>), not necessarily the
+// installed main app's id. Device evidence (2026-12-28): two
+// Codas signed with one certificate authorising the same
+// groups both carried that profile, so test5 reading it first
+// gave both appexes the same marker key, different from the
+// bridge's per-app key - switching one Coda moved both
+// widgets and the other Coda's switch never connected. Only
+// after plist and profile do we strip a ".widget" suffix from
+// the appex's own id. The group-scan log carries hostIDSrc=
+// and profileAppID= so one log proves bridge bundle, appex
+// bundle and markerKey now agree.
 // v2.7 test3: device evidence (2026-12-27) - after switching the
 // main app to group .2 (manual, entitled=5) the home-screen
 // widget showed no data and taps only opened the app; switching
@@ -80,11 +92,15 @@ func entitledGroups()->(alt:[String],profile:[String]){
  }
  return (alt,profile)
 }
-func hostBundleID()->String{
+func hostBundleIDInfo()->(id:String,src:String,profileAppID:String){
  let hostURL=Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
- // 1) Host provisioning profile application-identifier:
- //    TEAMID.<hostBundleID>, what signing granted the main
- //    app, independent of the appex id.
+ // The host profile's application-identifier is always read,
+ // but only for the group-scan log (profileAppID=) and as the
+ // fallback below: it is the certificate profile's own id
+ // (TEAMID.<profileID>), NOT necessarily the installed main
+ // app's id, so it must never outrank the host Info.plist
+ // (v2.7 test6, see the header note).
+ var profileAppID="-"
  let profileURL=hostURL.appendingPathComponent("embedded.mobileprovision")
  if let raw=try? Data(contentsOf:profileURL),
     let start=raw.range(of:Data("<?xml".utf8)),
@@ -95,22 +111,35 @@ func hostBundleID()->String{
     let appID=ent["application-identifier"] as? String,
     let dot=appID.firstIndex(of:"."){
   let bid=String(appID[appID.index(after:dot)...])
-  if !bid.isEmpty && !bid.contains("*"){ return bid }
+  if !bid.isEmpty{ profileAppID=bid }
  }
- // 2) Host bundle Info.plist CFBundleIdentifier.
- if let host=Bundle(url:hostURL),let bid=host.bundleIdentifier,!bid.isEmpty{ return bid }
+ // 1) Host bundle Info.plist CFBundleIdentifier: the real
+ //    main-app id (signing rewrites the plist with the id),
+ //    identical to the bridge/settings NSBundle.mainBundle id.
+ if let host=Bundle(url:hostURL),let bid=host.bundleIdentifier,!bid.isEmpty{
+  return (bid,"plist",profileAppID)
+ }
+ // 2) Profile application-identifier, only when the plist
+ //    could not be read.
+ if profileAppID != "-" && !profileAppID.contains("*"){
+  return (profileAppID,"profile",profileAppID)
+ }
  // 3) Last resort: strip ".widget" from the appex's own id
  //    (correct only when identifiers were changed together).
  let own=Bundle.main.bundleIdentifier ?? ""
- if own.hasSuffix(".widget"){ return String(own.dropLast(".widget".count)) }
- return own
+ if own.hasSuffix(".widget"){
+  return (String(own.dropLast(".widget".count)),"suffix",profileAppID)
+ }
+ return (own,"own",profileAppID)
 }
+func hostBundleID()->String{ hostBundleIDInfo().id }
 struct GroupResolution{let id:String;let source:String;let detail:String}
 func resolveGroup(_ fallback:String)->GroupResolution{
  let (alt,profile)=entitledGroups()
  var entitled=alt
  for g in profile where !entitled.contains(g){ entitled.append(g) }
- let bundleID=hostBundleID()
+ let hostInfo=hostBundleIDInfo()
+ let bundleID=hostInfo.id
  let choiceKey=bundleID.isEmpty ? "widgetGroupChoice" : "widgetGroupChoice.\(bundleID)"
  let stampKey=bundleID.isEmpty ? "widgetGroupChoiceStamp" : "widgetGroupChoiceStamp.\(bundleID)"
  func scan(_ ck:String,_ sk:String)->(found:Bool,best:String?,markers:[String]){
@@ -142,7 +171,7 @@ func resolveGroup(_ fallback:String)->GroupResolution{
  else if let g=profile.first{ id=g; source="profile" }
  else{ id=fallback; source="fallback" }
  let container=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:id) != nil
- let detail="bundle=\(bundleID) appexBundle=\(Bundle.main.bundleIdentifier ?? "-") markerKey=\(choiceKey) legacyMarker=\(legacyUsed) alt=[\(alt.joined(separator:","))] profile=[\(profile.joined(separator:","))] markers=[\(markers.joined(separator:","))] chosen=\(id) src=\(source) container=\(container)"
+ let detail="bundle=\(bundleID) hostIDSrc=\(hostInfo.src) profileAppID=\(hostInfo.profileAppID) appexBundle=\(Bundle.main.bundleIdentifier ?? "-") markerKey=\(choiceKey) legacyMarker=\(legacyUsed) alt=[\(alt.joined(separator:","))] profile=[\(profile.joined(separator:","))] markers=[\(markers.joined(separator:","))] chosen=\(id) src=\(source) container=\(container)"
  return GroupResolution(id:id,source:source,detail:detail)
 }
 func resolvedGroupID(_ fallback:String)->(String,String){
