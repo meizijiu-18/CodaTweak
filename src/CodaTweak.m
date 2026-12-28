@@ -3874,7 +3874,7 @@ static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
         @[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0],
         @[@6,@5,@4,@2,@0,@0,@0,@0,@1,@2],
         @[@-2,@-1,@0,@2,@4,@4,@3,@2,@1,@0],
-        @[@-3,@-2,@-1,@0,@3,@4,@5,@4,@2,@1],
+        @[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0],
         @[@0,@2,@3,@2,@1,@2,@3,@2,@3,@3],
         @[@5,@4,@2,@-1,@-2,@-1,@1,@3,@4,@5],
         @[@5,@4,@3,@2,@-1,@-1,@0,@2,@3,@4],
@@ -3889,14 +3889,13 @@ static float CodaEQPreamp(void) {
 // Presets carry their own preamp (moumusic behaviour: tapping a
 // preset applies bands + preamp together, e.g. 低音增强 +4.5).
 static NSArray<NSNumber *> *CodaEQPresetPreamps(void) {
-    return @[@0, @4.5, @1.5, @1.5, @2, @2.5, @0, @1, @3];
+    return @[@0, @4.5, @1.5, @7, @2, @2.5, @0, @1, @3];
 }
-// test6 reverb amount, percent 0-100, 0 = off. Only 汽水
-// carries a default: a light room tail (18% wet, medium room)
-// -- enough atmosphere without washing the close vocal
-// forwardness the curve gives. Every other preset stays dry.
+// test6 reverb amount, percent 0-100, 0 = off. Every preset
+// stays dry; 汽水 is flat bands + preamp +7 only (owner
+// direction test10: all-zero bands/reverb, preamp +7).
 static NSArray<NSNumber *> *CodaEQPresetReverb(void) {
-    return @[@0, @0, @0, @18, @0, @0, @0, @0, @0];
+    return @[@0, @0, @0, @0, @0, @0, @0, @0, @0];
 }
 static float CodaEQReverb(void) {
     float v = [[NSUserDefaults standardUserDefaults] floatForKey:kEQReverbDefaultsKey];
@@ -4517,7 +4516,7 @@ static void CodaInstallEqualizerHooks(void) {
     // 混响
     UIView *reverbCard = [self card];
     UILabel *st = [self label:@"混响" size:18 weight:UIFontWeightSemibold color:[UIColor labelColor]];
-    UILabel *ss = [self label:@"0 为关闭，汽水预设带默认值" size:14 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
+    UILabel *ss = [self label:@"0 为关闭" size:14 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
     UILabel *rvt = [self label:@"混响强度" size:16 weight:UIFontWeightRegular color:[UIColor labelColor]];
     self.reverbValue = [self label:@"0%" size:15 weight:UIFontWeightRegular color:[UIColor secondaryLabelColor]];
     self.reverbSlider = [[UISlider alloc] init];
