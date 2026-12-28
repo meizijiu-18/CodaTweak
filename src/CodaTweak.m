@@ -4495,12 +4495,12 @@ static void CodaInstallEqualizerHooks(void) {
     self.enableSubtitle.text = on ? @"正在对播放音频实时处理" : @"关闭后保持原始音频";
     float preamp = CodaEQPreamp();
     self.preampSlider.value = preamp;
-    self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", preamp];
+    self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", preamp == 0 ? 0 : preamp];
     self.preampValue.textColor = [self valueColor:preamp];
     NSArray<NSNumber *> *gains = CodaEQGains();
     for (NSInteger i = 0; i < 10; i++) {
         self.bandSliders[i].value = gains[i].floatValue;
-        self.bandValues[i].text = [NSString stringWithFormat:@"%+.1f dB", gains[i].floatValue];
+        self.bandValues[i].text = [NSString stringWithFormat:@"%+.1f dB", gains[i].floatValue == 0 ? 0 : gains[i].floatValue];
         self.bandValues[i].textColor = [self valueColor:gains[i].floatValue];
     }
     self.curveView.gains = gains;
@@ -4521,7 +4521,10 @@ static void CodaInstallEqualizerHooks(void) {
         UIButton *tapBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         tapBtn.tag = i; tapBtn.translatesAutoresizingMaskIntoConstraints = NO;
         [tapBtn addTarget:self action:@selector(customPresetTapped:) forControlEvents:UIControlEventTouchUpInside];
-        UILabel *nameLabel = [self label:list[i][@"name"] size:16 weight:UIFontWeightRegular color:[UIColor labelColor]];
+        BOOL isCurrent = [current isEqualToString:list[i][@"name"]];
+        UILabel *nameLabel = [self label:list[i][@"name"] size:16
+            weight:isCurrent ? UIFontWeightSemibold : UIFontWeightRegular
+            color:[UIColor labelColor]];
         nameLabel.numberOfLines = 1;
         nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         nameLabel.userInteractionEnabled = NO;
@@ -4580,6 +4583,7 @@ static void CodaInstallEqualizerHooks(void) {
 }
 - (void)preampChanged:(UISlider *)sender {
     float v = roundf(sender.value * 2) / 2.0f;
+    if (v == 0) v = 0; // avoid -0.0 display
     sender.value = v;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setFloat:v forKey:kEQPreampDefaultsKey];
@@ -4592,6 +4596,7 @@ static void CodaInstallEqualizerHooks(void) {
 }
 - (void)bandChanged:(UISlider *)sender {
     float v = roundf(sender.value * 2) / 2.0f;
+    if (v == 0) v = 0; // avoid -0.0 display
     sender.value = v;
     BOOL hadPreset = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey] != nil;
     NSMutableArray<NSNumber *> *gains = CodaEQGains();
