@@ -4531,6 +4531,7 @@ static void CodaInstallEqualizerHooks(void) {
         UILabel *check = [self label:[current isEqualToString:list[i][@"name"]] ? @"✓" : @""
             size:16 weight:UIFontWeightSemibold color:[UIColor labelColor]];
         check.userInteractionEnabled = NO;
+        check.tag = 9001;
         UIButton *del = [UIButton buttonWithType:UIButtonTypeSystem];
         [del setImage:[UIImage systemImageNamed:@"trash"] forState:UIControlStateNormal];
         del.tintColor = [UIColor secondaryLabelColor];
@@ -4567,6 +4568,19 @@ static void CodaInstallEqualizerHooks(void) {
         [self.customRows addArrangedSubview:rowView];
     }
 }
+// Drag-time selection update WITHOUT rebuilding the custom
+// list (rebuilding removed/re-added rows and flashed the whole
+// custom section while sliding, user video 2026-12-28).
+- (void)refreshCustomSelectionOnly {
+    NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
+    NSArray<NSDictionary *> *list = CodaEQCustomPresets();
+    NSArray<UIView *> *rows = self.customRows.arrangedSubviews;
+    for (NSInteger i = 0; i < (NSInteger)rows.count && i < (NSInteger)list.count; i++) {
+        UILabel *check = [rows[i] viewWithTag:9001];
+        if ([check isKindOfClass:[UILabel class]])
+            check.text = [current isEqualToString:list[i][@"name"]] ? @"✓" : @"";
+    }
+}
 - (void)saveGains:(NSArray<NSNumber *> *)gains preset:(NSString *)preset reason:(NSString *)reason {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setObject:gains forKey:kEQGainsDefaultsKey];
@@ -4591,7 +4605,7 @@ static void CodaInstallEqualizerHooks(void) {
     [d removeObjectForKey:kEQPresetDefaultsKey];
     self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", v];
     self.preampValue.textColor = [self valueColor:v];
-    if (hadPreset) { [self refreshPresetSelectionOnly]; [self rebuildCustomRows]; }
+    if (hadPreset) { [self refreshPresetSelectionOnly]; [self refreshCustomSelectionOnly]; }
     CodaEQApplyAll(@"preamp");
 }
 - (void)bandChanged:(UISlider *)sender {
@@ -4605,7 +4619,7 @@ static void CodaInstallEqualizerHooks(void) {
     self.bandValues[sender.tag].text = [NSString stringWithFormat:@"%+.1f dB", v];
     self.bandValues[sender.tag].textColor = [self valueColor:v];
     self.curveView.gains = gains;
-    if (hadPreset) { [self refreshPresetSelectionOnly]; [self rebuildCustomRows]; }
+    if (hadPreset) { [self refreshPresetSelectionOnly]; [self refreshCustomSelectionOnly]; }
 }
 - (void)refreshPresetSelectionOnly {
     NSString *current = [[NSUserDefaults standardUserDefaults] stringForKey:kEQPresetDefaultsKey];
