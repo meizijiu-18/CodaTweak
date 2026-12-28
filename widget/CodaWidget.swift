@@ -35,19 +35,25 @@ import AppIntents
 // main-app id, the same NSBundle.mainBundle id the bridge and
 // settings use for their marker key, even when the appex id
 // was not rewritten to <main>.widget (identifier misalignment).
-// The host profile's application-identifier is only a fallback
-// when the plist cannot be read: that value is the certificate
-// profile's OWN id (TEAMID.<profileID>), not necessarily the
-// installed main app's id. Device evidence (2026-12-28): two
-// Codas signed with one certificate authorising the same
-// groups both carried that profile, so test5 reading it first
-// gave both appexes the same marker key, different from the
-// bridge's per-app key - switching one Coda moved both
-// widgets and the other Coda's switch never connected. Only
-// after plist and profile do we strip a ".widget" suffix from
-// the appex's own id. The group-scan log carries hostIDSrc=
-// and profileAppID= so one log proves bridge bundle, appex
-// bundle and markerKey now agree.
+// The host profile's application-identifier is NEVER used as
+// the host id, not even as a fallback: that value is the
+// certificate profile's OWN id (TEAMID.<profileID>), not
+// necessarily the installed main app's id. Device evidence
+// (2026-12-28): two Codas signed with one certificate
+// authorising the same groups both carried that profile, so
+// test5 reading it first gave both appexes the same marker
+// key, different from one bridge's per-app key - switching
+// the Coda whose main id equals the profile id moved both
+// widgets, the other Coda's switch never connected. The
+// decisive group-scan line showed appexBundle=<other>.widget
+// while bundle= and markerKey= carried the profile id,
+// chosen=.2, legacyMarker=false (not a legacy-marker issue).
+// If the plist cannot be read, strip a ".widget" suffix from
+// the appex's own id; nothing else. profileAppID= stays in
+// the group-scan log for comparison only, and hostIDSrc=
+// (plist/suffix/own) proves which route produced bundle=, so
+// one log proves bridge bundle, appex bundle and markerKey
+// now agree.
 // v2.7 test3: device evidence (2026-12-27) - after switching the
 // main app to group .2 (manual, entitled=5) the home-screen
 // widget showed no data and taps only opened the app; switching
@@ -94,12 +100,12 @@ func entitledGroups()->(alt:[String],profile:[String]){
 }
 func hostBundleIDInfo()->(id:String,src:String,profileAppID:String){
  let hostURL=Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
- // The host profile's application-identifier is always read,
- // but only for the group-scan log (profileAppID=) and as the
- // fallback below: it is the certificate profile's own id
- // (TEAMID.<profileID>), NOT necessarily the installed main
- // app's id, so it must never outrank the host Info.plist
- // (v2.7 test6, see the header note).
+ // The host profile's application-identifier is read ONLY
+ // for the group-scan log (profileAppID= comparison): it is
+ // the certificate profile's own id (TEAMID.<profileID>), NOT
+ // necessarily the installed main app's id, so it is never
+ // used as the host id, not even as a fallback (v2.7 test6,
+ // see the header note).
  var profileAppID="-"
  let profileURL=hostURL.appendingPathComponent("embedded.mobileprovision")
  if let raw=try? Data(contentsOf:profileURL),
@@ -119,12 +125,7 @@ func hostBundleIDInfo()->(id:String,src:String,profileAppID:String){
  if let host=Bundle(url:hostURL),let bid=host.bundleIdentifier,!bid.isEmpty{
   return (bid,"plist",profileAppID)
  }
- // 2) Profile application-identifier, only when the plist
- //    could not be read.
- if profileAppID != "-" && !profileAppID.contains("*"){
-  return (profileAppID,"profile",profileAppID)
- }
- // 3) Last resort: strip ".widget" from the appex's own id
+ // 2) Plist unreadable: strip ".widget" from the appex's own id
  //    (correct only when identifiers were changed together).
  let own=Bundle.main.bundleIdentifier ?? ""
  if own.hasSuffix(".widget"){
