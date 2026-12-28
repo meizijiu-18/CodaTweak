@@ -3871,7 +3871,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.7 测试版13";
+    self.title = @"CodaTweak v2.7 测试版14";
     return self;
 }
 
@@ -10288,6 +10288,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
     if (![self isPortraitInterface]) return;
     if (self.revealRetryPending) return;
+    // v2.7 test14: never re-enter the open chain while a sheet
+    // (Now Playing) is already presenting/presented — the drawn
+    // path has this guard (drawnActionsAllowed), Safari did not.
+    UIViewController *presentedVC = self.tabBarController.presentedViewController;
+    if (presentedVC && !presentedVC.isBeingDismissed) {
+        [self diagLog:@"FG breadcrumb player-tap skip style=safari presented=%@",
+            CodaShortClassName([presentedVC class])];
+        return;
+    }
     UIWindow *window = (UIWindow *)tap.view;
     if (![window isKindOfClass:[UIWindow class]]) window = [self hostWindow];
     if (!window) return;
@@ -10891,10 +10900,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     void *box[2];
     box[0] = (__bridge void *)svc;
     box[1] = NULL;
-    [self diagLog:@"TAP publisher send showNowPlaying=true closure=%p", (void *)closureAddr];
+    [self diagLog:@"FG breadcrumb player-tap route=publisher-send begin closure=%p", (void *)closureAddr];
     typedef void (*MiniPlayerSetClosureFn)(void *);
     MiniPlayerSetClosureFn fn = (MiniPlayerSetClosureFn)closureAddr;
+    CFAbsoluteTime sendStart = CFAbsoluteTimeGetCurrent();
     fn((void *)box);
+    [self diagLog:@"FG breadcrumb player-tap route=publisher-send end elapsedMs=%.1f",
+        (CFAbsoluteTimeGetCurrent() - sendStart) * 1000.0];
     // LATENCY FIX: verify synchronously — the key-path setter updates
     // the value synchronously, so the getter must read true right
     // away. YES means Now Playing is opening; the caller stops here.
@@ -15569,7 +15581,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     BOOL modalUp = tabs.presentedViewController != nil;
     if (modalUp != self.drawnModalSuspended) {
         self.drawnModalSuspended = modalUp;
-        [self diagLog:@"FG DRAWN modal %@", modalUp ? @"suspend" : @"resume"];
+        [self diagLog:@"FG breadcrumb modal-present %@ presented=%@", modalUp ? @"begin" : @"end", tabs.presentedViewController ? CodaShortClassName([tabs.presentedViewController class]) : @"-"];
         if (!modalUp) {
             // Resume IMMEDIATELY on this frame (drawn12): host
             // back above the tab view, visible, interactive,
@@ -16100,7 +16112,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (tap.state != UIGestureRecognizerStateEnded) return;
     if (![self drawnActionsAllowed]) return;
     [self drawnLogFirstGestureAfterResume:@"tap"];
-    [self diagLog:@"FG DRAWN player-tap collapsed=%d", (int)self.drawnCollapsed];
+    [self diagLog:@"FG breadcrumb player-tap begin style=scroll-collapse collapsed=%d presented=%@", (int)self.drawnCollapsed, self.tabBarController.presentedViewController ? CodaShortClassName([self.tabBarController.presentedViewController class]) : @"-"];
     if ([self isShowNowPlayingFlagSet]) {
         [self diagLog:@"FG DRAWN player-tap already open, skip"];
         return;
