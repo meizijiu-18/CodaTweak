@@ -53,6 +53,7 @@ static NSArray<NSString *> *cwbProfileGroups=nil;
 static NSArray<NSString *> *cwbEntitledGroups=nil;
 static NSString *cwbCurrentGroup=nil;
 static NSString *cwbPendingMarkerMigrationLog=nil;
+static double cwbGroupResolvedAt=0;
 static void blog(NSString *msg);
 static int CWBWriteGroupChoiceMarker(NSString *choice, double stamp);
 static NSString *CWBHostBundleID(void){
@@ -170,15 +171,34 @@ static NSString *CWBManualGroupChoice(void){
  return [legacy isEqualToString:@"auto"]?nil:legacy;
 }
 static NSString *WG(void){
- if(!cwbCurrentGroup){
+ // v2.7 test5: re-resolve at most once a second instead of
+ // caching for the process lifetime. Owner evidence: with the
+ // old global marker, changing one Coda moved the other Coda's
+ // widget (appex re-resolves per load) while that app's
+ // settings/bridge kept showing/writing the cached old group -
+ // settings, bridge and appex disagreed. Per-app markers stop
+ // the other app causing this; the TTL re-resolution also
+ // keeps this process honest if its own marker ever changes
+ // under it. One scan per second is bounded (entitled groups'
+ // defaults only; enumeration stays cached).
+ double now=[NSDate date].timeIntervalSince1970;
+ if(!cwbCurrentGroup || now-cwbGroupResolvedAt>=1.0){
   NSString *manual=CWBManualGroupChoice();
-  if(manual){ cwbCurrentGroup=[manual copy]; cwbGroupSource=@"manual"; }
-  else { cwbCurrentGroup=[CWBDefaultGroupID() copy]; cwbGroupSource=CWBDefaultGroupSource(); }
+  NSString *resolved=manual?:CWBDefaultGroupID();
+  NSString *source=manual?@"manual":CWBDefaultGroupSource();
+  BOOL changed=cwbCurrentGroup && ![resolved isEqualToString:cwbCurrentGroup];
+  NSString *previous=cwbCurrentGroup;
+  cwbCurrentGroup=[resolved copy];
+  cwbGroupSource=[source copy];
+  cwbGroupResolvedAt=now;
   if(cwbPendingMarkerMigrationLog){
    NSString *msg=cwbPendingMarkerMigrationLog;
    cwbPendingMarkerMigrationLog=nil;
    blog(msg);
   }
+  if(changed) blog([NSString stringWithFormat:
+   @"group-reresolve from=%@ to=%@ groupSrc=%@ bundle=%@ markerKey=%@",
+   previous,resolved,source,CWBHostBundleID(),CWBMarkerChoiceKey()]);
  }
  return cwbCurrentGroup;
 }
@@ -695,6 +715,7 @@ BOOL CWBSwitchWidgetGroup(NSString *target){
  // 4) Flip this process, then re-push state + rebuild timeline.
  cwbCurrentGroup=[target copy];
  cwbGroupSource=@"manual";
+ cwbGroupResolvedAt=[NSDate date].timeIntervalSince1970;
  loadHandledStamp();
  blog([NSString stringWithFormat:@"group-switch done from=%@ to=%@ markerGroups=%d stamp=%.3f group=%@ groupSrc=%@ bundle=%@ markerKey=%@",from,target,markerGroups,stamp,WG(),WGSource(),CWBHostBundleID(),CWBMarkerChoiceKey()]);
  lastForceRefreshFg=0; lastForceRefreshBg=0;
@@ -736,6 +757,7 @@ BOOL CWBResetWidgetGroupToDefault(void){
  int markerGroups=CWBWriteGroupChoiceMarker(@"auto",stamp);
  cwbCurrentGroup=[target copy];
  cwbGroupSource=[targetSource copy];
+ cwbGroupResolvedAt=[NSDate date].timeIntervalSince1970;
  loadHandledStamp();
  // Logged after the flip so the final group's bridge-log.txt
  // holds triggered (copied over by the migration) +

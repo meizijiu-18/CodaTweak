@@ -26,10 +26,13 @@ import AppIntents
 // authorised for the same groups keep separate choices. The
 // host id is read from the host bundle itself: this appex lives
 // at <Host>.app/PlugIns/CodaWidget.appex, so two levels up is
-// the host bundle and its Info.plist CFBundleIdentifier is the
-// real main-app id even when the appex id was not rewritten to
-// <main>.widget (identifier misalignment). Only if that read
-// fails do we fall back to stripping a ".widget" suffix from
+// host bundle. First choice is the host profile's
+// application-identifier (TEAMID.<hostID>; the host
+// embedded.mobileprovision is already read for groups), then
+// the host bundle's Info.plist CFBundleIdentifier - both give
+// the real main-app id even when the appex id was not
+// rewritten to <main>.widget (identifier misalignment). Only
+// then do we fall back to stripping a ".widget" suffix from
 // the appex's own id. The legacy global marker is read only
 // when this app has no marker of its own yet (upgrade adoption;
 // the bridge migrates it to the per-app keys on first run).
@@ -79,7 +82,25 @@ func entitledGroups()->(alt:[String],profile:[String]){
 }
 func hostBundleID()->String{
  let hostURL=Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+ // 1) Host provisioning profile application-identifier:
+ //    TEAMID.<hostBundleID>, what signing granted the main
+ //    app, independent of the appex id.
+ let profileURL=hostURL.appendingPathComponent("embedded.mobileprovision")
+ if let raw=try? Data(contentsOf:profileURL),
+    let start=raw.range(of:Data("<?xml".utf8)),
+    let end=raw.range(of:Data("</plist>".utf8),options:.backwards),
+    let root=try? PropertyListSerialization.propertyList(
+      from:raw.subdata(in:start.lowerBound..<end.upperBound),options:[],format:nil) as? [String:Any],
+    let ent=root["Entitlements"] as? [String:Any],
+    let appID=ent["application-identifier"] as? String,
+    let dot=appID.firstIndex(of:"."){
+  let bid=String(appID[appID.index(after:dot)...])
+  if !bid.isEmpty && !bid.contains("*"){ return bid }
+ }
+ // 2) Host bundle Info.plist CFBundleIdentifier.
  if let host=Bundle(url:hostURL),let bid=host.bundleIdentifier,!bid.isEmpty{ return bid }
+ // 3) Last resort: strip ".widget" from the appex's own id
+ //    (correct only when identifiers were changed together).
  let own=Bundle.main.bundleIdentifier ?? ""
  if own.hasSuffix(".widget"){ return String(own.dropLast(".widget".count)) }
  return own
@@ -441,7 +462,7 @@ struct Provider:TimelineProvider{
   // got no ack (tapLink flag set by the intent).
   let hbAge=hbAge0
   let tapLink=(!playing) && (hbAge>3 || (d?.bool(forKey:"tapLink") ?? false))
-  let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(gid) groupSrc=\(scan.source) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
+  let plog="\(playing)|\(tapLink)|\(stalePlaying)|\(d?.string(forKey:"title") ?? "")|\(stamp)"; if plog != lastProviderLog{ lastProviderLog=plog; wlog("provider load tapMode=\(playing ? "pause-button" : (tapLink ? "paused-link-open" : "paused-direct-play")) heartbeatAge=\(String(format:"%.2f",hbAge)) playing=\(playing) sharedPlaying=\(sharedPlaying) stalePlaying=\(stalePlaying) title=\(d?.string(forKey:"title") ?? "") artist=\(d?.string(forKey:"artist") ?? "") album=\(d?.string(forKey:"album") ?? "") stampAge=\(date.timeIntervalSince1970-stamp) elapsed=\(el) dur=\(dur) endOffset=\(dur>0 ? date.timeIntervalSince1970-(stamp+(dur-base)) : -999) reloadDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"reloadFireStamp") ?? 0)) policyDelay=\(date.timeIntervalSince1970-(d?.double(forKey:"nextPolicyStamp") ?? date.timeIntervalSince1970)) group=\(gid) groupSrc=\(scan.source) bundle=\(hostBundleID()) markerKey=widgetGroupChoice.\(hostBundleID()) container=\(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid) != nil) cover=\(img != nil) coverName=\(d?.string(forKey:"coverName") ?? "") ios=\(ProcessInfo.processInfo.operatingSystemVersionString)") }
   return Entry(date:date,title:d?.string(forKey:"title") ?? "暂无播放",artist:d?.string(forKey:"artist") ?? "Coda",album:d?.string(forKey:"album") ?? "",elapsed:el,duration:dur,playing:playing,cover:img,tapLink:tapLink,bgMode:min(max(d?.object(forKey:"widgetBackgroundMode") == nil ? 3 : (d?.integer(forKey:"widgetBackgroundMode") ?? 3),0),3),spinMode:min(max(d?.object(forKey:"widgetSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetSpinMode") ?? 2),0),2),lyric:playing ? (d?.string(forKey:"lyricLine") ?? "") : "",showLyrics:d?.bool(forKey:"widgetLyricsEnabled") ?? false,tapLyricSkip:tapLyricSkip,mediumSpinMode:min(max(d?.object(forKey:"widgetMediumSpinMode") == nil ? 0 : (d?.integer(forKey:"widgetMediumSpinMode") ?? 0),0),2),squareCover:(d?.object(forKey:"widgetMediumSquareCover") == nil ? true : (d?.bool(forKey:"widgetMediumSquareCover") ?? true)),largeSpinMode:min(max(d?.object(forKey:"widgetLargeSpinMode") == nil ? 2 : (d?.integer(forKey:"widgetLargeSpinMode") ?? 2),0),2))
  }
 
