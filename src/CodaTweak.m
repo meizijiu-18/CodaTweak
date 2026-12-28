@@ -5199,6 +5199,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                     usingBlock:^(NSNotification *note) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.enabled) return;
+            [strongSelf diagLog:[NSString stringWithFormat:
+                @"FG breadcrumb app-state %@",
+                [note.name isEqualToString:
+                    UIApplicationWillResignActiveNotification]
+                    ? @"resign-active" : @"background"]];
             [strongSelf removeAllPluginHostsForLandscape:
                 [note.name isEqualToString:
                     UIApplicationWillResignActiveNotification]
@@ -8863,7 +8868,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                       action:@selector(dismissSettingsPage)];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     UIViewController *top = [self topViewController];
-    if (top) [top presentViewController:nav animated:YES completion:nil];
+    // Breadcrumb (2026-12-28 intermittent scene-update watchdog,
+    // no plugin frames in ips): mark panel presentation begin/end
+    // so a recurrence log shows whether it died mid-transition.
+    [self diagLog:[NSString stringWithFormat:
+        @"FG breadcrumb panel-present begin top=%@",
+        top ? NSStringFromClass([top class]) : @"nil"]];
+    if (top) {
+        __weak typeof(self) weakSelf = self;
+        [top presentViewController:nav animated:YES completion:^{
+            [weakSelf diagLog:@"FG breadcrumb panel-present end"];
+        }];
+    }
 }
 
 /// Push the plugin settings page onto the Settings page's navigation
