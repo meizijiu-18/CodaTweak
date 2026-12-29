@@ -4817,7 +4817,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版19";
+    self.title = @"CodaTweak v2.8 测试版20";
     return self;
 }
 
@@ -7112,61 +7112,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             setTop = YES;
         }
     }
-    // test19 (no backing view, owner direction): the SwiftUI
-    // sheet content can be evaluated before the present hook
-    // sets the opaque gate, baking a clear systemBackground
-    // into its first frames; SwiftUI also nils the root
-    // view backgroundColor again after will-appear (test18
-    // log: rootAlpha=-1 on every apply), so root paint alone
-    // flashes transparent during the present animation and
-    // after a home->return. Paint the EXISTING sheet card
-    // view (the presented view's superview, when it hugs the
-    // presented view and is not the window) opaque instead:
-    // no added view, nothing covers the content, and the
-    // card area can never show the page underneath. Player
-    // page keeps test16 behaviour (gate is NO for it).
-    CGFloat superAlpha = -1;
-    BOOL setSuper = NO;
-    UIView *card = vc.view.superview;
-    if (CodaCustomBgPresentedOpaque && card &&
-        ![card isKindOfClass:[UIWindow class]] &&
-        fabs(card.bounds.size.width - vc.view.frame.size.width) < 2.0 &&
-        fabs(card.bounds.size.height - vc.view.frame.size.height) < 2.0) {
-        UIColor *cardBg = card.backgroundColor;
-        if (cardBg) [cardBg getRed:NULL green:NULL blue:NULL alpha:&superAlpha];
-        if (!cardBg || superAlpha < 0.98) {
-            card.backgroundColor = opaqueBase;
-            setSuper = YES;
-        }
-    }
-    // Force the SwiftUI drawing layer to re-render now that
-    // the gate is set, so a clear base baked in before the
-    // present hook is replaced before the next frame.
-    BOOL redraw = NO;
-    if (CodaCustomBgPresentedOpaque &&
-        ([phase isEqualToString:@"will-appear"] ||
-         [phase isEqualToString:@"did-appear"] ||
-         [phase isEqualToString:@"foreground"])) {
-        NSMutableArray<UIView *> *stack =
-            [NSMutableArray arrayWithObject:vc.view];
-        NSInteger budget = 400;
-        while (stack.count > 0 && budget-- > 0) {
-            UIView *v = stack.lastObject;
-            [stack removeLastObject];
-            [v setNeedsDisplay];
-            for (UIView *sub in v.subviews) [stack addObject:sub];
-        }
-        [vc.view setNeedsLayout];
-        [vc.view layoutIfNeeded];
-        redraw = YES;
-    }
-    if (setRoot || setTop || setSuper || redraw ||
+    // test20: test19 card paint + forced redraw removed
+    // (owner verdict: still flashed). The flash source was
+    // upstream: a baked clear colour object plus the apply
+    // walk clearing the presented chain's ancestor
+    // containers (test19 log: card superAlpha 1.00 -> 0.00
+    // after apply). Both are fixed at the source now
+    // (dynamic colour, walk exclusion); root/top paint
+    // above remains as the v2.6 panel base.
+    if (setRoot || setTop ||
         [phase isEqualToString:@"will-appear"]) {
-        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f superAlpha=%.2f presentedOpaque=%d redraw=%d action=%@",
+        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@",
             phase ?: @"-", CodaShortClassName([vc class]),
             CodaShortClassName([top class]), rootAlpha, topAlpha,
-            superAlpha, (int)CodaCustomBgPresentedOpaque, (int)redraw,
-            setSuper ? @"set-card" :
+            (int)CodaCustomBgPresentedOpaque,
             setRoot && setTop ? @"set-root+top" :
             setRoot ? @"set-root" : setTop ? @"set-top" : @"none"];
     }
@@ -7430,16 +7389,28 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
     UITraitCollection *trait = window.traitCollection;
     CGSize winSize = window.bounds.size;
-    NSInteger visited = 0, cleared = 0, suspect = 0;
+    NSInteger visited = 0, cleared = 0, suspect = 0, panelSkip = 0;
     // v2.6 test2: presented pages (plugin settings, Coda settings,
     // sheets) stay opaque — never clear inside a presented
     // subtree, and restore anything an earlier apply cleared
     // there. Main tab pages are not presented, so they still
     // clear. Exiting settings re-applies and the image is back.
     NSMutableArray<UIView *> *presentedRoots = [NSMutableArray array];
+    // test20: also protect the presented chain's ANCESTOR
+    // containers (sheet card / transition views between the
+    // presented view and the window). The walk used to
+    // clear their neutral opaque base (test19 log: card
+    // alpha 1.00 -> 0.00 after apply), flashing the page
+    // underneath through the panel.
+    NSMutableSet<UIView *> *presentedAncestors = [NSMutableSet set];
     for (UIViewController *vc = window.rootViewController.presentedViewController;
          vc; vc = vc.presentedViewController) {
-        if (vc.view) [presentedRoots addObject:vc.view];
+        if (vc.view) {
+            [presentedRoots addObject:vc.view];
+            for (UIView *anc = vc.view.superview;
+                 anc && anc != window; anc = anc.superview)
+                [presentedAncestors addObject:anc];
+        }
     }
     [self updateCustomBgTextColorWithImage:image window:window
                                  presented:presentedRoots.count > 0];
@@ -7457,7 +7428,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (presentedRoots.count > 0 && self.customBgClearedViews) {
         for (UIView *view in [self.customBgClearedViews keyEnumerator].allObjects) {
-            BOOL inPresented = NO;
+            BOOL inPresented = [presentedAncestors containsObject:view];
             for (UIView *root in presentedRoots) {
                 if (view == root || [view isDescendantOfView:root]) {
                     inPresented = YES; break;
@@ -7482,7 +7453,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [stack removeLastObject];
         if (view == self.customBgImageView ||
             view == self.customBgBlurPreviewView) continue;
-        if ([presentedRoots containsObject:view]) continue;
+        if ([presentedRoots containsObject:view]) { panelSkip++; continue; }
+        if ([presentedAncestors containsObject:view]) {
+            panelSkip++;
+            for (UIView *sub in view.subviews) [stack addObject:sub];
+            continue;
+        }
         visited++;
         NSString *cls = NSStringFromClass([view class]);
         // Never touch: plugin hosts, alerts, cells (cards and
@@ -7558,10 +7534,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         ? self.tabBarController.selectedIndex : -1;
     UIViewController *top = window.rootViewController;
     while (top.presentedViewController) top = top.presentedViewController;
-    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
+    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld style=%@ cleared=%ld visited=%ld panelSkip=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
         reason ?: @"-", CodaShortClassName([top class]), (long)tab,
         trait.userInterfaceStyle == UIUserInterfaceStyleDark ? @"dark" : @"light",
-        (long)cleared, (long)visited, (long)suspect,
+        (long)cleared, (long)visited, (long)panelSkip, (long)suspect,
         image.size.width, image.size.height,
         self.customBgImageView.frame.origin.x,
         self.customBgImageView.frame.origin.y,
@@ -19281,9 +19257,30 @@ static void CodaInstallNowPlayingInfoSwizzle(void) {
 
 @implementation UIColor (CodaTweakCustomBg)
 + (UIColor *)codaTweak_systemBackgroundColor {
-    if (CodaCustomBgClearSystemBase &&
-        !CodaCustomBgPresentedOpaque) return [UIColor clearColor];
-    return [self codaTweak_systemBackgroundColor];
+    if (!CodaCustomBgClearSystemBase)
+        return [self codaTweak_systemBackgroundColor];
+    // test20: never bake a clear colour object into a view.
+    // A SwiftUI sheet evaluated before the present hook used
+    // to capture clearColor and flash transparent (owner
+    // video 2026-12-29, test18/19). Return ONE dynamic
+    // colour instead: it resolves at draw/trait time, so
+    // ordinary pages (gate off) resolve clear over the
+    // custom image while a presented panel (gate on)
+    // resolves the real white/black base even if the
+    // colour object was captured before presentation.
+    static UIColor *dynamicBase = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dynamicBase = [UIColor colorWithDynamicProvider:
+            ^UIColor *(UITraitCollection *trait) {
+            if (CodaCustomBgClearSystemBase &&
+                !CodaCustomBgPresentedOpaque)
+                return [UIColor clearColor];
+            return trait.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? [UIColor blackColor] : [UIColor whiteColor];
+        }];
+    });
+    return dynamicBase;
 }
 /// v2.6 test3: page text follows background luminance. Only
 /// the label family flips (primary/secondary/tertiary/
