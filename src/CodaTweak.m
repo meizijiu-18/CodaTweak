@@ -2982,6 +2982,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)prepareCustomBgForLaunchDeferred:(NSNotification *)note;
 - (void)customBgEarlyApply:(NSNotification *)note;
 - (void)customBgPresentedWillAppear:(BOOL)presented;
+- (BOOL)customBgIsPlayerPresented;
 - (void)customBgWillPresentPanel:(UIViewController *)vc;
 - (void)customBgMakePresentedPanelOpaque:(UIViewController *)vc
                                    phase:(NSString *)phase;
@@ -4816,7 +4817,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版18";
+    self.title = @"CodaTweak v2.8 测试版19";
     return self;
 }
 
@@ -7003,10 +7004,29 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)customBgPresentedWillAppear:(BOOL)presented {
-    if (!presented) CodaCustomBgPresentedOpaque = NO;
+    // test19: depth-aware flag. An ordinary page will-appear
+    // under a still-presented panel (dismissal start, nested
+    // navigation) must not drop the opaque gate while any
+    // panel is alive; apply clears it once the presented
+    // chain is actually empty.
+    if (!presented) {
+        UIWindow *win = [self hostWindow] ?: [self keyWindow];
+        if (!win.rootViewController.presentedViewController)
+            CodaCustomBgPresentedOpaque = NO;
+    }
     if (!self.customBgEnabled || ![self customBgHasImage]) return;
     if (![self isPortraitInterface]) return;
     CodaCustomBgTextColorActive = !presented;
+}
+
+- (BOOL)customBgIsPlayerPresented {
+    if (CodaResolvePlayerAddresses()) {
+        uintptr_t npAddr = CodaResolveShowNowPlayingAddress();
+        id svc = CodaPlayerServiceInstance();
+        if (npAddr && svc && CodaIsValidPlayerService(svc))
+            return CodaPlayerShowNowPlaying(npAddr, svc);
+    }
+    return NO;
 }
 
 /// test18: called from the presentViewController swizzle
@@ -7022,13 +7042,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [vc isKindOfClass:[UIActivityViewController class]] ||
         [vc isKindOfClass:[PHPickerViewController class]] ||
         [vc isKindOfClass:[UIImagePickerController class]]) return;
-    BOOL player = NO;
-    if (CodaResolvePlayerAddresses()) {
-        uintptr_t npAddr = CodaResolveShowNowPlayingAddress();
-        id svc = CodaPlayerServiceInstance();
-        if (npAddr && svc && CodaIsValidPlayerService(svc))
-            player = CodaPlayerShowNowPlaying(npAddr, svc);
-    }
+    BOOL player = [self customBgIsPlayerPresented];
     CodaCustomBgPresentedOpaque = !player;
     [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=swizzle-%@",
         CodaShortClassName([vc class]),
@@ -7098,11 +7112,61 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             setTop = YES;
         }
     }
-    if (setRoot || setTop || [phase isEqualToString:@"will-appear"]) {
-        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@",
+    // test19 (no backing view, owner direction): the SwiftUI
+    // sheet content can be evaluated before the present hook
+    // sets the opaque gate, baking a clear systemBackground
+    // into its first frames; SwiftUI also nils the root
+    // view backgroundColor again after will-appear (test18
+    // log: rootAlpha=-1 on every apply), so root paint alone
+    // flashes transparent during the present animation and
+    // after a home->return. Paint the EXISTING sheet card
+    // view (the presented view's superview, when it hugs the
+    // presented view and is not the window) opaque instead:
+    // no added view, nothing covers the content, and the
+    // card area can never show the page underneath. Player
+    // page keeps test16 behaviour (gate is NO for it).
+    CGFloat superAlpha = -1;
+    BOOL setSuper = NO;
+    UIView *card = vc.view.superview;
+    if (CodaCustomBgPresentedOpaque && card &&
+        ![card isKindOfClass:[UIWindow class]] &&
+        fabs(card.bounds.size.width - vc.view.frame.size.width) < 2.0 &&
+        fabs(card.bounds.size.height - vc.view.frame.size.height) < 2.0) {
+        UIColor *cardBg = card.backgroundColor;
+        if (cardBg) [cardBg getRed:NULL green:NULL blue:NULL alpha:&superAlpha];
+        if (!cardBg || superAlpha < 0.98) {
+            card.backgroundColor = opaqueBase;
+            setSuper = YES;
+        }
+    }
+    // Force the SwiftUI drawing layer to re-render now that
+    // the gate is set, so a clear base baked in before the
+    // present hook is replaced before the next frame.
+    BOOL redraw = NO;
+    if (CodaCustomBgPresentedOpaque &&
+        ([phase isEqualToString:@"will-appear"] ||
+         [phase isEqualToString:@"did-appear"] ||
+         [phase isEqualToString:@"foreground"])) {
+        NSMutableArray<UIView *> *stack =
+            [NSMutableArray arrayWithObject:vc.view];
+        NSInteger budget = 400;
+        while (stack.count > 0 && budget-- > 0) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            [v setNeedsDisplay];
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+        [vc.view setNeedsLayout];
+        [vc.view layoutIfNeeded];
+        redraw = YES;
+    }
+    if (setRoot || setTop || setSuper || redraw ||
+        [phase isEqualToString:@"will-appear"]) {
+        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f superAlpha=%.2f presentedOpaque=%d redraw=%d action=%@",
             phase ?: @"-", CodaShortClassName([vc class]),
             CodaShortClassName([top class]), rootAlpha, topAlpha,
-            (int)CodaCustomBgPresentedOpaque,
+            superAlpha, (int)CodaCustomBgPresentedOpaque, (int)redraw,
+            setSuper ? @"set-card" :
             setRoot && setTop ? @"set-root+top" :
             setRoot ? @"set-root" : setTop ? @"set-top" : @"none"];
     }
@@ -7383,9 +7447,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // every apply (page-appear / foreground / trait). The
     // SwiftUI base itself stays opaque via the presented
     // swizzle gate set at present time. No backing view.
+    if (presentedRoots.count == 0)
+        CodaCustomBgPresentedOpaque = NO;
     for (UIViewController *pvc = window.rootViewController.presentedViewController;
          pvc; pvc = pvc.presentedViewController) {
-        [self customBgMakePresentedPanelOpaque:pvc phase:@"apply"];
+        [self customBgMakePresentedPanelOpaque:pvc
+            phase:[reason isEqualToString:@"foreground"]
+                ? @"foreground" : @"apply"];
     }
     if (presentedRoots.count > 0 && self.customBgClearedViews) {
         for (UIView *view in [self.customBgClearedViews keyEnumerator].allObjects) {
@@ -18986,6 +19054,14 @@ static BOOL CodaLensIsIntType(char t) {
 /// alongside the sheet sliding away. The manager method itself
 /// decides whether a modal is actually being dismissed.
 - (void)codaTweak_viewWillAppear:(BOOL)animated {
+    // test19: raise the opaque gate BEFORE the original
+    // will-appear for a presented non-player panel, so any
+    // SwiftUI body evaluation it triggers already reads the
+    // real systemBackground. Player page excluded as before.
+    if (self.presentingViewController != nil &&
+        ![[CodaTweakManager sharedManager] customBgIsPlayerPresented]) {
+        CodaCustomBgPresentedOpaque = YES;
+    }
     // After the exchange, this selector holds the ORIGINAL
     // implementation — this call is NOT recursion at runtime.
     [self codaTweak_viewWillAppear:animated];
