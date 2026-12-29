@@ -4806,7 +4806,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版17";
+    self.title = @"CodaTweak v2.8 测试版18";
     return self;
 }
 
@@ -7052,36 +7052,48 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         vc.view.backgroundColor = opaqueBase;
         setRoot = YES;
     }
-    // test17 (owner video/log 2026-12-29, login QR panel):
-    // setting the root view background alone is not enough
-    // for a SwiftUI sheet — its content paints
-    // Color(.systemBackground), which the clear-base swizzle
-    // returns as clear, in a drawing layer above the root
-    // background, and SwiftUI can re-apply that clear base
-    // after did-appear (apply cleared=0, rootAlpha already
-    // opaque, panel still ghosted over settings). Pad the
-    // presented root with an explicit opaque backing view
-    // as its first subview: the clear SwiftUI base then
-    // sits on an opaque layer, whatever SwiftUI resets.
-    // Re-asserted at will/did-appear and on every custom-bg
-    // apply while presented (foreground return included).
-    static const NSInteger kPanelBackingTag = 0xC0DA17;
-    UIView *backing = [vc.view viewWithTag:kPanelBackingTag];
-    if (!backing) {
-        backing = [[UIView alloc] initWithFrame:vc.view.bounds];
-        backing.tag = kPanelBackingTag;
-        backing.backgroundColor = opaqueBase;
-        backing.userInteractionEnabled = NO;
-        backing.autoresizingMask =
-            UIViewAutoresizingFlexibleWidth |
-            UIViewAutoresizingFlexibleHeight;
-        [vc.view insertSubview:backing atIndex:0];
-        setRoot = YES;
-    } else {
-        backing.frame = vc.view.bounds;
-        if (backing.superview == vc.view &&
-            vc.view.subviews.firstObject != backing) {
-            [vc.view sendSubviewToBack:backing];
+    // test18 (owner screenshot 2026-12-29, test17 blank
+    // white sheet): inserting the backing INSIDE the
+    // presented root view covered the SwiftUI content
+    // (hosting-view hierarchy), leaving an empty sheet.
+    // Put the opaque backing in the root view's SUPERVIEW,
+    // directly below the root view instead: backing ->
+    // root view (clear base) -> SwiftUI content. Content
+    // can never be covered, and the clear SwiftUI base
+    // still sits on an opaque layer. Re-asserted at
+    // will/did-appear and on every custom-bg apply while
+    // presented (foreground return, rotation included);
+    // frame tracks the root view each time. If the root
+    // has no superview yet (early will-appear), the
+    // did-appear / apply re-assert installs it.
+    static const NSInteger kPanelBackingTag = 0xC0DA18;
+    // Remove any test17-style backing left inside the root.
+    UIView *stale = [vc.view viewWithTag:0xC0DA17];
+    if (stale && stale.superview == vc.view) [stale removeFromSuperview];
+    UIView *backing = nil;
+    UIView *host = vc.view.superview;
+    if (host) {
+        for (UIView *sub in host.subviews) {
+            if (sub.tag == kPanelBackingTag) { backing = sub; break; }
+        }
+        if (!backing) {
+            backing = [[UIView alloc] initWithFrame:vc.view.frame];
+            backing.tag = kPanelBackingTag;
+            backing.backgroundColor = opaqueBase;
+            backing.userInteractionEnabled = NO;
+            backing.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            [host insertSubview:backing belowSubview:vc.view];
+            setRoot = YES;
+        } else {
+            backing.frame = vc.view.frame;
+            // Keep it directly below the root view.
+            NSUInteger bi = [host.subviews indexOfObject:backing];
+            NSUInteger vi = [host.subviews indexOfObject:vc.view];
+            if (bi != NSNotFound && vi != NSNotFound && bi > vi) {
+                [host insertSubview:backing belowSubview:vc.view];
+            }
         }
     }
     if (top != vc && top.isViewLoaded) {
@@ -7094,12 +7106,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (setRoot || setTop || [phase isEqualToString:@"will-appear"]) {
         CGFloat backingAlpha = -1;
-        [backing.backgroundColor getRed:NULL green:NULL blue:NULL
-                                  alpha:&backingAlpha];
-        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f backingAlpha=%.2f action=%@",
+        if (backing) [backing.backgroundColor getRed:NULL green:NULL
+                                                blue:NULL
+                                               alpha:&backingAlpha];
+        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f backingAlpha=%.2f place=%@ action=%@",
             phase ?: @"-", CodaShortClassName([vc class]),
             CodaShortClassName([top class]), rootAlpha, topAlpha,
             backingAlpha,
+            backing ? @"below-root" : @"no-host",
             setRoot && setTop ? @"set-root+top" :
             setRoot ? @"set-root" : setTop ? @"set-top" : @"none"];
     }
