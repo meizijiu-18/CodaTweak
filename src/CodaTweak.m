@@ -4806,7 +4806,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版16";
+    self.title = @"CodaTweak v2.8 测试版17";
     return self;
 }
 
@@ -7052,6 +7052,38 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         vc.view.backgroundColor = opaqueBase;
         setRoot = YES;
     }
+    // test17 (owner video/log 2026-12-29, login QR panel):
+    // setting the root view background alone is not enough
+    // for a SwiftUI sheet — its content paints
+    // Color(.systemBackground), which the clear-base swizzle
+    // returns as clear, in a drawing layer above the root
+    // background, and SwiftUI can re-apply that clear base
+    // after did-appear (apply cleared=0, rootAlpha already
+    // opaque, panel still ghosted over settings). Pad the
+    // presented root with an explicit opaque backing view
+    // as its first subview: the clear SwiftUI base then
+    // sits on an opaque layer, whatever SwiftUI resets.
+    // Re-asserted at will/did-appear and on every custom-bg
+    // apply while presented (foreground return included).
+    static const NSInteger kPanelBackingTag = 0xC0DA17;
+    UIView *backing = [vc.view viewWithTag:kPanelBackingTag];
+    if (!backing) {
+        backing = [[UIView alloc] initWithFrame:vc.view.bounds];
+        backing.tag = kPanelBackingTag;
+        backing.backgroundColor = opaqueBase;
+        backing.userInteractionEnabled = NO;
+        backing.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth |
+            UIViewAutoresizingFlexibleHeight;
+        [vc.view insertSubview:backing atIndex:0];
+        setRoot = YES;
+    } else {
+        backing.frame = vc.view.bounds;
+        if (backing.superview == vc.view &&
+            vc.view.subviews.firstObject != backing) {
+            [vc.view sendSubviewToBack:backing];
+        }
+    }
     if (top != vc && top.isViewLoaded) {
         UIColor *topBg = top.view.backgroundColor;
         if (topBg) [topBg getRed:NULL green:NULL blue:NULL alpha:&topAlpha];
@@ -7061,9 +7093,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         }
     }
     if (setRoot || setTop || [phase isEqualToString:@"will-appear"]) {
-        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f action=%@",
+        CGFloat backingAlpha = -1;
+        [backing.backgroundColor getRed:NULL green:NULL blue:NULL
+                                  alpha:&backingAlpha];
+        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f backingAlpha=%.2f action=%@",
             phase ?: @"-", CodaShortClassName([vc class]),
             CodaShortClassName([top class]), rootAlpha, topAlpha,
+            backingAlpha,
             setRoot && setTop ? @"set-root+top" :
             setRoot ? @"set-root" : setTop ? @"set-top" : @"none"];
     }
@@ -7339,6 +7375,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     [self updateCustomBgTextColorWithImage:image window:window
                                  presented:presentedRoots.count > 0];
+    // test17: re-assert presented-panel opacity on every
+    // apply (page-appear / foreground / trait) so a panel
+    // SwiftUI re-cleared after did-appear, or ghosted across
+    // a home-and-return, gets its opaque backing back.
+    // Logs only when it actually sets something.
+    for (UIViewController *pvc = window.rootViewController.presentedViewController;
+         pvc; pvc = pvc.presentedViewController) {
+        [self customBgMakePresentedPanelOpaque:pvc phase:@"apply"];
+    }
     if (presentedRoots.count > 0 && self.customBgClearedViews) {
         for (UIView *view in [self.customBgClearedViews keyEnumerator].allObjects) {
             BOOL inPresented = NO;
