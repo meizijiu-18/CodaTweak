@@ -7035,6 +7035,34 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([topCls hasPrefix:@"CodaPluginSettings"] ||
         [topCls hasPrefix:@"CodaCustomBg"]) return;
     if (!vc.isViewLoaded) return;
+    // test18: the Now Playing page is excluded entirely —
+    // it has its own background / custom-bg path, and the
+    // test17 backing covered it (white sheet, then black
+    // full screen on reopen, owner video 2026-12-29).
+    // Identified by the existing PlayerService
+    // showNowPlaying flag (read-only getter), not class
+    // names. Also strip any backing already installed.
+    if (CodaResolvePlayerAddresses()) {
+        uintptr_t npAddr = CodaResolveShowNowPlayingAddress();
+        id svc = CodaPlayerServiceInstance();
+        if (npAddr && svc && CodaIsValidPlayerService(svc) &&
+            CodaPlayerShowNowPlaying(npAddr, svc)) {
+            UIView *staleIn = [vc.view viewWithTag:0xC0DA17];
+            if (staleIn && staleIn.superview == vc.view)
+                [staleIn removeFromSuperview];
+            UIView *host0 = vc.view.superview;
+            if (host0) {
+                for (UIView *sub in [host0.subviews copy]) {
+                    if (sub.tag == 0xC0DA18) [sub removeFromSuperview];
+                }
+            }
+            if ([phase isEqualToString:@"will-appear"]) {
+                [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ place=player-skip action=none",
+                    phase, CodaShortClassName([vc class])];
+            }
+            return;
+        }
+    }
     static UIColor *opaqueBase = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
