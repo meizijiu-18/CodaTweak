@@ -985,6 +985,15 @@ static CGFloat const kCustomBgOverscan = 4.0;
 /// Plain flag read by the UIColor swizzle — no manager access
 /// from a colour getter. Set only while enabled+portrait+image.
 static BOOL CodaCustomBgClearSystemBase = NO;
+/// test18 (owner direction 2026-12-29: no backing view —
+/// test17 backing covered the login sheet and the player
+/// page). While a non-player presented panel is up, the
+/// systemBackground swizzle returns the REAL colour so
+/// SwiftUI panels painting Color(.systemBackground) stay
+/// opaque; ordinary pages get clear again on dismissal.
+/// Set at present time (before the panel renders), cleared
+/// when the page underneath will-appears (dismissal).
+static BOOL CodaCustomBgPresentedOpaque = NO;
 /// v2.6 test3: page text colour follows background luminance
 /// (user 2026-12-26). Active only while custom bg is on,
 /// portrait, image present and no presented page (settings
@@ -2973,6 +2982,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)prepareCustomBgForLaunchDeferred:(NSNotification *)note;
 - (void)customBgEarlyApply:(NSNotification *)note;
 - (void)customBgPresentedWillAppear:(BOOL)presented;
+- (void)customBgWillPresentPanel:(UIViewController *)vc;
 - (void)customBgMakePresentedPanelOpaque:(UIViewController *)vc
                                    phase:(NSString *)phase;
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason;
@@ -6993,9 +7003,37 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)customBgPresentedWillAppear:(BOOL)presented {
+    if (!presented) CodaCustomBgPresentedOpaque = NO;
     if (!self.customBgEnabled || ![self customBgHasImage]) return;
     if (![self isPortraitInterface]) return;
     CodaCustomBgTextColorActive = !presented;
+}
+
+/// test18: called from the presentViewController swizzle
+/// BEFORE the original presentation, so the panel's first
+/// SwiftUI render already sees the real systemBackground.
+/// The Now Playing page is excluded via the existing
+/// PlayerService showNowPlaying flag (its base stays clear
+/// over the custom image, test16 behaviour).
+- (void)customBgWillPresentPanel:(UIViewController *)vc {
+    if (!self.customBgEnabled || ![self customBgHasImage]) return;
+    if (![self isPortraitInterface]) return;
+    if ([vc isKindOfClass:[UIAlertController class]] ||
+        [vc isKindOfClass:[UIActivityViewController class]] ||
+        [vc isKindOfClass:[PHPickerViewController class]] ||
+        [vc isKindOfClass:[UIImagePickerController class]]) return;
+    BOOL player = NO;
+    if (CodaResolvePlayerAddresses()) {
+        uintptr_t npAddr = CodaResolveShowNowPlayingAddress();
+        id svc = CodaPlayerServiceInstance();
+        if (npAddr && svc && CodaIsValidPlayerService(svc))
+            player = CodaPlayerShowNowPlaying(npAddr, svc);
+    }
+    CodaCustomBgPresentedOpaque = !player;
+    [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=swizzle-%@",
+        CodaShortClassName([vc class]),
+        player ? @"player" : @"panel",
+        player ? @"clear" : @"real"];
 }
 
 /// v2.6 panel test (2026-12-26, user video + the other
@@ -7035,34 +7073,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([topCls hasPrefix:@"CodaPluginSettings"] ||
         [topCls hasPrefix:@"CodaCustomBg"]) return;
     if (!vc.isViewLoaded) return;
-    // test18: the Now Playing page is excluded entirely —
-    // it has its own background / custom-bg path, and the
-    // test17 backing covered it (white sheet, then black
-    // full screen on reopen, owner video 2026-12-29).
-    // Identified by the existing PlayerService
-    // showNowPlaying flag (read-only getter), not class
-    // names. Also strip any backing already installed.
-    if (CodaResolvePlayerAddresses()) {
-        uintptr_t npAddr = CodaResolveShowNowPlayingAddress();
-        id svc = CodaPlayerServiceInstance();
-        if (npAddr && svc && CodaIsValidPlayerService(svc) &&
-            CodaPlayerShowNowPlaying(npAddr, svc)) {
-            UIView *staleIn = [vc.view viewWithTag:0xC0DA17];
-            if (staleIn && staleIn.superview == vc.view)
-                [staleIn removeFromSuperview];
-            UIView *host0 = vc.view.superview;
-            if (host0) {
-                for (UIView *sub in [host0.subviews copy]) {
-                    if (sub.tag == 0xC0DA18) [sub removeFromSuperview];
-                }
-            }
-            if ([phase isEqualToString:@"will-appear"]) {
-                [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ place=player-skip action=none",
-                    phase, CodaShortClassName([vc class])];
-            }
-            return;
-        }
-    }
     static UIColor *opaqueBase = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -7080,50 +7090,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         vc.view.backgroundColor = opaqueBase;
         setRoot = YES;
     }
-    // test18 (owner screenshot 2026-12-29, test17 blank
-    // white sheet): inserting the backing INSIDE the
-    // presented root view covered the SwiftUI content
-    // (hosting-view hierarchy), leaving an empty sheet.
-    // Put the opaque backing in the root view's SUPERVIEW,
-    // directly below the root view instead: backing ->
-    // root view (clear base) -> SwiftUI content. Content
-    // can never be covered, and the clear SwiftUI base
-    // still sits on an opaque layer. Re-asserted at
-    // will/did-appear and on every custom-bg apply while
-    // presented (foreground return, rotation included);
-    // frame tracks the root view each time. If the root
-    // has no superview yet (early will-appear), the
-    // did-appear / apply re-assert installs it.
-    static const NSInteger kPanelBackingTag = 0xC0DA18;
-    // Remove any test17-style backing left inside the root.
-    UIView *stale = [vc.view viewWithTag:0xC0DA17];
-    if (stale && stale.superview == vc.view) [stale removeFromSuperview];
-    UIView *backing = nil;
-    UIView *host = vc.view.superview;
-    if (host) {
-        for (UIView *sub in host.subviews) {
-            if (sub.tag == kPanelBackingTag) { backing = sub; break; }
-        }
-        if (!backing) {
-            backing = [[UIView alloc] initWithFrame:vc.view.frame];
-            backing.tag = kPanelBackingTag;
-            backing.backgroundColor = opaqueBase;
-            backing.userInteractionEnabled = NO;
-            backing.autoresizingMask =
-                UIViewAutoresizingFlexibleWidth |
-                UIViewAutoresizingFlexibleHeight;
-            [host insertSubview:backing belowSubview:vc.view];
-            setRoot = YES;
-        } else {
-            backing.frame = vc.view.frame;
-            // Keep it directly below the root view.
-            NSUInteger bi = [host.subviews indexOfObject:backing];
-            NSUInteger vi = [host.subviews indexOfObject:vc.view];
-            if (bi != NSNotFound && vi != NSNotFound && bi > vi) {
-                [host insertSubview:backing belowSubview:vc.view];
-            }
-        }
-    }
     if (top != vc && top.isViewLoaded) {
         UIColor *topBg = top.view.backgroundColor;
         if (topBg) [topBg getRed:NULL green:NULL blue:NULL alpha:&topAlpha];
@@ -7133,15 +7099,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         }
     }
     if (setRoot || setTop || [phase isEqualToString:@"will-appear"]) {
-        CGFloat backingAlpha = -1;
-        if (backing) [backing.backgroundColor getRed:NULL green:NULL
-                                                blue:NULL
-                                               alpha:&backingAlpha];
-        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f backingAlpha=%.2f place=%@ action=%@",
+        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@",
             phase ?: @"-", CodaShortClassName([vc class]),
             CodaShortClassName([top class]), rootAlpha, topAlpha,
-            backingAlpha,
-            backing ? @"below-root" : @"no-host",
+            (int)CodaCustomBgPresentedOpaque,
             setRoot && setTop ? @"set-root+top" :
             setRoot ? @"set-root" : setTop ? @"set-top" : @"none"];
     }
@@ -7171,6 +7132,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// quiet when nothing is applied (landscape calls it often).
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason {
     CodaCustomBgClearSystemBase = NO;
+    CodaCustomBgPresentedOpaque = NO;
     CodaCustomBgTextColorActive = NO;
     BOOL hadImage = self.customBgImageView.superview != nil;
     NSUInteger restored = 0;
@@ -7417,11 +7379,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     [self updateCustomBgTextColorWithImage:image window:window
                                  presented:presentedRoots.count > 0];
-    // test17: re-assert presented-panel opacity on every
-    // apply (page-appear / foreground / trait) so a panel
-    // SwiftUI re-cleared after did-appear, or ghosted across
-    // a home-and-return, gets its opaque backing back.
-    // Logs only when it actually sets something.
+    // test18: re-assert presented-panel root/top opacity on
+    // every apply (page-appear / foreground / trait). The
+    // SwiftUI base itself stays opaque via the presented
+    // swizzle gate set at present time. No backing view.
     for (UIViewController *pvc = window.rootViewController.presentedViewController;
          pvc; pvc = pvc.presentedViewController) {
         [self customBgMakePresentedPanelOpaque:pvc phase:@"apply"];
@@ -19070,6 +19031,8 @@ static BOOL CodaLensIsIntType(char t) {
 /// untouched. Main thread only (presentViewController: is always
 /// main); diagLog: drops off-thread calls anyway.
 - (void)codaTweak_presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
+    [[CodaTweakManager sharedManager]
+        customBgWillPresentPanel:viewControllerToPresent];
     [self codaTweak_presentViewController:viewControllerToPresent animated:flag completion:completion];
     [[CodaTweakManager sharedManager] diagLog:@"TRACE present %@ from %@ animated=%d",
         CodaShortClassName([viewControllerToPresent class]),
@@ -19242,7 +19205,8 @@ static void CodaInstallNowPlayingInfoSwizzle(void) {
 
 @implementation UIColor (CodaTweakCustomBg)
 + (UIColor *)codaTweak_systemBackgroundColor {
-    if (CodaCustomBgClearSystemBase) return [UIColor clearColor];
+    if (CodaCustomBgClearSystemBase &&
+        !CodaCustomBgPresentedOpaque) return [UIColor clearColor];
     return [self codaTweak_systemBackgroundColor];
 }
 /// v2.6 test3: page text follows background luminance. Only
