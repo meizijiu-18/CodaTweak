@@ -2729,6 +2729,12 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, strong) NSLayoutConstraint *middleTrailingMinimal;
 @property (nonatomic, strong) NSLayoutConstraint *barRowHeightConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *middleHeightConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniCoverWidthConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniCoverHeightConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniTitleHeightConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniSubtitleHeightConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniPlayWidthConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniPlayHeightConstraint;
 @property (nonatomic, weak) UIButton *homeButton;
 @property (nonatomic, weak) UIButton *libraryButton;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
@@ -6244,19 +6250,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *selected = styles[(NSUInteger)index];
     CodaTweakManager *manager = [CodaTweakManager sharedManager];
     NSString *current = [manager readStyle];
-    if ([selected isEqualToString:kStyleSafari] && ![current isEqualToString:kStyleSafari]) {
+    if (([selected isEqualToString:kStyleSafari] && ![current isEqualToString:kStyleSafari]) ||
+        ([selected isEqualToString:kStyleLongPlayer] && ![current isEqualToString:kStyleLongPlayer])) {
+        BOOL minimal = [selected isEqualToString:kStyleLongPlayer];
         // Same confirmation as the fork: title "Safari 风格底栏",
         // message "向上滑动播放胶囊进入探索页", 确认开启 / 取消.
         // Cancel keeps the previous style (the segment reverts).
         __weak typeof(self) weakSelf = self;
         UIAlertController *alert =
-            [UIAlertController alertControllerWithTitle:@"Safari 风格底栏"
-                                                message:@"向上滑动播放胶囊进入探索页"
+            [UIAlertController alertControllerWithTitle:(minimal ? @"极简样式底栏" : @"Safari 风格底栏")
+                                                message:(minimal ? @"向上滑动播放器弹出导航按钮，滑向按钮松手前往" : @"向上滑动播放胶囊进入探索页")
                                          preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"确认开启"
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *action) {
-            [[CodaTweakManager sharedManager] setStyle:kStyleSafari];
+            [[CodaTweakManager sharedManager] setStyle:(minimal ? kStyleLongPlayer : kStyleSafari)];
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                                   style:UIAlertActionStyleCancel
@@ -10377,6 +10385,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.barRowHeightConstraint.constant = h;
     self.middleHeightConstraint.constant = h;
     self.middleCapsule.layer.cornerRadius = h / 2.0;
+    // v3.0 test3: minimal content scaled to the 60pt bar
+    // (Safari sizes restored exactly when leaving minimal).
+    CGFloat cover = minimal ? 44.0 : kCoverSize;
+    self.miniCoverWidthConstraint.constant = cover;
+    self.miniCoverHeightConstraint.constant = cover;
+    self.coverView.layer.cornerRadius = minimal ? 12.0 : 10.0;
+    self.miniTitleHeightConstraint.constant = minimal ? 22.0 : 19.0;
+    self.miniSubtitleHeightConstraint.constant = minimal ? 17.0 : 14.0;
+    self.titleMarquee.font = [UIFont systemFontOfSize:(minimal ? 17.0 : 15.0) weight:UIFontWeightSemibold];
+    self.subtitleMarquee.font = [UIFont systemFontOfSize:(minimal ? 13.0 : 11.0) weight:UIFontWeightRegular];
+    CGFloat play = minimal ? 44.0 : 36.0;
+    self.miniPlayWidthConstraint.constant = play;
+    self.miniPlayHeightConstraint.constant = play;
+    [self applyPlayButtonState];
     [self.barRow setNeedsLayout];
     [self.barRow layoutIfNeeded];
     if (minimal) {
@@ -10645,9 +10667,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [subtitle.trailingAnchor constraintEqualToAnchor:texts.trailingAnchor],
         [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:1],
         [subtitle.bottomAnchor constraintEqualToAnchor:texts.bottomAnchor],
-        [title.heightAnchor constraintEqualToConstant:19],
-        [subtitle.heightAnchor constraintEqualToConstant:14],
     ]];
+    self.miniTitleHeightConstraint = [title.heightAnchor constraintEqualToConstant:19];
+    self.miniSubtitleHeightConstraint = [subtitle.heightAnchor constraintEqualToConstant:14];
+    [NSLayoutConstraint activateConstraints:@[
+        self.miniTitleHeightConstraint, self.miniSubtitleHeightConstraint]];
     [content addSubview:texts];
 
     UIButton *playPause = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -10667,8 +10691,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [NSLayoutConstraint activateConstraints:@[
         [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
         [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-        [cover.widthAnchor constraintEqualToConstant:kCoverSize],
-        [cover.heightAnchor constraintEqualToConstant:kCoverSize],
+        (self.miniCoverWidthConstraint = [cover.widthAnchor constraintEqualToConstant:kCoverSize]),
+        (self.miniCoverHeightConstraint = [cover.heightAnchor constraintEqualToConstant:kCoverSize]),
 
         [texts.leadingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:8],
         [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:2],
@@ -10676,8 +10700,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
         [playPause.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [playPause.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-        [playPause.widthAnchor constraintEqualToConstant:36],
-        [playPause.heightAnchor constraintEqualToConstant:36],
+        (self.miniPlayWidthConstraint = [playPause.widthAnchor constraintEqualToConstant:36]),
+        (self.miniPlayHeightConstraint = [playPause.heightAnchor constraintEqualToConstant:36]),
     ]];
 
     // v1.27 fix #16 (passthrough): the capsule owns NO gesture
@@ -12407,7 +12431,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             // stays exactly as before.
             UIImageSymbolConfiguration *config =
                 [UIImageSymbolConfiguration
-                    configurationWithPointSize:(drawn ? 15.5 : 14.5)
+                    configurationWithPointSize:(drawn ? 15.5 : ([self isLongPlayerStyle] ? 18.0 : 14.5))
                                         weight:UIImageSymbolWeightRegular];
             image = [image imageByApplyingSymbolConfiguration:config];
             [button setImage:image forState:UIControlStateNormal];
