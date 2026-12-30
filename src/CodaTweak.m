@@ -18161,8 +18161,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
     CGRect pf = [self.middleCapsule convertRect:self.middleCapsule.bounds toView:self.barHost];
     CGFloat W = CGRectGetWidth(self.barHost.bounds);
-    CGFloat cx[3] = {W * 0.22, W * 0.5, W * 0.78};
-    CGFloat cy[3] = {CGRectGetMinY(pf) - 64, CGRectGetMinY(pf) - 96, CGRectGetMinY(pf) - 64};
+    CGFloat cx[3] = {W * 0.22 - 12, W * 0.5, W * 0.78 + 12};
+    CGFloat cy[3] = {CGRectGetMinY(pf) - 76, CGRectGetMinY(pf) - 96, CGRectGetMinY(pf) - 76};
     NSInteger sel = self.tabBarController ? self.tabBarController.selectedIndex : 0;
     BOOL dark = (self.barHost.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
     UIColor *primary = dark ? [UIColor whiteColor] : [UIColor blackColor];
