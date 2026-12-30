@@ -9046,6 +9046,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!window || !window.rootViewController) return;
     if (window.rootViewController.presentedViewController) return;
     if (self.tabBarController.presentedViewController) return;
+    if (self.tabBarController.selectedViewController
+            .presentedViewController) return;
     CodaCustomBgPresentedOpaque = NO;
     [self diagLog:@"FG custom-bg opaque-heal reason=%@ presented=nil opaqueWas=1 rerender=1",
         reason ?: @"-"];
@@ -15572,6 +15574,23 @@ static void collectAccessibleElementsInView(UIView *view,
         // v3.0 test18: modal exit is the trigger the stuck-
         // opaque case was missing (share-sheet exit fired no
         // apply); delayed heal once the chain has settled.
+        // v3.0 test19 (owner: try immediate): heal right at
+        // modal-exit so no black flash waits out the 0.5s.
+        // Guards: this branch only runs when modalUp is NO
+        // (tab + selected presented both nil) and the heal
+        // rechecks root/tab/selected presented synchronously,
+        // so a panel already presenting (presentedViewController
+        // is set at present time, before its animation) blocks
+        // it; flag-age >=0.35s additionally covers a SwiftUI
+        // sheet whose flag was just set but whose controller
+        // is not attached yet. Anything blocked here still
+        // gets the +0.5s delayed heal and 1s heartbeat.
+        if (CodaCustomBgPresentedOpaque &&
+            CFAbsoluteTimeGetCurrent() -
+                CodaCustomBgPresentedOpaqueSince >= 0.35) {
+            [self customBgHealStuckPresentedOpaqueWithReason:
+                @"modal-exit-immediate"];
+        }
         [self customBgScheduleOpaqueHealWithReason:@"modal-exit"];
         // v1.33: modal exit is NOT a page change — the
         // page underneath is the same page, so keep the
