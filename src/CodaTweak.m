@@ -2590,6 +2590,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, strong) CADisplayLink *minimalShrinkLink;
 @property (nonatomic, strong) CADisplayLink *minimalMorphLink;
 @property (nonatomic, assign) NSTimeInterval minimalMorphDeadline;
+@property (nonatomic, assign) CFAbsoluteTime lastInstallApplyTime;
+@property (nonatomic, weak) UITabBarController *lastInstallTabs;
 @property (nonatomic, weak) UIScrollView *minimalShrinkScrollView;
 @property (nonatomic, assign) CGFloat minimalShrinkAnchorOffset;
 @property (nonatomic, assign) BOOL minimalShrinkAnchorValid;
@@ -6554,6 +6556,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         tabs = [[self class] tabBarControllerIn:key.rootViewController];
     }
     if (!tabs) { CodaLaunchCrumb(@"install no-tabs"); return; }
+    // test9: window-visible + become-active + 1s retry can all
+    // fire during launch; re-applying the whole style each
+    // time only adds first-frame layout work. Same tabs within
+    // 0.5s = already applied, skip.
+    CFAbsoluteTime nowInstall = CFAbsoluteTimeGetCurrent();
+    if (tabs == self.lastInstallTabs && nowInstall - self.lastInstallApplyTime < 0.5) {
+        CodaLaunchCrumb(@"install deduped");
+        return;
+    }
+    self.lastInstallTabs = tabs;
+    self.lastInstallApplyTime = nowInstall;
     CodaLaunchCrumb([NSString stringWithFormat:@"install tabs style=%@", [self readStyle]]);
     self.tabBarController = tabs;
 
@@ -10718,6 +10731,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.miniSubtitleHeightConstraint.constant = minimal ? 17.0 : 14.0;
     self.titleMarquee.font = [UIFont systemFontOfSize:(minimal ? 17.0 : 15.0) weight:UIFontWeightSemibold];
     self.subtitleMarquee.font = [UIFont systemFontOfSize:(minimal ? 13.0 : 11.0) weight:UIFontWeightRegular];
+    CGFloat play = big ? 44.0 : 36.0;
     CGFloat textScale = minimal ? (big ? 1.0 : 0.86) : 1.0;
     // v3.0 test9: scale about the left edge via translation
     // compensation (centre anchor): left edge stays at
@@ -10725,13 +10739,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // away from the play button. Width read after forcing
     // layout so the compensation uses the final bounds; the
     // transform still animates inside the caller's spring.
-    [self.barRow setNeedsLayout];
-    [self.barRow layoutIfNeeded];
-    CGFloat textW = self.miniTexts.bounds.size.width;
+    CGFloat rowW = self.barRow.bounds.size.width;
+    CGFloat capsuleW = rowW > 0 ? rowW - 2.0 * sideInset : 0;
+    CGFloat contentW = capsuleW > 0 ? capsuleW - 16.0 : 0;
+    CGFloat textW = contentW > 0
+        ? contentW - play - 6.0 - self.miniCoverLeadingConstraint.constant - cover
+        : self.miniTexts.bounds.size.width;
+    if (textW < 0) textW = 0;
     self.miniTexts.transform = CGAffineTransformConcat(
         CGAffineTransformMakeScale(textScale, textScale),
         CGAffineTransformMakeTranslation(-(1.0 - textScale) * textW / 2.0, 0));
-    CGFloat play = big ? 44.0 : 36.0;
     // Play glyph likewise: minimal keeps the 18pt glyph and
     // scales the button, no point-size jump mid-transition.
     CGFloat playScale = minimal ? (big ? 1.0 : (14.5 / 18.0)) : 1.0;
@@ -20754,6 +20771,10 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // playback still works) in builds other than build 15.
         if (![manager checkTargetApp]) { CodaLaunchCrumb(@"constructor not-target"); return; }
         manager.enabled = YES;
+        CodaLaunchCrumb([NSString stringWithFormat:@"state style=%@ minimalMode=%ld circular=%d customBg=%d shrink=%d",
+            [manager readStyle], (long)manager.minimalSizeMode,
+            (int)manager.minimalCircularCoverEnabled,
+            (int)manager.customBgEnabled, (int)manager.minimalShrinkEnabled]);
         // v2.8 test1: EQ hooks before any deck engine is built.
         CodaInstallEqualizerHooks();
         // v2.6 test4: custom background must be armed before
