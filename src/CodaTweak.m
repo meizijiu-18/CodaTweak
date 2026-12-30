@@ -958,6 +958,10 @@ static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
 // shows the song's own title/artist/album (OFF).
 static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabled";
 static NSString * const kMinimalCircularCoverDefaultsKey = @"CodaTweakMinimalCircularCover";
+// v3.0 test15: 收藏按钮显示 (minimal only, default OFF,
+// author config ON). Star left of play button, state from
+// MPRemoteCommandCenter likeCommand.isActive.
+static NSString * const kMinimalFavButtonDefaultsKey = @"CodaTweakMinimalFavButton";
 static NSString * const kMinimalSmallDefaultsKey = @"CodaTweakMinimalSmall";
 static NSString * const kMinimalShrinkDefaultsKey = @"CodaTweakMinimalShrinkOnScroll";
 // v3.0 test5: 极简 size three-way 0=常规 1=小号 2=下滑缩小
@@ -2535,6 +2539,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 
 #pragma mark - CodaTweakManager
 
+static void collectAccessibleElementsInView(UIView *view,
+                                            NSMutableArray<id> *out,
+                                            NSMutableSet<NSValue *> *visited,
+                                            NSUInteger *remaining);
+
 @interface CodaTweakManager : NSObject <UIGestureRecognizerDelegate>
 
 @property (nonatomic, assign) BOOL enabled; // bundle ID matches (UI gate)
@@ -2585,6 +2594,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // line is logged once per line, not once per refresh.
 @property (nonatomic, assign) BOOL barLyricsEnabled;
 @property (nonatomic, assign) BOOL minimalCircularCoverEnabled;
+@property (nonatomic, assign) BOOL minimalFavButtonEnabled;
+@property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
 @property (nonatomic, assign) BOOL minimalShrinkEnabled;
 @property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
@@ -2781,6 +2792,10 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
 @property (nonatomic, weak) UIButton *playPauseButton;
+@property (nonatomic, weak) UIButton *favButton;
+@property (nonatomic, strong) NSLayoutConstraint *miniFavWidthConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniFavHeightConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniTextsTrailingFavConstraint;
 // v1.30 Safari appearance mirroring (drawn11): resolved page
 // appearance for the Safari host, same any-Dark-wins rule as
 // the drawn bar. Unspecified until first resolve.
@@ -3174,6 +3189,11 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (BOOL)isLongPlayerStyle;
 - (BOOL)isSafariFamilyStyle;
 - (void)applyBarRowStyleLayout;
+- (void)refreshFavButtonState;
+- (void)favButtonTapped:(id)sender;
+- (void)openNowPlayingAtPoint:(CGPoint)pointInWindow;
+- (UIWindow *)hostWindow;
+- (UIWindow *)keyWindow;
 - (BOOL)isDrawnFamilyStyle;
 - (void)longNavHide;
 - (void)maintainDrawnBar;
@@ -5200,7 +5220,7 @@ static void CodaInstallEqualizerHooks(void) {
     if (!keepBar) [manager setStyle:author ? kStyleLongPlayer : kStyleOriginal];
     [manager setAutoPlayMode:author ? 2 : 0];
     [manager setBarLyricsEnabled:NO];
-    if (!keepBar) { [manager setMinimalCircularCoverEnabled:author]; [manager setMinimalSizeMode:author ? 2 : 0]; }
+    if (!keepBar) { [manager setMinimalCircularCoverEnabled:author]; [manager setMinimalSizeMode:author ? 2 : 0]; [manager setMinimalFavButtonEnabled:author]; }
     [manager setExploreTopSearchEnabled:author];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setObject:@[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0] forKey:kEQGainsDefaultsKey];
@@ -5381,7 +5401,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // log switch, clear, copy to clipboard.
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
-    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 3 : 1; // style + 常规/小号/下滑缩小 + 圆形封面
+    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 4 : 1; // style + 常规/小号/下滑缩小 + 圆形封面 + 收藏按钮显示
     if (section == 1) return [[CodaTweakManager sharedManager] barProgressEnabled] ? 7 : 6; // + 底栏进度 (+简洁/星河)
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
@@ -5869,6 +5889,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [sw addTarget:self action:@selector(minimalCircularCoverSwitchChanged:)
      forControlEvents:UIControlEventValueChanged];
         sw.on = [[CodaTweakManager sharedManager] minimalCircularCoverEnabled];
+        return cell;
+    }
+    if (indexPath.section == 0 && indexPath.row == 3) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaFavButtonCell"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                  reuseIdentifier:@"CodaFavButtonCell"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = @"收藏按钮显示";
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        UISwitch *sw = (UISwitch *)cell.accessoryView;
+        if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+            sw = [[UISwitch alloc] init];
+            cell.accessoryView = sw;
+        }
+        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+        [sw addTarget:self action:@selector(minimalFavButtonSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+        sw.on = [[CodaTweakManager sharedManager] minimalFavButtonEnabled];
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
@@ -6362,6 +6400,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)minimalCircularCoverSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setMinimalCircularCoverEnabled:sender.isOn];
 }
+- (void)minimalFavButtonSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setMinimalFavButtonEnabled:sender.isOn];
+}
 - (void)minimalSizeModeChanged:(UISegmentedControl *)sender {
     [[CodaTweakManager sharedManager] setMinimalSizeMode:sender.selectedSegmentIndex];
 }
@@ -6429,6 +6470,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
         id circCover = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalCircularCoverDefaultsKey];
         manager.minimalCircularCoverEnabled = circCover ? [circCover boolValue] : NO;
+        id favBtn = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalFavButtonDefaultsKey];
+        manager.minimalFavButtonEnabled = favBtn ? [favBtn boolValue] : NO;
+        manager.favLikeActive = -1;
         id minMode = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalSizeModeDefaultsKey];
         if (minMode) {
             manager.minimalSizeMode = MIN(MAX([minMode integerValue], 0), 2);
@@ -7056,6 +7100,120 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG minimal circular-cover %@", enabled ? @"on" : @"off"];
     [self applyBarRowStyleLayout];
 }
+- (void)setMinimalFavButtonEnabled:(BOOL)enabled {
+    _minimalFavButtonEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kMinimalFavButtonDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG minimal fav-button %@", enabled ? @"on" : @"off"];
+    [self applyBarRowStyleLayout];
+    [self refreshFavButtonState];
+}
+/// v3.0 test15: star state is the SAME source as the player
+/// page star — official refreshLikeState syncs
+/// AccountStore.isLiked(currentTrack) into the public
+/// likeCommand.isActive on track change / toggle / library
+/// refresh. Read it in refreshNowPlaying (heartbeat); redraw
+/// only on change.
+- (void)refreshFavButtonState {
+    if (!self.favButton) return;
+    BOOL active = [MPRemoteCommandCenter sharedCommandCenter].likeCommand.isActive;
+    if ((NSInteger)active == self.favLikeActive) return;
+    self.favLikeActive = active;
+    UIImageSymbolConfiguration *cfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:18.0
+                                                        weight:UIImageSymbolWeightRegular];
+    [self.favButton setImage:[[UIImage systemImageNamed:(active ? @"star.fill" : @"star")]
+                                 imageByApplyingSymbolConfiguration:cfg]
+                    forState:UIControlStateNormal];
+    [self diagLog:@"FG fav state likeActive=%d title=%@", (int)active, self.lastTrackTitle ?: @""];
+}
+- (void)favButtonTapped:(id)sender {
+    UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
+    CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
+                                         CGRectGetHeight(window.bounds) - 60.0)
+                           : CGPointZero;
+    [self openNowPlayingAtPoint:point];
+    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO];
+}
+/// Bounded retry (~0.15s, ~2s cap): find the player-page star
+/// in the window accessibility tree and activate it to open
+/// 收藏到歌单. Toggle semantics: if the panel is already open
+/// (关闭收藏到歌单 element, or star carries selected trait)
+/// do NOT activate (that would close it). Success = the
+/// 关闭收藏到歌单 element appears. Not found = stay on the
+/// player page, log once with a bounded label dump.
+- (void)favOpenPanelRetry:(NSInteger)retry
+                starFound:(BOOL)starFound
+         panelAlreadyOpen:(BOOL)panelAlreadyOpen
+                activated:(BOOL)activated {
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    id star = nil;
+    BOOL panelOpen = NO;
+    NSMutableArray<NSString *> *labels = [NSMutableArray array];
+    if (window) {
+        NSMutableArray<id> *found = [NSMutableArray array];
+        NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+        NSUInteger remaining = 6000;
+        collectAccessibleElementsInView(window, found, visited, &remaining);
+        id labelStar = nil;
+        for (id el in found) {
+            NSString *label = [el respondsToSelector:@selector(accessibilityLabel)]
+                ? [el accessibilityLabel] : nil;
+            if (label.length > 0 && labels.count < 80 &&
+                ![labels containsObject:label])
+                [labels addObject:label];
+            if (label && [label containsString:@"关闭收藏到歌单"]) panelOpen = YES;
+            NSString *ident = [el respondsToSelector:@selector(accessibilityIdentifier)]
+                ? [el accessibilityIdentifier] : nil;
+            if ([ident isEqualToString:@"iPadAddToPlaylistButton"]) {
+                star = el;
+            } else if (!labelStar && label &&
+                       [label isEqualToString:@"收藏"] &&
+                       [el respondsToSelector:@selector(accessibilityTraits)] &&
+                       ([el accessibilityTraits] & UIAccessibilityTraitButton) != 0) {
+                CGRect f = [self accessibilityFrameOf:el];
+                if (!CGRectIsEmpty(f) &&
+                    CGRectIntersectsRect(f, window.bounds))
+                    labelStar = el;
+            }
+        }
+        if (!star) star = labelStar;
+        if (star && [star respondsToSelector:@selector(accessibilityTraits)] &&
+            ([star accessibilityTraits] & UIAccessibilityTraitSelected) != 0)
+            panelOpen = YES;
+    }
+    if (panelOpen) {
+        [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=1 retries=%ld",
+            (int)(star != nil || starFound), (int)(!activated), (int)activated, (long)retry];
+        return;
+    }
+    if (star && !activated) {
+        BOOL ok = [star respondsToSelector:@selector(accessibilityActivate)] &&
+                  [star accessibilityActivate];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf favOpenPanelRetry:retry + 1 starFound:YES
+                       panelAlreadyOpen:NO activated:ok];
+        });
+        return;
+    }
+    if (retry < 13) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf favOpenPanelRetry:retry + 1
+                              starFound:(star != nil || starFound)
+                       panelAlreadyOpen:panelAlreadyOpen
+                              activated:activated];
+        });
+        return;
+    }
+    [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=0 retries=%ld",
+        (int)(star != nil || starFound), (int)panelAlreadyOpen, (int)activated, (long)retry];
+    if (!star && !starFound)
+        [self diagLog:@"FG fav labels %@", [labels componentsJoinedByString:@" | "]];
+}
 - (void)setMinimalSizeMode:(NSInteger)mode {
     mode = MIN(MAX(mode, 0), 2);
     _minimalSizeMode = mode;
@@ -7215,6 +7373,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.miniCoverHeightConstraint.constant = cover;
     self.miniPlayWidthConstraint.constant = play;
     self.miniPlayHeightConstraint.constant = play;
+    self.miniFavWidthConstraint.constant = play;
+    self.miniFavHeightConstraint.constant = play;
     // Radius = current height/2, same tick, every layer.
     self.middleCapsule.layer.cornerRadius = h / 2.0;
     self.coverView.layer.cornerRadius = coverRadius;
@@ -7225,17 +7385,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat capsuleW = rowW > 0 ? rowW - 2.0 * inset : 0;
     CGFloat contentW = capsuleW > 0 ? capsuleW - 16.0 : 0;
     CGFloat textW = contentW > 0
-        ? contentW - play - 6.0 - leading - cover
+        ? contentW - play - (self.minimalFavButtonEnabled ? play : 0) - 6.0 - leading - cover
         : self.miniTexts.bounds.size.width;
     if (textW < 0) textW = 0;
     CGFloat frameW = textScale > 0 ? textW / textScale : textW;
     self.miniTextsTrailingConstraint.constant =
+        2.0 + (frameW - textW);
+    self.miniTextsTrailingFavConstraint.constant =
         2.0 + (frameW - textW);
     self.miniTexts.transform = CGAffineTransformConcat(
         CGAffineTransformMakeScale(textScale, textScale),
         CGAffineTransformMakeTranslation(
             -(1.0 - textScale) * frameW / 2.0, 0));
     self.playPauseButton.transform =
+        CGAffineTransformMakeScale(playScale, playScale);
+    self.favButton.transform =
         CGAffineTransformMakeScale(playScale, playScale);
     [self.barRow.superview layoutIfNeeded];
     self.minimalMorphFrame++;
@@ -7523,6 +7687,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (lp.state == UIGestureRecognizerStateBegan) {
         // Not on transport buttons.
         for (UIButton *b in @[self.playPauseButton ?: [NSNull null],
+                              self.favButton ?: [NSNull null],
                               self.drawnPrevButton ?: [NSNull null],
                               self.drawnNextButton ?: [NSNull null],
                               self.drawnExpandedPlayButton ?: [NSNull null],
@@ -10921,11 +11086,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // away from the play button. Width read after forcing
     // layout so the compensation uses the final bounds; the
     // transform still animates inside the caller's spring.
+    BOOL favShown = minimal && self.minimalFavButtonEnabled;
+    self.favButton.hidden = !favShown;
+    self.miniTextsTrailingConstraint.active = !favShown;
+    self.miniTextsTrailingFavConstraint.active = favShown;
     CGFloat rowW = self.barRow.bounds.size.width;
     CGFloat capsuleW = rowW > 0 ? rowW - 2.0 * sideInset : 0;
     CGFloat contentW = capsuleW > 0 ? capsuleW - 16.0 : 0;
     CGFloat textW = contentW > 0
-        ? contentW - play - 6.0 - self.miniCoverLeadingConstraint.constant - cover
+        ? contentW - play - (favShown ? play : 0) - 6.0 - self.miniCoverLeadingConstraint.constant - cover
         : self.miniTexts.bounds.size.width;
     if (textW < 0) textW = 0;
     // test11: scaled-down text (small) used to end ~14% short
@@ -10937,6 +11106,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat frameW = textScale > 0 ? textW / textScale : textW;
     self.miniTextsTrailingConstraint.constant =
         2.0 + (frameW - textW);
+    self.miniTextsTrailingFavConstraint.constant =
+        2.0 + (frameW - textW);
     self.miniTexts.transform = CGAffineTransformConcat(
         CGAffineTransformMakeScale(textScale, textScale),
         CGAffineTransformMakeTranslation(-(1.0 - textScale) * frameW / 2.0, 0));
@@ -10944,8 +11115,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // scales the button, no point-size jump mid-transition.
     CGFloat playScale = minimal ? (big ? 1.0 : (14.5 / 18.0)) : 1.0;
     self.playPauseButton.transform = CGAffineTransformMakeScale(playScale, playScale);
+    self.favButton.transform = CGAffineTransformMakeScale(playScale, playScale);
     self.miniPlayWidthConstraint.constant = play;
     self.miniPlayHeightConstraint.constant = play;
+    self.miniFavWidthConstraint.constant = play;
+    self.miniFavHeightConstraint.constant = play;
     [self applyPlayButtonState];
     [self.barRow setNeedsLayout];
     BOOL wantShrinkLink = minimal && self.minimalShrinkEnabled;
@@ -11253,6 +11427,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.playPauseButton = playPause;
     [content addSubview:playPause];
 
+    // v3.0 test15: 收藏 star, left of play button, minimal
+    // only (hidden unless 收藏按钮显示 on). Own UIControl
+    // touches like play/pause; passthrough/gestures exclude it.
+    UIButton *fav = [UIButton buttonWithType:UIButtonTypeSystem];
+    fav.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageSymbolConfiguration *favConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:18.0
+                                                        weight:UIImageSymbolWeightRegular];
+    [fav setImage:[[UIImage systemImageNamed:@"star"]
+                      imageByApplyingSymbolConfiguration:favConfig]
+         forState:UIControlStateNormal];
+    fav.tintColor = [UIColor labelColor];
+    fav.hidden = YES;
+    [fav addTarget:self action:@selector(favButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [fav setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    self.favButton = fav;
+    [content addSubview:fav];
+
     [NSLayoutConstraint activateConstraints:@[
         (self.miniCoverLeadingConstraint = [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4]),
         [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
@@ -11263,11 +11455,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (self.miniTextsTrailingConstraint = [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:2]),
         [texts.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
 
+        [fav.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor],
+        [fav.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        (self.miniFavWidthConstraint = [fav.widthAnchor constraintEqualToConstant:36]),
+        (self.miniFavHeightConstraint = [fav.heightAnchor constraintEqualToConstant:36]),
+
         [playPause.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [playPause.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
         (self.miniPlayWidthConstraint = [playPause.widthAnchor constraintEqualToConstant:36]),
         (self.miniPlayHeightConstraint = [playPause.heightAnchor constraintEqualToConstant:36]),
     ]];
+    self.miniTextsTrailingFavConstraint =
+        [texts.trailingAnchor constraintEqualToAnchor:fav.leadingAnchor constant:2];
 
     // v1.27 fix #16 (passthrough): the capsule owns NO gesture
     // recognizers any more. Its touches are forwarded to the native
@@ -12104,6 +12303,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
     if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
+    if (self.favButton && !self.favButton.hidden &&
+        [touch.view isDescendantOfView:self.favButton]) return NO;
     if ([touch.view isDescendantOfView:self.drawnPrevButton] ||
         [touch.view isDescendantOfView:self.drawnNextButton] ||
         [touch.view isDescendantOfView:self.drawnExpandedPlayButton] ||
@@ -12373,6 +12574,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UIView *capsule = self.middleCapsule;
     if (!capsule || !capsule.window) return nil;
     if (self.playPauseButton && [hit isDescendantOfView:self.playPauseButton]) return nil;
+    if (self.favButton && !self.favButton.hidden &&
+        [hit isDescendantOfView:self.favButton]) return nil;
     BOOL insideCapsule = (hit == capsule) || [hit isDescendantOfView:capsule];
     if (!insideCapsule) return nil;
     UIWindow *window = capsule.window;
@@ -15802,6 +16005,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.titleMarquee.textColor = primary;
     self.subtitleMarquee.textColor = secondary;
     self.playPauseButton.tintColor = primary;
+    self.favButton.tintColor = primary;
     UITraitCollection *traits =
         [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
     CGColorRef border = [[UIColor separatorColor]
@@ -15879,6 +16083,7 @@ static void collectAccessibleElementsInView(UIView *view,
 }
 
 - (void)refreshNowPlaying {
+    [self refreshFavButtonState];
     [self barProgressRefresh];
     if (self.drawnActive) [self refreshDrawnNowPlaying];
     if (!self.barHost) return;
