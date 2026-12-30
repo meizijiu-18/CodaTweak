@@ -2165,8 +2165,9 @@ static NSString *CodaShortClassName(Class cls) {
             CGGradientRelease(ng);
         }
         // Deterministic star specks inside the filled region.
+        // test5: halved 90 -> 45 (owner: too many white dots).
         uint32_t seed = 1234567;
-        for (int i = 0; i < 90; i++) {
+        for (int i = 0; i < 45; i++) {
             seed = seed * 1664525 + 1013904223;
             CGFloat sx = (seed % 10000) / 10000.0 * w;
             seed = seed * 1664525 + 1013904223;
@@ -5037,7 +5038,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版4";
+    self.title = @"CodaTweak v2.9 测试版5";
     return self;
 }
 
