@@ -5087,7 +5087,7 @@ static void CodaInstallEqualizerHooks(void) {
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 76)];
     header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     UIButton *authorBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [authorBtn setTitle:@"作者一键配置" forState:UIControlStateNormal];
+    [authorBtn setTitle:@"一键作者配置" forState:UIControlStateNormal];
     authorBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     [authorBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     authorBtn.backgroundColor = [UIColor systemBlueColor];
@@ -5153,7 +5153,7 @@ static void CodaInstallEqualizerHooks(void) {
     [self refreshSegmentedControl];
     [self.tableView reloadData];
     UIButton *btn = author ? self.authorConfigButton : self.clearConfigButton;
-    NSString *orig = author ? @"作者一键配置" : @"清空";
+    NSString *orig = author ? @"一键作者配置" : @"清空";
     [btn setTitle:@"已应用" forState:UIControlStateNormal];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [btn setTitle:orig forState:UIControlStateNormal];
