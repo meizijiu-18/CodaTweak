@@ -5049,6 +5049,10 @@ static void CodaInstallEqualizerHooks(void) {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
     self.title = @"CodaTweak v2.9 测试版11";
+    // v2.9 test11: pushed from Coda settings, the host nav bar's
+    // large title truncated this to "CodaTweak v2.9 测…". Use the
+    // small centred title like the two-finger panel.
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     return self;
 }
 
