@@ -965,6 +965,9 @@ static NSString * const kAutoPlayModeDefaultsKey = @"CodaTweakAutoPlayMode";
 static NSString * const kAutoPlayOnLaunchDefaultsKey = @"CodaTweakAutoPlayOnLaunchEnabled";
 // v1.35 test: 探索页已在顶部时点底部探索弹出搜索输入, default OFF.
 static NSString * const kExploreTopSearchDefaultsKey = @"CodaTweakExploreTopSearchEnabled";
+// v2.9 test1: 底栏进度 (default OFF; style 0=简洁 1=星河).
+static NSString * const kBarProgressEnabledDefaultsKey = @"CodaTweakBarProgressEnabled";
+static NSString * const kBarProgressStyleDefaultsKey = @"CodaTweakBarProgressStyle";
 // v2.6 test: 自定义背景 (whole-app page base image, one image
 // shared by light/dark). Default OFF, opacity 100%, blur 0.
 static NSString * const kCustomBgEnabledDefaultsKey = @"CodaTweakCustomBgEnabled";
@@ -1773,6 +1776,51 @@ extern void CodaSwiftCallBool(uintptr_t fn, id self, BOOL arg);
 /// showNowPlaying getter — a Swift property getter takes self in
 /// x20 and no explicit argument, and returns its Bool in x0.
 extern BOOL CodaSwiftCallBoolRet(uintptr_t fn, id self);
+/// v2.9 test1: PlayerService.seek(to:completion:) — self in x20,
+/// Double seconds in d0, optional completion closure nil = x0/x1 0.
+__asm__(
+    ".text\n"
+    ".globl _CodaSwiftCallSeek\n"
+    ".private_extern _CodaSwiftCallSeek\n"
+    "_CodaSwiftCallSeek:\n"          // x0=fn x1=self d0=seconds
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n"
+    "  mov x20, x1\n"
+    "  mov x0, #0\n"
+    "  mov x1, #0\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n"
+    "  ret\n"
+);
+extern void CodaSwiftCallSeek(uintptr_t fn, id self, double seconds);
+static uintptr_t gPlayerSeekAddr = 0;
+static BOOL gPlayerSeekResolved = NO;
+static NSString *gPlayerSeekSymbol = nil;
+static uintptr_t CodaResolveSeekAddress(void) {
+    if (gPlayerSeekResolved) return gPlayerSeekAddr;
+    gPlayerSeekResolved = YES;
+    const struct nlist_64 *symbols = NULL;
+    const char *strings = NULL;
+    uint32_t count = 0, strsize = 0;
+    uintptr_t slide = 0;
+    if (!CodaMainBinarySymtab(&symbols, &strings, &count, &strsize, &slide)) return 0;
+    const char *prefix = "_$s8CodaCore13PlayerServiceC4seek2to10completiony";
+    size_t prefixLen = strlen(prefix);
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &symbols[i];
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue;
+        const char *symName = strings + nl->n_un.n_strx;
+        if (strncmp(symName, prefix, prefixLen) != 0) continue;
+        if (strstr(symName, "acfU") != NULL) continue;
+        uintptr_t addr = (uintptr_t)nl->n_value + slide;
+        if (!CodaAddressIsInTextSegment(addr)) continue;
+        gPlayerSeekAddr = addr;
+        gPlayerSeekSymbol = [NSString stringWithUTF8String:symName];
+        return addr;
+    }
+    return 0;
+}
 
 /// Is this pointer really a PlayerService instance? (v1.27 crash
 /// fix #2, second layer.) The pointer comes from the shared
@@ -1982,6 +2030,105 @@ static NSString *CodaShortClassName(Class cls) {
 /// touches in the gaps pass through to the app underneath. Used for the
 /// full-screen host and for the bar row, so the glass elements do not
 /// swallow taps on the content behind them.
+
+/// v2.9 test1: 底栏进度 fill, drawn under capsule content.
+/// fraction 0..1; style 0=简洁 translucent gradient + soft head,
+/// 1=星河 star specks + glowing comet head with tail.
+@interface CodaBarProgressView : UIView
+@property (nonatomic, assign) CGFloat fraction;
+@property (nonatomic, assign) NSInteger progressStyle;
+@property (nonatomic, assign) BOOL darkAppearance;
+@property (nonatomic, assign) BOOL scrubbing;
+@end
+@implementation CodaBarProgressView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+- (void)setFraction:(CGFloat)fraction {
+    CGFloat f = MIN(MAX(fraction, 0.0), 1.0);
+    if (fabs(f - _fraction) < 0.0005 && !self.scrubbing) return;
+    _fraction = f;
+    [self setNeedsDisplay];
+}
+- (void)drawRect:(CGRect)rect {
+    if (self.fraction <= 0.001) return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGFloat w = CGRectGetWidth(rect), h = CGRectGetHeight(rect);
+    CGFloat headX = w * self.fraction;
+    BOOL galaxy = (self.progressStyle == 1);
+    // Clip to capsule shape.
+    CGPathRef clip = CGPathCreateWithRoundedRect(rect, h / 2.0, h / 2.0, NULL);
+    CGContextAddPath(ctx, clip);
+    CGContextClip(ctx);
+    CGPathRelease(clip);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    // Fill gradient: translucent, stronger near the head.
+    UIColor *c0, *c1;
+    if (galaxy) {
+        c0 = [UIColor colorWithRed:0.35 green:0.45 blue:1.0 alpha:self.darkAppearance ? 0.20 : 0.16];
+        c1 = [UIColor colorWithRed:0.95 green:0.45 blue:0.25 alpha:self.darkAppearance ? 0.42 : 0.34];
+    } else {
+        c0 = self.darkAppearance ? [UIColor colorWithWhite:1.0 alpha:0.06]
+                                 : [UIColor colorWithWhite:0.0 alpha:0.05];
+        c1 = [UIColor colorWithRed:0.93 green:0.28 blue:0.28 alpha:self.darkAppearance ? 0.30 : 0.24];
+    }
+    NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor];
+    CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, NULL);
+    CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx, CGRectMake(0, 0, headX, h));
+    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(MAX(headX, 1), 0), 0);
+    CGContextRestoreGState();
+    CGGradientRelease(grad);
+    if (galaxy) {
+        // Deterministic star specks inside the filled region.
+        uint32_t seed = 1234567;
+        for (int i = 0; i < 90; i++) {
+            seed = seed * 1664525 + 1013904223;
+            CGFloat sx = (seed % 10000) / 10000.0 * w;
+            seed = seed * 1664525 + 1013904223;
+            CGFloat sy = 3 + (seed % 10000) / 10000.0 * MAX(h - 6, 1);
+            if (sx > headX - 2) continue;
+            seed = seed * 1664525 + 1013904223;
+            CGFloat r = 0.6 + (seed % 100) / 100.0 * 1.1;
+            CGFloat tw = 0.35 + 0.65 * fabs(sin((sx + sy) * 0.35 + CACurrentMediaTime() * 2.0));
+            [[UIColor colorWithWhite:1.0 alpha:0.75 * tw] setFill];
+            CGContextFillEllipseInRect(ctx, CGRectMake(sx - r, sy - r, r * 2, r * 2));
+        }
+        // Comet tail: fading streak behind the head.
+        CGFloat tail = MIN(64.0, headX);
+        if (tail > 4) {
+            NSArray *tc = @[(id)[UIColor colorWithRed:1 green:0.55 blue:0.2 alpha:0].CGColor,
+                            (id)[UIColor colorWithRed:1 green:0.6 blue:0.25 alpha:0.55].CGColor];
+            CGGradientRef tg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)tc, NULL);
+            CGContextSaveGState(ctx);
+            CGContextClipToRect(ctx, CGRectMake(headX - tail, h * 0.30, tail, h * 0.40));
+            CGContextDrawLinearGradient(ctx, tg, CGPointMake(headX - tail, 0), CGPointMake(headX, 0), 0);
+            CGContextRestoreGState();
+            CGGradientRelease(tg);
+        }
+    }
+    // Glowing head.
+    CGFloat hr = galaxy ? h * 0.30 : h * 0.20;
+    if (self.scrubbing) hr *= 1.35;
+    CGPoint hc = CGPointMake(MIN(headX, w - 2), h / 2.0);
+    NSArray *hcColors = @[(id)[UIColor colorWithRed:1 green:0.75 blue:0.4 alpha:galaxy ? 0.95 : 0.8].CGColor,
+                          (id)[UIColor colorWithRed:1 green:0.45 blue:0.2 alpha:0].CGColor];
+    CGGradientRef hg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)hcColors, NULL);
+    CGContextDrawRadialGradient(ctx, hg, hc, 0, hc, hr * 2.2, 0);
+    CGGradientRelease(hg);
+    [[UIColor colorWithRed:1 green:0.85 blue:0.6 alpha:0.95] setFill];
+    CGContextFillEllipseInRect(ctx, CGRectMake(hc.x - hr * 0.45, hc.y - hr * 0.45, hr * 0.9, hr * 0.9));
+    CGColorSpaceRelease(cs);
+}
+@end
+
 @interface CodaPassthroughView : UIView
 @end
 
@@ -2360,6 +2507,19 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // remembers the last raw title/artist seen so a suppressed lyric
 // line is logged once per line, not once per refresh.
 @property (nonatomic, assign) BOOL barLyricsEnabled;
+@property (nonatomic, assign) BOOL barProgressEnabled;
+@property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1星河
+@property (nonatomic, strong) CADisplayLink *barProgressLink;
+@property (nonatomic, assign) double barProgressAnchorElapsed;
+@property (nonatomic, assign) double barProgressAnchorRate;
+@property (nonatomic, assign) double barProgressDuration;
+@property (nonatomic, assign) CFAbsoluteTime barProgressAnchorTime;
+@property (nonatomic, assign) NSInteger barProgressTickCount;
+@property (nonatomic, assign) BOOL barProgressScrubbing;
+@property (nonatomic, assign) double barProgressScrubFraction;
+@property (nonatomic, assign) CFAbsoluteTime barProgressSuppressUntil;
+@property (nonatomic, strong) UILabel *barProgressTimeLabel;
+@property (nonatomic, strong) NSMutableSet<UILongPressGestureRecognizer *> *barProgressWindowLPs;
 // Test (autoplay mode): 0=关闭 (default), 1=首次进入, 2=每次打开.
 // autoPlayEntryID makes it fire at most once per entry.
 @property (nonatomic, assign) NSInteger autoPlayMode;
@@ -2896,6 +3056,9 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)restoreHiddenBottomViews;
 - (void)drawnForegroundReturn;
 - (void)refreshNowPlaying;
+- (void)setBarProgressEnabled:(BOOL)enabled;
+- (void)setBarProgressStyle:(NSInteger)style;
+- (void)barProgressRefresh;
 - (void)refreshDrawnNowPlaying;
 - (void)applyPlayButtonState;
 - (void)setPlayLoading:(BOOL)loading reason:(NSString *)reason;
@@ -4816,7 +4979,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8";
+    self.title = @"CodaTweak v2.9 测试版1";
     return self;
 }
 
@@ -4954,7 +5117,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
     if (section == 0) return 1;
-    if (section == 1) return 5; // 自动播放 + 底栏歌词显示 + 探索按钮搜索开关 + 自定义背景 + 均衡器
+    if (section == 1) return [[CodaTweakManager sharedManager] barProgressEnabled] ? 7 : 6; // + 底栏进度 (+简洁/星河)
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
     // ON. Off = switch/clear/copy only, no log content shown
@@ -5205,6 +5368,60 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return cell;
     }
     if (indexPath.section == 1) {
+
+        if (indexPath.row == 5) {
+            // v2.9 test1: 底栏进度 switch, default OFF.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaBarProgressSwitchCell"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                      reuseIdentifier:@"CodaBarProgressSwitchCell"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"底栏进度";
+            cell.detailTextLabel.text = @"滚动收缩和 Safari 风格时在播放器显示进度，长按滑动调节";
+            cell.detailTextLabel.numberOfLines = 0;
+            cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+                sw = [[UISwitch alloc] init];
+                cell.accessoryView = sw;
+            }
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+            [sw addTarget:self action:@selector(barProgressSwitchChanged:)
+         forControlEvents:UIControlEventValueChanged];
+            sw.on = [[CodaTweakManager sharedManager] barProgressEnabled];
+            return cell;
+        }
+        if (indexPath.row == 6) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaBarProgressStyleCell"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                      reuseIdentifier:@"CodaBarProgressStyleCell"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.accessoryView = nil;
+            UISegmentedControl *seg = (UISegmentedControl *)[cell.contentView viewWithTag:9101];
+            if (!seg) {
+                seg = [[UISegmentedControl alloc] initWithItems:@[@"简洁", @"星河"]];
+                seg.tag = 9101;
+                seg.translatesAutoresizingMaskIntoConstraints = NO;
+                [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor]}
+                                   forState:UIControlStateNormal];
+                [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor]}
+                                   forState:UIControlStateSelected];
+                [seg addTarget:self action:@selector(barProgressStyleChanged:)
+              forControlEvents:UIControlEventValueChanged];
+                [cell.contentView addSubview:seg];
+                [NSLayoutConstraint activateConstraints:@[
+                    [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+                    [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+                    [seg.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+                    [seg.heightAnchor constraintEqualToConstant:36],
+                ]];
+            }
+            seg.selectedSegmentIndex = [[CodaTweakManager sharedManager] barProgressStyle];
+            return cell;
+        }
         if (indexPath.row == 4) {
             // v2.8 test1: 均衡器 entry, after 自定义背景.
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaEqualizerEntryCell"];
@@ -5335,6 +5552,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) return 70;
     if (indexPath.section == 1 && indexPath.row == 1) return 88; // title + subtitle
     if (indexPath.section == 1 && indexPath.row == 2) return 88; // title + subtitle
+    if (indexPath.section == 1 && indexPath.row == 5) return 88; // title + subtitle
     if (indexPath.section == 4 && indexPath.row == 0 &&
         [[CodaTweakManager sharedManager] diagLogEnabled])
         return UITableViewAutomaticDimension;
@@ -5767,6 +5985,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[CodaTweakManager sharedManager] setBarLyricsEnabled:sender.isOn];
 }
 
+/// v2.9 test1: 底栏进度 switch + 简洁/星河.
+- (void)barProgressSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setBarProgressEnabled:sender.isOn];
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+                  withRowAnimation:UITableViewRowAnimationAutomatic];
+}
+- (void)barProgressStyleChanged:(UISegmentedControl *)sender {
+    [[CodaTweakManager sharedManager] setBarProgressStyle:sender.selectedSegmentIndex];
+}
+
 /// v1.35 test: 探索按钮搜索开关 switch (default OFF).
 - (void)exploreTopSearchSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setExploreTopSearchEnabled:sender.isOn];
@@ -5827,6 +6055,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // v1.33 test (lyrics toggle): default OFF.
         id lyricsEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarLyricsEnabledDefaultsKey];
         manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
+        // v2.9 test1: 底栏进度 default OFF, style default 简洁.
+        id bpEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressEnabledDefaultsKey];
+        manager.barProgressEnabled = bpEnabled ? [bpEnabled boolValue] : NO;
+        manager.barProgressStyle = MIN(MAX([[NSUserDefaults standardUserDefaults] integerForKey:kBarProgressStyleDefaultsKey], 0), 1);
         // Test (autoplay mode): default 关闭; old bool ON -> 首次进入.
         id autoPlayMode = [[NSUserDefaults standardUserDefaults] objectForKey:kAutoPlayModeDefaultsKey];
         if (autoPlayMode) {
@@ -6393,6 +6625,222 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG lyrics-toggle %@", enabled ? @"on" : @"off"];
     [self refreshNowPlaying];
     [self refreshDrawnNowPlaying];
+}
+
+
+#pragma mark - v2.9 test1 底栏进度
+
+- (void)setBarProgressEnabled:(BOOL)enabled {
+    _barProgressEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBarProgressEnabledDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG bar-progress %@ style=%@", enabled ? @"on" : @"off",
+        self.barProgressStyle == 1 ? @"星河" : @"简洁"];
+    [self barProgressRefresh];
+}
+- (void)setBarProgressStyle:(NSInteger)style {
+    _barProgressStyle = MIN(MAX(style, 0), 1);
+    [[NSUserDefaults standardUserDefaults] setInteger:_barProgressStyle forKey:kBarProgressStyleDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG bar-progress style=%@", _barProgressStyle == 1 ? @"星河" : @"简洁"];
+    [self barProgressRefresh];
+}
+- (NSArray<UIView *> *)barProgressCapsules {
+    NSMutableArray *out = [NSMutableArray array];
+    NSString *style = [self readStyle];
+    if ([style isEqualToString:kStyleSafari] && self.middleCapsule)
+        [out addObject:self.middleCapsule];
+    if ([style isEqualToString:kStyleScrollCollapse]) {
+        if (self.drawnExpandedPlayer) [out addObject:self.drawnExpandedPlayer];
+        if (self.drawnPill) [out addObject:self.drawnPill];
+    }
+    return out;
+}
+- (CodaBarProgressView *)barProgressViewInCapsule:(UIView *)capsule create:(BOOL)create {
+    UIView *host = [capsule isKindOfClass:[UIVisualEffectView class]]
+        ? ((UIVisualEffectView *)capsule).contentView : capsule;
+    for (UIView *v in host.subviews)
+        if ([v isKindOfClass:[CodaBarProgressView class]]) return (CodaBarProgressView *)v;
+    if (!create) return nil;
+    CodaBarProgressView *pv = [[CodaBarProgressView alloc] initWithFrame:host.bounds];
+    pv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    pv.layer.cornerRadius = CGRectGetHeight(host.bounds) / 2.0;
+    pv.clipsToBounds = YES;
+    [host insertSubview:pv atIndex:0];
+    return pv;
+}
+- (void)barProgressRefresh {
+    BOOL active = self.barProgressEnabled && [self isPortraitInterface];
+    if (active) {
+        if (!self.barProgressLink) {
+            self.barProgressLink = [CADisplayLink displayLinkWithTarget:self
+                                                               selector:@selector(barProgressTick:)];
+            [self.barProgressLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+        self.barProgressLink.paused = NO;
+    } else if (self.barProgressLink) {
+        self.barProgressLink.paused = YES;
+    }
+    for (UIView *capsule in @[self.middleCapsule ?: [NSNull null],
+                              self.drawnExpandedPlayer ?: [NSNull null],
+                              self.drawnPill ?: [NSNull null]]) {
+        if (![capsule isKindOfClass:[UIView class]]) continue;
+        CodaBarProgressView *pv = [self barProgressViewInCapsule:capsule create:active];
+        if (pv) pv.hidden = !active;
+    }
+    if (active) {
+        // Window-level long-press (Safari capsule touches are
+        // forwarded to the native accessory, so a recognizer on
+        // the capsule itself would never see them).
+        UIWindow *window = [self hostWindow];
+        if (window) {
+            if (!self.barProgressWindowLPs) self.barProgressWindowLPs = [NSMutableSet set];
+            BOOL installed = NO;
+            for (UILongPressGestureRecognizer *gr in self.barProgressWindowLPs)
+                if (gr.view == window) installed = YES;
+            if (!installed) {
+                UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+                    initWithTarget:self action:@selector(barProgressLongPress:)];
+                lp.minimumPressDuration = 0.45;
+                lp.allowableMovement = 1000;
+                lp.cancelsTouchesInView = NO;
+                lp.delegate = self;
+                [window addGestureRecognizer:lp];
+                [self.barProgressWindowLPs addObject:lp];
+            }
+        }
+        [self barProgressTick:nil];
+    }
+}
+- (void)barProgressTick:(CADisplayLink *)link {
+    if (!self.barProgressEnabled || ![self isPortraitInterface]) return;
+    self.barProgressTickCount++;
+    // Re-anchor from Now Playing ~2x/s; extrapolate between reads.
+    if (self.barProgressTickCount % 30 == 1 || link == nil) {
+        NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+        double dur = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+        double elapsed = info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
+            ? [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
+        double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+        if (dur > 0 && elapsed >= 0) {
+            // Track change / seek shows as a jump: re-anchor hard.
+            double predicted = self.barProgressAnchorElapsed +
+                self.barProgressAnchorRate * (CFAbsoluteTimeGetCurrent() - self.barProgressAnchorTime);
+            if (fabs(elapsed - predicted) > 1.5 || dur != self.barProgressDuration) {
+                self.barProgressAnchorElapsed = elapsed;
+                self.barProgressAnchorTime = CFAbsoluteTimeGetCurrent();
+            }
+            self.barProgressAnchorRate = rate;
+            self.barProgressDuration = dur;
+        } else {
+            self.barProgressDuration = 0;
+        }
+    }
+    double fraction = 0;
+    if (self.barProgressScrubbing) {
+        fraction = self.barProgressScrubFraction;
+    } else if (self.barProgressDuration > 0) {
+        double elapsed = self.barProgressAnchorElapsed +
+            self.barProgressAnchorRate * (CFAbsoluteTimeGetCurrent() - self.barProgressAnchorTime);
+        fraction = MIN(MAX(elapsed / self.barProgressDuration, 0), 1);
+    }
+    for (UIView *capsule in [self barProgressCapsules]) {
+        CodaBarProgressView *pv = [self barProgressViewInCapsule:capsule create:YES];
+        pv.hidden = NO;
+        pv.progressStyle = self.barProgressStyle;
+        pv.darkAppearance = (capsule.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+        pv.scrubbing = self.barProgressScrubbing;
+        pv.layer.cornerRadius = CGRectGetHeight(capsule.bounds) / 2.0;
+        if (self.barProgressDuration <= 0 && !self.barProgressScrubbing) pv.fraction = 0;
+        else pv.fraction = fraction;
+        if (self.barProgressStyle == 1) [pv setNeedsDisplay]; // star twinkle
+        [pv.superview sendSubviewToBack:pv];
+    }
+}
+- (void)barProgressLongPress:(UILongPressGestureRecognizer *)lp {
+    if (!self.barProgressEnabled) return;
+    if (self.barProgressDuration <= 0) return;
+    UIView *capsule = nil;
+    for (UIView *c in [self barProgressCapsules]) {
+        if (!c.window) continue;
+        CGPoint wp = [lp locationInView:c.window];
+        if (CGRectContainsPoint([c convertRect:c.bounds toView:c.window], wp)) { capsule = c; break; }
+    }
+    if (!capsule && !self.barProgressScrubbing) return;
+    if (!capsule) capsule = [self barProgressCapsules].firstObject;
+    if (!capsule) return;
+    CGPoint p = [lp locationInView:capsule];
+    CGFloat frac = MIN(MAX(p.x / MAX(CGRectGetWidth(capsule.bounds), 1), 0), 1);
+    if (lp.state == UIGestureRecognizerStateBegan) {
+        // Not on transport buttons.
+        for (UIButton *b in @[self.playPauseButton ?: [NSNull null],
+                              self.drawnPrevButton ?: [NSNull null],
+                              self.drawnNextButton ?: [NSNull null],
+                              self.drawnExpandedPlayButton ?: [NSNull null],
+                              self.drawnPillPlayButton ?: [NSNull null]]) {
+            if (![b isKindOfClass:[UIButton class]] || b.hidden) continue;
+            CGRect f = [b convertRect:b.bounds toView:capsule];
+            if (CGRectContainsPoint(f, p)) return;
+        }
+        self.barProgressScrubbing = YES;
+        self.barProgressSuppressUntil = CFAbsoluteTimeGetCurrent() + 10;
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleMedium];
+        [gen prepare]; [gen impactOccurred];
+        [self diagLog:@"FG bar-progress scrub begin frac=%.3f dur=%.0f", frac, self.barProgressDuration];
+    }
+    if (!self.barProgressScrubbing) return;
+    self.barProgressScrubFraction = frac;
+    double target = frac * self.barProgressDuration;
+    // Target time label above the capsule.
+    if (!self.barProgressTimeLabel) {
+        UILabel *lab = [[UILabel alloc] init];
+        lab.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
+        lab.textAlignment = NSTextAlignmentCenter;
+        lab.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+        lab.textColor = [UIColor whiteColor];
+        lab.layer.cornerRadius = 10;
+        lab.clipsToBounds = YES;
+        self.barProgressTimeLabel = lab;
+    }
+    UILabel *lab = self.barProgressTimeLabel;
+    int t = (int)target, d = (int)self.barProgressDuration;
+    lab.text = [NSString stringWithFormat:@"%d:%02d / %d:%02d", t / 60, t % 60, d / 60, d % 60];
+    UIWindow *window = capsule.window;
+    if (window) {
+        if (lab.superview != window) [window addSubview:lab];
+        CGRect cf = [capsule convertRect:capsule.bounds toView:window];
+        CGFloat lx = MIN(MAX(CGRectGetMinX(cf) + frac * CGRectGetWidth(cf) - 45, 8),
+                         CGRectGetWidth(window.bounds) - 98);
+        lab.frame = CGRectMake(lx, CGRectGetMinY(cf) - 34, 90, 24);
+        [window bringSubviewToFront:lab];
+    }
+    [self barProgressTick:nil];
+    if (lp.state == UIGestureRecognizerStateEnded ||
+        lp.state == UIGestureRecognizerStateCancelled ||
+        lp.state == UIGestureRecognizerStateFailed) {
+        BOOL commit = (lp.state == UIGestureRecognizerStateEnded);
+        self.barProgressScrubbing = NO;
+        self.barProgressSuppressUntil = CFAbsoluteTimeGetCurrent() + 0.6;
+        [lab removeFromSuperview];
+        if (commit) [self barProgressSeekTo:target];
+        else [self diagLog:@"FG bar-progress scrub cancel"];
+        [self barProgressTick:nil];
+    }
+}
+- (void)barProgressSeekTo:(double)target {
+    uintptr_t seek = CodaResolveSeekAddress();
+    BOOL direct = CodaResolvePlayerAddresses();
+    id svc = direct ? CodaPlayerServiceInstance() : nil;
+    BOOL valid = svc && CodaIsValidPlayerService(svc);
+    [self diagLog:@"FG bar-progress seek target=%.1f seekAddr=%d direct=%d valid=%d sym=%@",
+        target, seek != 0, direct, valid, gPlayerSeekSymbol ?: @"-"];
+    if (seek && valid) {
+        CodaSwiftCallSeek(seek, svc, target);
+        self.barProgressAnchorElapsed = target;
+        self.barProgressAnchorTime = CFAbsoluteTimeGetCurrent();
+        [self diagLog:@"FG bar-progress seek called target=%.1f", target];
+    }
 }
 
 /// Test (autoplay mode): persist selection 0=关闭 (default),
@@ -10710,6 +11158,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // accessory, not the capsule). Safari portrait only, and never
     // while a modal is up (the capsule is covered then; a drag on
     // the Now Playing sheet must never become a track change).
+    if ([self.barProgressWindowLPs containsObject:(UILongPressGestureRecognizer *)gestureRecognizer]) {
+        if (!self.barProgressEnabled) return NO;
+        if (![self isPortraitInterface]) return NO;
+        UIViewController *presentedLP = self.tabBarController.presentedViewController;
+        if (presentedLP && !presentedLP.isBeingDismissed) return NO;
+        UIWindow *windowLP = touch.window ?: [self hostWindow];
+        if (!windowLP) return NO;
+        CGPoint pLP = [touch locationInView:windowLP];
+        BOOL insideLP = NO;
+        for (UIView *c in [self barProgressCapsules]) {
+            if (CGRectContainsPoint([c convertRect:c.bounds toView:windowLP], pLP)) { insideLP = YES; break; }
+        }
+        if (!insideLP) return NO;
+    }
     if ([self.capsuleWindowPans containsObject:gestureRecognizer] ||
         [self.capsuleWindowTaps containsObject:gestureRecognizer]) {
         if (![[self readStyle] isEqualToString:kStyleSafari]) return NO;
@@ -10790,6 +11252,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
+    if ([self.barProgressWindowLPs containsObject:(UILongPressGestureRecognizer *)gestureRecognizer] ||
+        [self.barProgressWindowLPs containsObject:(UILongPressGestureRecognizer *)otherGestureRecognizer]) return YES;
     return NO;
 }
 
@@ -10808,6 +11272,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// detects the tap so the 0.4s verify can fall back. The pan now
 /// lives on the window (same action, same thresholds).
 - (void)handleCapsulePan:(UIPanGestureRecognizer *)pan {
+    if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
     UIView *capsule = self.middleCapsule;
     if (!capsule) return;
     CGPoint translation = [pan translationInView:capsule];
@@ -11308,6 +11773,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// accessibility). A tap must never start playback or change a
 /// track — the fallback only ever opens Now Playing.
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap {
+    if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
     if (tap.state != UIGestureRecognizerStateEnded) return;
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
@@ -14417,6 +14883,7 @@ static void collectAccessibleElementsInView(UIView *view,
 }
 
 - (void)refreshNowPlaying {
+    [self barProgressRefresh];
     if (self.drawnActive) [self refreshDrawnNowPlaying];
     if (!self.barHost) return;
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
@@ -17134,6 +17601,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// publisher-send first, existing tap chain as fallback. Never
 /// starts playback, never changes track.
 - (void)drawnPlayerTap:(UITapGestureRecognizer *)tap {
+    if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
     if (tap.state != UIGestureRecognizerStateEnded) return;
     if (![self drawnActionsAllowed]) return;
     [self drawnLogFirstGestureAfterResume:@"tap"];
@@ -17172,6 +17640,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// thresholds and slide as the Safari capsule. Vertical drags
 /// do nothing (no swipe-up in this style).
 - (void)drawnPlayerPan:(UIPanGestureRecognizer *)pan {
+    if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
     if (pan.state != UIGestureRecognizerStateEnded) return;
     if (![self drawnActionsAllowed]) return;
     // Window-level recognizer (drawn12): pan.view is the
