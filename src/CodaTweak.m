@@ -2039,7 +2039,9 @@ static NSString *CodaShortClassName(Class cls) {
 /// only darker (light capsule) / lighter (dark capsule), soft
 /// straight leading edge, no head/dot/stars/colour gradient;
 /// 1=旭日 (test1 简洁 renamed, unchanged) translucent gradient +
-/// glowing orange head; 2=星河 star specks + comet head.
+/// glowing orange head; 2=星河 deep blue-purple nebula fill with
+/// fine star specks + orange glowing comet head (simple smile),
+/// independent of 旭日, no pink base.
 @interface CodaBarProgressView : UIView
 @property (nonatomic, assign) CGFloat fraction;
 @property (nonatomic, assign) NSInteger progressStyle;
@@ -2100,8 +2102,9 @@ static NSString *CodaShortClassName(Class cls) {
     // Fill gradient: translucent, stronger near the head.
     UIColor *c0, *c1;
     if (galaxy) {
-        c0 = [UIColor colorWithRed:0.35 green:0.45 blue:1.0 alpha:self.darkAppearance ? 0.20 : 0.16];
-        c1 = [UIColor colorWithRed:0.95 green:0.45 blue:0.25 alpha:self.darkAppearance ? 0.42 : 0.34];
+        // 星河: deep blue-purple nebula, no 旭日 pink base.
+        c0 = [UIColor colorWithRed:0.10 green:0.12 blue:0.42 alpha:self.darkAppearance ? 0.72 : 0.62];
+        c1 = [UIColor colorWithRed:0.38 green:0.22 blue:0.72 alpha:self.darkAppearance ? 0.78 : 0.68];
     } else {
         c0 = self.darkAppearance ? [UIColor colorWithWhite:1.0 alpha:0.06]
                                  : [UIColor colorWithWhite:0.0 alpha:0.05];
@@ -2115,6 +2118,25 @@ static NSString *CodaShortClassName(Class cls) {
     CGContextRestoreGState(ctx);
     CGGradientRelease(grad);
     if (galaxy) {
+        // Soft nebula clouds inside the filled region.
+        uint32_t nseed = 987654321;
+        for (int i = 0; i < 14; i++) {
+            nseed = nseed * 1664525 + 1013904223;
+            CGFloat nx = (nseed % 10000) / 10000.0 * w;
+            nseed = nseed * 1664525 + 1013904223;
+            CGFloat ny = (nseed % 10000) / 10000.0 * h;
+            if (nx > headX) continue;
+            nseed = nseed * 1664525 + 1013904223;
+            CGFloat nr = h * (0.35 + (nseed % 100) / 100.0 * 0.55);
+            BOOL violet = (i % 2 == 0);
+            NSArray *nc = @[(id)[UIColor colorWithRed:violet ? 0.55 : 0.20
+                                                green:violet ? 0.30 : 0.45
+                                                 blue:1.0 alpha:0.20].CGColor,
+                            (id)[UIColor colorWithRed:0.2 green:0.2 blue:0.8 alpha:0].CGColor];
+            CGGradientRef ng = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)nc, NULL);
+            CGContextDrawRadialGradient(ctx, ng, CGPointMake(nx, ny), 0, CGPointMake(nx, ny), nr, 0);
+            CGGradientRelease(ng);
+        }
         // Deterministic star specks inside the filled region.
         uint32_t seed = 1234567;
         for (int i = 0; i < 90; i++) {
@@ -2153,6 +2175,18 @@ static NSString *CodaShortClassName(Class cls) {
     CGGradientRelease(hg);
     [[UIColor colorWithRed:1 green:0.85 blue:0.6 alpha:0.95] setFill];
     CGContextFillEllipseInRect(ctx, CGRectMake(hc.x - hr * 0.45, hc.y - hr * 0.45, hr * 0.9, hr * 0.9));
+    if (galaxy && hr > 8) {
+        // Simple smile on the comet head, like the reference video.
+        [[UIColor colorWithRed:0.45 green:0.22 blue:0.05 alpha:0.85] setFill];
+        CGFloat er = MAX(hr * 0.07, 0.8);
+        CGContextFillEllipseInRect(ctx, CGRectMake(hc.x - hr * 0.20 - er, hc.y - hr * 0.14 - er, er * 2, er * 2));
+        CGContextFillEllipseInRect(ctx, CGRectMake(hc.x + hr * 0.20 - er, hc.y - hr * 0.14 - er, er * 2, er * 2));
+        [[UIColor colorWithRed:0.45 green:0.22 blue:0.05 alpha:0.85] setStroke];
+        CGContextSetLineWidth(ctx, MAX(hr * 0.07, 0.9));
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextAddArc(ctx, hc.x, hc.y + hr * 0.02, hr * 0.24, M_PI * 0.15, M_PI * 0.85, 0);
+        CGContextStrokePath(ctx);
+    }
     CGColorSpaceRelease(cs);
 }
 @end
