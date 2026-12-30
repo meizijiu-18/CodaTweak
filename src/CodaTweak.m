@@ -2732,6 +2732,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, strong) NSLayoutConstraint *middleTrailingMinimal;
 @property (nonatomic, strong) NSLayoutConstraint *barRowHeightConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *middleHeightConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *miniCoverLeadingConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *miniCoverWidthConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *miniCoverHeightConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *miniTitleHeightConstraint;
@@ -10483,7 +10484,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.middleCapsule.layer.cornerRadius = h / 2.0;
     // v3.0 test3: minimal content scaled to the 60pt bar
     // (Safari sizes restored exactly when leaving minimal).
-    CGFloat cover = minimal ? 44.0 : kCoverSize;
+    // Circular cover: 42pt, same centre as the 44pt square
+    // (leading +1), so margins stay balanced in the 60pt bar
+    // (left 13 / top-bottom 9) and it never crowds the edge.
+    BOOL circular = minimal && self.minimalCircularCoverEnabled;
+    CGFloat cover = minimal ? (circular ? 42.0 : 44.0) : kCoverSize;
+    self.miniCoverLeadingConstraint.constant = circular ? 5.0 : 4.0;
     self.miniCoverWidthConstraint.constant = cover;
     self.miniCoverHeightConstraint.constant = cover;
     self.coverView.layer.cornerRadius = minimal ? (self.minimalCircularCoverEnabled ? cover / 2.0 : 12.0) : 10.0;
@@ -10785,7 +10791,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [content addSubview:playPause];
 
     [NSLayoutConstraint activateConstraints:@[
-        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
+        (self.miniCoverLeadingConstraint = [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4]),
         [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
         (self.miniCoverWidthConstraint = [cover.widthAnchor constraintEqualToConstant:kCoverSize]),
         (self.miniCoverHeightConstraint = [cover.heightAnchor constraintEqualToConstant:kCoverSize]),
