@@ -2596,6 +2596,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL minimalCircularCoverEnabled;
 @property (nonatomic, assign) BOOL minimalFavButtonEnabled;
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
+@property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
 @property (nonatomic, assign) BOOL minimalShrinkEnabled;
 @property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
@@ -5146,7 +5147,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版18";
+    self.title = @"CodaTweak v3.0 测试版19";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7213,18 +7214,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // v3.0 test18 diagnostic: tap entry, so a failure log
     // separates "tap never entered fav path" (no line) from
     // star-search / activate / panel-detection failures.
-    [self diagLog:@"FG fav tap likeActive=%d title=%@",
+    NSInteger generation = ++self.favTapGeneration;
+    CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
-        self.lastTrackTitle ?: @""];
+        self.lastTrackTitle ?: @"", (long)generation];
     UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
     CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
                                          CGRectGetHeight(window.bounds) - 60.0)
                            : CGPointZero;
     [self openNowPlayingAtPoint:point];
-    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO activates:0 starLogged:NO];
+    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO activates:0 starLogged:NO generation:generation tapTime:tapTime];
 }
-/// Bounded retry (~0.15s, ~2s cap): find the player-page star
+/// Bounded retry (~0.15s, ~2.25s cap): find the player-page star
 /// in the window accessibility tree and activate it to open
 /// 收藏到歌单. Toggle semantics: if the panel is already open
 /// (关闭收藏到歌单 element, or star carries selected trait)
@@ -7236,7 +7239,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
          panelAlreadyOpen:(BOOL)panelAlreadyOpen
                 activated:(BOOL)activated
                 activates:(NSInteger)activates
-               starLogged:(BOOL)starLogged {
+               starLogged:(BOOL)starLogged
+               generation:(NSInteger)generation
+                  tapTime:(CFAbsoluteTime)tapTime {
+    // v3.0 test19: a newer fav tap supersedes this chain;
+    // overlapping retry loops from rapid taps must not race.
+    if (generation != self.favTapGeneration) return;
+    NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
     id star = nil;
     NSString *starSource = @"-";
@@ -7301,22 +7310,37 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // NO used to retry every 0.15s forever (star branch never
     // checked the retry budget). Cap at 3 activate attempts;
     // panel detection still runs to the existing ~2s budget.
-    if (star && !activated && activates < 3) {
+    // v3.0 test19 settle gate (device log 2026-12-31): every
+    // failure activated the star at retry=0, the same instant
+    // as the tap and before the player page was presented;
+    // accessibilityActivate returned YES but SwiftUI dropped
+    // the action. Every success activated at retry>=1. Wait
+    // for >=0.30s since the tap AND a presented controller up
+    // (player page presented); if presentation state never
+    // shows, fall back to activating at retry>=7 (~1.05s) so
+    // an alternate presentation route is not locked out.
+    BOOL presentedUp = window.rootViewController.presentedViewController != nil ||
+        self.tabBarController.presentedViewController != nil;
+    BOOL settleReady = elapsed >= 0.30 && (presentedUp || retry >= 7);
+    if (star && !activated && activates < 3 && settleReady) {
         BOOL ok = [star respondsToSelector:@selector(accessibilityActivate)] &&
                   [star accessibilityActivate];
-        [self diagLog:@"FG fav activate attempt=%ld ok=%d retry=%ld",
-            (long)(activates + 1), (int)ok, (long)retry];
+        [self diagLog:@"FG fav activate attempt=%ld ok=%d retry=%ld elapsed=%.2f gen=%ld",
+            (long)(activates + 1), (int)ok, (long)retry, elapsed,
+            (long)generation];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [weakSelf favOpenPanelRetry:retry + 1 starFound:YES
                        panelAlreadyOpen:NO activated:ok
                               activates:activates + 1
-                             starLogged:starLogged];
+                             starLogged:starLogged
+                             generation:generation
+                                tapTime:tapTime];
         });
         return;
     }
-    if (retry < 13) {
+    if (retry < 15) {
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -7325,7 +7349,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                        panelAlreadyOpen:panelAlreadyOpen
                               activated:activated
                               activates:activates
-                             starLogged:starLogged];
+                             starLogged:starLogged
+                             generation:generation
+                                tapTime:tapTime];
         });
         return;
     }
