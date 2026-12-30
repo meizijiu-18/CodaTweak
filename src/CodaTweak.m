@@ -2599,6 +2599,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) double minimalMorphP;
 @property (nonatomic, assign) double minimalMorphV;
 @property (nonatomic, assign) CFAbsoluteTime minimalMorphLast;
+@property (nonatomic, assign) NSInteger minimalMorphFrame;
 @property (nonatomic, assign) BOOL barProgressEnabled;
 @property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1旭日 2星河
 @property (nonatomic, strong) CADisplayLink *barProgressLink;
@@ -7128,6 +7129,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.minimalMorphP = 0;
     self.minimalMorphV = 0;
     self.minimalMorphLast = 0;
+    self.minimalMorphFrame = 0;
+    [self diagLog:@"FG minimal morph start big=%d h=%.1f radius=%.1f", (int)big, [from[0] doubleValue], [from[0] doubleValue] / 2.0];
     [self.middleCapsule.layer removeAllAnimations];
     [self.coverView.layer removeAllAnimations];
     CodaBarProgressView *pv =
@@ -7146,8 +7149,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     double dt = self.minimalMorphLast > 0
         ? MIN(now - self.minimalMorphLast, 1.0 / 30.0) : 1.0 / 60.0;
     self.minimalMorphLast = now;
-    double stiffness = pow(2.0 * M_PI / 0.48, 2.0);
-    double damping = 2.0 * 0.82 * sqrt(stiffness);
+    double stiffness = pow(2.0 * M_PI / 0.68, 2.0);
+    double damping = 2.0 * 0.92 * sqrt(stiffness);
     double accel = stiffness * (1.0 - self.minimalMorphP)
                  - damping * self.minimalMorphV;
     self.minimalMorphV += accel * dt;
@@ -7201,6 +7204,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.playPauseButton.transform =
         CGAffineTransformMakeScale(playScale, playScale);
     [self.barRow.superview layoutIfNeeded];
+    self.minimalMorphFrame++;
+    if (self.minimalMorphFrame % 4 == 0 || done)
+        [self diagLog:@"FG minimal morph f=%ld p=%.3f h=%.2f radius=%.2f cover=%.2f coverR=%.2f inset=%.2f",
+            (long)self.minimalMorphFrame, p, h,
+            self.middleCapsule.layer.cornerRadius, cover,
+            self.coverView.layer.cornerRadius, inset];
     if (done) {
         [self.minimalMorphLink invalidate];
         self.minimalMorphLink = nil;
