@@ -5048,7 +5048,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版8";
+    self.title = @"CodaTweak v2.9 测试版9";
     return self;
 }
 
@@ -5084,7 +5084,7 @@ static void CodaInstallEqualizerHooks(void) {
         self.tableView.sectionHeaderTopPadding = 18;
     }
     // v2.9 test8: author config / clear button row at very top.
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 76)];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 60)];
     header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     UIButton *authorBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     [authorBtn setTitle:@"一键作者配置" forState:UIControlStateNormal];
@@ -5108,10 +5108,10 @@ static void CodaInstallEqualizerHooks(void) {
     [header addSubview:clearBtn];
     [NSLayoutConstraint activateConstraints:@[
         [authorBtn.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:20],
-        [authorBtn.topAnchor constraintEqualToAnchor:header.topAnchor constant:16],
+        [authorBtn.topAnchor constraintEqualToAnchor:header.topAnchor constant:8],
         [authorBtn.heightAnchor constraintEqualToConstant:48],
         [clearBtn.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-20],
-        [clearBtn.topAnchor constraintEqualToAnchor:header.topAnchor constant:16],
+        [clearBtn.topAnchor constraintEqualToAnchor:header.topAnchor constant:8],
         [clearBtn.heightAnchor constraintEqualToConstant:48],
         [clearBtn.leadingAnchor constraintEqualToAnchor:authorBtn.trailingAnchor constant:12],
         [authorBtn.widthAnchor constraintEqualToAnchor:clearBtn.widthAnchor multiplier:1.6],
@@ -5123,7 +5123,7 @@ static void CodaInstallEqualizerHooks(void) {
 
 - (void)applyConfigAuthor:(BOOL)author {
     CodaTweakManager *manager = [CodaTweakManager sharedManager];
-    [manager setCustomBgEnabled:NO];
+    [manager setCustomBgEnabled:author];
     [manager setStyle:author ? kStyleScrollCollapse : kStyleOriginal];
     [manager setAutoPlayMode:author ? 2 : 0];
     [manager setBarLyricsEnabled:NO];
