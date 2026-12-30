@@ -5190,13 +5190,14 @@ static void CodaInstallEqualizerHooks(void) {
     self.tableView.tableHeaderView = header;
 }
 
-- (void)applyConfigAuthor:(BOOL)author {
+- (void)applyConfigAuthor:(BOOL)author { [self applyConfigAuthor:author keepBar:NO]; }
+- (void)applyConfigAuthor:(BOOL)author keepBar:(BOOL)keepBar {
     CodaTweakManager *manager = [CodaTweakManager sharedManager];
     [manager setCustomBgEnabled:author];
-    [manager setStyle:author ? kStyleScrollCollapse : kStyleOriginal];
+    if (!keepBar) [manager setStyle:author ? kStyleLongPlayer : kStyleOriginal];
     [manager setAutoPlayMode:author ? 2 : 0];
     [manager setBarLyricsEnabled:NO];
-    if (!author) { [manager setMinimalCircularCoverEnabled:NO]; [manager setMinimalSizeMode:0]; }
+    if (!keepBar) { [manager setMinimalCircularCoverEnabled:author]; [manager setMinimalSizeMode:author ? 2 : 0]; }
     [manager setExploreTopSearchEnabled:author];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setObject:@[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0] forKey:kEQGainsDefaultsKey];
@@ -5230,7 +5231,33 @@ static void CodaInstallEqualizerHooks(void) {
     });
 }
 
-- (void)authorConfigTapped { [self applyConfigAuthor:YES]; }
+- (void)authorConfigTapped {
+    // v3.0 test13: author config switches to 极简样式. If the
+    // current bar is not minimal, same confirmation alert as
+    // manually selecting 极简. Confirm applies everything;
+    // cancel keeps the original bar (style + minimal options
+    // untouched) and still applies every other author item.
+    if ([[CodaTweakManager sharedManager] isLongPlayerStyle]) {
+        [self applyConfigAuthor:YES];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"极简样式底栏"
+                                            message:@"向上滑动播放器弹出导航按钮，滑向按钮松手前往。左中右三区域可以快速上滑"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确认开启"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf applyConfigAuthor:YES];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf applyConfigAuthor:YES keepBar:YES];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
 
 - (void)clearConfigTapped {
     UIAlertController *alert =
