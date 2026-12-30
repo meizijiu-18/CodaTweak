@@ -5682,7 +5682,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                                       reuseIdentifier:@"CodaBarProgressSwitchCell"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.text = @"底栏进度";
+            cell.textLabel.text = @"底栏进度显示";
             cell.detailTextLabel.text = @"滚动收缩、Safari 风格和极简样式时在播放器显示进度，长按滑动调节";
             cell.detailTextLabel.numberOfLines = 0;
             cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
