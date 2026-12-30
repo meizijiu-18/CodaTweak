@@ -2110,13 +2110,32 @@ static NSString *CodaShortClassName(Class cls) {
                                  : [UIColor colorWithWhite:0.0 alpha:0.05];
         c1 = [UIColor colorWithRed:0.93 green:0.28 blue:0.28 alpha:self.darkAppearance ? 0.30 : 0.24];
     }
-    NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor];
-    CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, NULL);
-    CGContextSaveGState(ctx);
-    CGContextClipToRect(ctx, CGRectMake(0, 0, headX, h));
-    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(fmax(headX, 1), 0), 0);
-    CGContextRestoreGState(ctx);
-    CGGradientRelease(grad);
+    if (galaxy) {
+        NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor];
+        CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, NULL);
+        CGContextSaveGState(ctx);
+        CGContextClipToRect(ctx, CGRectMake(0, 0, headX, h));
+        CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(fmax(headX, 1), 0), 0);
+        CGContextRestoreGState(ctx);
+        CGGradientRelease(grad);
+    } else {
+        // 旭日 test3: fill fades out past the progress point instead of
+        // ending in a hard vertical edge (owner 2026-12-30). Gradient
+        // reaches full colour at headX, then dissolves to clear over
+        // the next ~40pt so no dividing line is visible; the glowing
+        // head stays at headX.
+        CGFloat fade = MIN(44.0, MAX(w - headX, 0.0));
+        CGFloat total = headX + fade;
+        UIColor *cClear = [UIColor colorWithRed:0.93 green:0.28 blue:0.28 alpha:0];
+        NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor, (id)cClear.CGColor];
+        CGFloat locs[3] = {0.0, total > 0 ? headX / total : 1.0, 1.0};
+        CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, locs);
+        CGContextSaveGState(ctx);
+        CGContextClipToRect(ctx, CGRectMake(0, 0, total, h));
+        CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(fmax(total, 1), 0), 0);
+        CGContextRestoreGState(ctx);
+        CGGradientRelease(grad);
+    }
     if (galaxy) {
         // Soft nebula clouds inside the filled region.
         uint32_t nseed = 987654321;
@@ -5041,7 +5060,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版2";
+    self.title = @"CodaTweak v2.9 测试版3";
     return self;
 }
 
