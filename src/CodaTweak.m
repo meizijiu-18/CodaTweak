@@ -2995,8 +2995,6 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) NSInteger longNavHighlighted;
 @property (nonatomic, assign) BOOL longNavShown;
 @property (nonatomic, assign) BOOL longNavScrubSuppressed;
-@property (nonatomic, assign) CFAbsoluteTime longNavPanStartTime;
-@property (nonatomic, assign) NSInteger longNavPanStartZone;
 @property (nonatomic, strong) UIVisualEffectView *drawnExpandedPlayer;
 @property (nonatomic, weak) UIView *drawnExpandedContent;
 @property (nonatomic, weak) UIImageView *drawnExpandedCover;
@@ -11732,13 +11730,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // must run even if scrub state/suppression would otherwise
     // early-return (that swallowed the release and left the
     // nav buttons stuck on screen).
-    if (pan.state == UIGestureRecognizerStateBegan && !self.longNavShown) {
+    if (pan.state == UIGestureRecognizerStateBegan && !self.longNavShown)
         self.longNavScrubSuppressed = NO;
-        self.longNavPanStartTime = CFAbsoluteTimeGetCurrent();
-        CGPoint sp = [pan locationInView:self.middleCapsule];
-        CGFloat w = MAX(CGRectGetWidth(self.middleCapsule.bounds), 1);
-        self.longNavPanStartZone = sp.x < w / 3.0 ? 0 : (sp.x < w * 2.0 / 3.0 ? 1 : 2);
-    }
     if (!self.longNavShown &&
         (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil)) return;
     UIView *capsule = self.middleCapsule;
@@ -11759,28 +11752,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (pan.state == UIGestureRecognizerStateEnded ||
             pan.state == UIGestureRecognizerStateCancelled ||
             pan.state == UIGestureRecognizerStateFailed) {
-            // v3.0 test4: fast flick up from left/middle/right
-            // zone goes straight to 推荐/探索/音乐库; slow swipe
-            // keeps the three-button menu selection.
-            BOOL flick = pan.state == UIGestureRecognizerStateEnded &&
-                translation.y < -28.0 && fabs(translation.y) > fabs(translation.x) &&
-                velocity.y < -700.0 &&
-                CFAbsoluteTimeGetCurrent() - self.longNavPanStartTime < 0.35;
-            if (flick) {
-                NSInteger zone = MIN(MAX(self.longNavPanStartZone, 0), 2);
-                [self longNavHide];
-                self.longNavScrubSuppressed = NO;
-                [self diagLog:@"FG long-player flick zone=%ld go=%ld velY=%.0f dur=%.2f",
-                    (long)zone, (long)zone, velocity.y,
-                    CFAbsoluteTimeGetCurrent() - self.longNavPanStartTime];
-                UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc]
-                    initWithStyle:UIImpactFeedbackStyleMedium];
-                [gen prepare]; [gen impactOccurred];
-                if (zone == 1 && self.tabBarController.selectedIndex == 1)
-                    [self swipeUpToExplore];
-                else [self selectTab:zone];
-                return;
-            }
             if (self.longNavShown) {
                 if (pan.state == UIGestureRecognizerStateEnded)
                     [self longNavUpdateHighlight:[pan locationInView:self.barHost]];
