@@ -5147,7 +5147,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版19";
+    self.title = @"CodaTweak v3.0 测试版20";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7225,7 +7225,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                          CGRectGetHeight(window.bounds) - 60.0)
                            : CGPointZero;
     [self openNowPlayingAtPoint:point];
-    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO activates:0 starLogged:NO generation:generation tapTime:tapTime];
+    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO activates:0 starLogged:NO generation:generation tapTime:tapTime lastActivateTime:0];
 }
 /// Bounded retry (~0.15s, ~2.25s cap): find the player-page star
 /// in the window accessibility tree and activate it to open
@@ -7241,7 +7241,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 activates:(NSInteger)activates
                starLogged:(BOOL)starLogged
                generation:(NSInteger)generation
-                  tapTime:(CFAbsoluteTime)tapTime {
+                  tapTime:(CFAbsoluteTime)tapTime
+         lastActivateTime:(CFAbsoluteTime)lastActivateTime {
     // v3.0 test19: a newer fav tap supersedes this chain;
     // overlapping retry loops from rapid taps must not race.
     if (generation != self.favTapGeneration) return;
@@ -7314,29 +7315,49 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // failure activated the star at retry=0, the same instant
     // as the tap and before the player page was presented;
     // accessibilityActivate returned YES but SwiftUI dropped
-    // the action. Every success activated at retry>=1. Wait
-    // for >=0.30s since the tap AND a presented controller up
-    // (player page presented); if presentation state never
-    // shows, fall back to activating at retry>=7 (~1.05s) so
-    // an alternate presentation route is not locked out.
+    // the action. Every success activated at retry>=1
+    // (~0.15s). test19 waited >=0.30s and was stable on
+    // device. v3.0 test20 (owner: 0.3 as fallback): first
+    // attempt at elapsed>=0.15s/retry>=1 with a presented
+    // controller up (player page presented; retry>=7 ~1.05s
+    // fallback if that signal never shows, so an alternate
+    // presentation route is not locked out; never retry=0).
+    // The scan above runs immediately before any activation
+    // in this same tick: panelOpen (element or selected
+    // trait) already returned, so a fallback re-activate
+    // cannot toggle-close a panel that opened undetected.
+    // Schedule: attempt1 >=0.15s, attempt2 (fallback)
+    // >=0.30s and >=0.15s after attempt1, attempt3 >=0.30s
+    // after attempt2; max 3 activates as before.
     BOOL presentedUp = window.rootViewController.presentedViewController != nil ||
         self.tabBarController.presentedViewController != nil;
-    BOOL settleReady = elapsed >= 0.30 && (presentedUp || retry >= 7);
-    if (star && !activated && activates < 3 && settleReady) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL activateReady = NO;
+    if (activates == 0) {
+        activateReady = elapsed >= 0.15 && retry >= 1 &&
+            (presentedUp || retry >= 7);
+    } else if (activates == 1) {
+        activateReady = elapsed >= 0.30 &&
+            now - lastActivateTime >= 0.15;
+    } else if (activates == 2) {
+        activateReady = now - lastActivateTime >= 0.30;
+    }
+    if (star && activates < 3 && activateReady) {
         BOOL ok = [star respondsToSelector:@selector(accessibilityActivate)] &&
                   [star accessibilityActivate];
-        [self diagLog:@"FG fav activate attempt=%ld ok=%d retry=%ld elapsed=%.2f gen=%ld",
+        [self diagLog:@"FG fav activate attempt=%ld ok=%d retry=%ld elapsed=%.2f gen=%ld fallback=%d",
             (long)(activates + 1), (int)ok, (long)retry, elapsed,
-            (long)generation];
+            (long)generation, (int)(activates >= 1)];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [weakSelf favOpenPanelRetry:retry + 1 starFound:YES
-                       panelAlreadyOpen:NO activated:ok
+                       panelAlreadyOpen:NO activated:(activated || ok)
                               activates:activates + 1
                              starLogged:starLogged
                              generation:generation
-                                tapTime:tapTime];
+                                tapTime:tapTime
+                       lastActivateTime:now];
         });
         return;
     }
@@ -7351,7 +7372,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                               activates:activates
                              starLogged:starLogged
                              generation:generation
-                                tapTime:tapTime];
+                                tapTime:tapTime
+                        lastActivateTime:lastActivateTime];
         });
         return;
     }
