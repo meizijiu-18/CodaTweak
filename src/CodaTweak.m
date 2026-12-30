@@ -18079,7 +18079,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     UIView *overlay = [[UIView alloc] initWithFrame:self.barHost.bounds];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     overlay.userInteractionEnabled = NO;
-    overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
+    overlay.backgroundColor = [UIColor clearColor]; // v3.0 test3: no dimming
     [self.barHost addSubview:overlay];
     self.longNavOverlay = overlay;
     self.longNavButtons = [NSMutableArray array];
