@@ -2588,6 +2588,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
 @property (nonatomic, assign) BOOL minimalShrunk;
 @property (nonatomic, strong) CADisplayLink *minimalShrinkLink;
+@property (nonatomic, strong) CADisplayLink *minimalMorphLink;
+@property (nonatomic, assign) NSTimeInterval minimalMorphDeadline;
 @property (nonatomic, weak) UIScrollView *minimalShrinkScrollView;
 @property (nonatomic, assign) CGFloat minimalShrinkAnchorOffset;
 @property (nonatomic, assign) BOOL minimalShrinkAnchorValid;
@@ -7062,12 +7064,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // on a softer spring so it flows instead of snapping;
     // corner radii get explicit CA animations matching the
     // spring duration (UIView blocks do not animate them).
-    CGFloat capsuleRadiusFrom = self.middleCapsule.layer.presentationLayer ?
-        ((CALayer *)self.middleCapsule.layer.presentationLayer).cornerRadius :
-        self.middleCapsule.layer.cornerRadius;
-    CGFloat coverRadiusFrom = self.coverView.layer.presentationLayer ?
-        ((CALayer *)self.coverView.layer.presentationLayer).cornerRadius :
-        self.coverView.layer.cornerRadius;
     [UIView animateWithDuration:0.48 delay:0
         usingSpringWithDamping:0.82 initialSpringVelocity:0.15
         options:UIViewAnimationOptionAllowUserInteraction |
@@ -7075,20 +7071,39 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 UIViewAnimationOptionCurveEaseInOut
         animations:^{ [self applyBarRowStyleLayout]; }
         completion:nil];
-    for (NSArray *pair in @[@[self.middleCapsule.layer, @(capsuleRadiusFrom)],
-                            @[self.coverView.layer, @(coverRadiusFrom)]]) {
-        CALayer *layer = pair[0];
-        CABasicAnimation *radiusAnim =
-            [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
-        radiusAnim.fromValue = pair[1];
-        radiusAnim.toValue = @(layer.cornerRadius);
-        radiusAnim.duration = 0.48;
-        radiusAnim.timingFunction =
-            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        [layer addAnimation:radiusAnim forKey:@"minimalRadiusMorph"];
+    // v3.0 test9: keep both ends semicircular through the
+    // morph. A separate cornerRadius animation never matches
+    // the height spring exactly, so the ends stretched. Track
+    // the presentation height every frame instead:
+    // cornerRadius = presentation height / 2, always.
+    self.minimalMorphDeadline = CACurrentMediaTime() + 0.7;
+    if (!self.minimalMorphLink) {
+        self.minimalMorphLink = [CADisplayLink displayLinkWithTarget:self
+            selector:@selector(minimalMorphTick:)];
+        [self.minimalMorphLink addToRunLoop:[NSRunLoop mainRunLoop]
+                                    forMode:NSRunLoopCommonModes];
     }
 }
 
+
+
+/// v3.0 test9: per-frame corner tracking during minimal
+/// size morph so capsule ends stay semicircular and the
+/// cover corner follows its presentation size.
+- (void)minimalMorphTick:(CADisplayLink *)link {
+    CALayer *cap = self.middleCapsule.layer.presentationLayer ?: self.middleCapsule.layer;
+    self.middleCapsule.layer.cornerRadius = cap.bounds.size.height / 2.0;
+    CALayer *cov = self.coverView.layer.presentationLayer ?: self.coverView.layer;
+    BOOL circular = [self isLongPlayerStyle] && self.minimalCircularCoverEnabled;
+    self.coverView.layer.cornerRadius = circular ? cov.bounds.size.width / 2.0
+        : cov.bounds.size.width * (12.0 / 44.0);
+    if (CACurrentMediaTime() > self.minimalMorphDeadline) {
+        [link invalidate];
+        if (self.minimalMorphLink == link) self.minimalMorphLink = nil;
+        // settle exact final radii
+        [self applyBarRowStyleLayout];
+    }
+}
 
 #pragma mark - v2.9 test1 底栏进度
 
@@ -10670,7 +10685,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // from each side); minimal small lengthens back a little
     // (10pt in from each side, was 16). Shrink mode animates
     // through here, so width follows height.
-    CGFloat sideInset = minimal ? (big ? 6.0 : 10.0) : 0.0;
+    CGFloat sideInset = minimal ? (big ? 3.0 : 13.0) : 0.0; // test9: between test7 (0/16) and test8 (6/10)
     self.middleLeadingMinimal.constant = sideInset;
     self.middleTrailingMinimal.constant = -sideInset;
     CGFloat h = big ? 60.0 : kBarHeight;
