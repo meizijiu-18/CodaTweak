@@ -5398,6 +5398,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
+        if ([[CodaTweakManager sharedManager] isLongPlayerStyle]) {
+            return @"极简样式：竖屏底部只有播放器长条，向上滑动弹出导航按钮，滑向按钮松手前往，左右滑动切歌";
+        }
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
     }
     if (section == 4) {
