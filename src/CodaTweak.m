@@ -10610,6 +10610,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.middleLeadingMinimal.active = minimal;
     self.middleTrailingMinimal.active = minimal;
     BOOL big = minimal && !self.minimalSmallEnabled && !self.minimalShrunk;
+    // v3.0 test6: minimal small also narrows — 16pt in from
+    // each side, centred, not full row width. Shrink mode
+    // animates through here, so width follows height.
+    CGFloat sideInset = (minimal && !big) ? 16.0 : 0.0;
+    self.middleLeadingMinimal.constant = sideInset;
+    self.middleTrailingMinimal.constant = -sideInset;
     CGFloat h = big ? 60.0 : kBarHeight;
     self.barRowHeightConstraint.constant = h;
     self.middleHeightConstraint.constant = h;
