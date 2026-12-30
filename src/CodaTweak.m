@@ -2593,6 +2593,12 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, weak) UIScrollView *minimalShrinkScrollView;
 @property (nonatomic, assign) CGFloat minimalShrinkAnchorOffset;
 @property (nonatomic, assign) BOOL minimalShrinkAnchorValid;
+@property (nonatomic, strong) CADisplayLink *minimalMorphLink;
+@property (nonatomic, strong) NSArray<NSNumber *> *minimalMorphFrom;
+@property (nonatomic, strong) NSArray<NSNumber *> *minimalMorphTo;
+@property (nonatomic, assign) double minimalMorphP;
+@property (nonatomic, assign) double minimalMorphV;
+@property (nonatomic, assign) CFAbsoluteTime minimalMorphLast;
 @property (nonatomic, assign) BOOL barProgressEnabled;
 @property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1旭日 2星河
 @property (nonatomic, strong) CADisplayLink *barProgressLink;
@@ -5104,7 +5110,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版11";
+    self.title = @"CodaTweak v3.0 测试版12";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7072,57 +7078,135 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (target == self.minimalShrunk) return;
     self.minimalShrunk = target;
     [self diagLog:@"FG minimal shrink %@ offY=%.0f", target ? @"small" : @"big", offset];
-    // v3.0 test11: corner radius must track height exactly
-    // (radius = presented height / 2 all the way). test8/10
-    // animated height on a spring but radius on easeInEaseOut
-    // — different curves, so mid-morph the ends were not
-    // semicircles (owner video). Fix: radius gets a
-    // CASpringAnimation with the SAME spring parameters as
-    // the UIView height spring (duration 0.48, dampingRatio
-    // 0.82, initial velocity 0.15 of distance). Same
-    // normalised curve + linear scaling => radius stays
-    // height/2 throughout, no per-frame writes (test9 stiff).
-    // Every rounded layer in the capsule joins: capsule
-    // glass/border/clip, cover, and the progress fill (its
-    // tick used to snap radius to the target model height).
-    NSMutableArray *radiusPairs = [NSMutableArray array];
-    for (CALayer *layer in @[self.middleCapsule.layer,
-                             self.coverView.layer]) {
-        CGFloat from = layer.presentationLayer ?
-            ((CALayer *)layer.presentationLayer).cornerRadius :
-            layer.cornerRadius;
-        [radiusPairs addObject:@[layer, @(from)]];
+    // v3.0 test12: owner video still shows non-semicircle
+    // ends mid-morph. Root cause: height (UIView spring on
+    // constraints) and cornerRadius (separate CA animation,
+    // whatever its curve) are two clocks; the glass capsule
+    // also carries its own internal layers. Fix: ONE spring
+    // integrator on a display link drives EVERYTHING per
+    // frame — height, side inset, cover size/leading/radius,
+    // play size, text/play scale — and cornerRadius is set
+    // to the CURRENT interpolated height/2 in the same tick,
+    // so radius == presented height/2 by construction, on
+    // capsule, progress fill and cover alike. Smooth because
+    // the spring moves the geometry itself (test9 only wrote
+    // radius against a mismatched height spring = stiff).
+    [self startMinimalMorphToBig:!target];
+}
+- (NSArray<NSNumber *> *)minimalMorphValuesForBig:(BOOL)big {
+    CGFloat h = big ? 60.0 : kBarHeight;
+    CGFloat inset = big ? 3.0 : 13.0;
+    BOOL circular = self.minimalCircularCoverEnabled;
+    CGFloat cover = circular ? (big ? 46.0 : (h - 10.0))
+                             : (big ? 44.0 : kCoverSize);
+    CGFloat leading = circular ? (big ? -1.0 : -3.0) : 4.0;
+    CGFloat coverRadius = circular ? cover / 2.0 : (big ? 12.0 : 10.0);
+    CGFloat play = big ? 44.0 : 36.0;
+    CGFloat textScale = big ? 1.0 : 0.86;
+    CGFloat playScale = big ? 1.0 : (14.5 / 18.0);
+    return @[@(h), @(inset), @(cover), @(leading),
+             @(coverRadius), @(play), @(textScale), @(playScale)];
+}
+- (void)startMinimalMorphToBig:(BOOL)big {
+    // Current values: mid-morph interruption starts from the
+    // interpolated state, otherwise from the opposite size.
+    NSArray<NSNumber *> *from;
+    if (self.minimalMorphLink && self.minimalMorphFrom &&
+        self.minimalMorphTo) {
+        NSMutableArray *cur = [NSMutableArray array];
+        for (NSUInteger i = 0; i < self.minimalMorphFrom.count; i++) {
+            double a = [self.minimalMorphFrom[i] doubleValue];
+            double b = [self.minimalMorphTo[i] doubleValue];
+            [cur addObject:@(a + (b - a) * self.minimalMorphP)];
+        }
+        from = cur;
+    } else {
+        from = [self minimalMorphValuesForBig:!big];
     }
+    self.minimalMorphFrom = from;
+    self.minimalMorphTo = [self minimalMorphValuesForBig:big];
+    self.minimalMorphP = 0;
+    self.minimalMorphV = 0;
+    self.minimalMorphLast = 0;
+    [self.middleCapsule.layer removeAllAnimations];
+    [self.coverView.layer removeAllAnimations];
     CodaBarProgressView *pv =
         [self barProgressViewInCapsule:self.middleCapsule create:NO];
-    if (pv) {
-        CGFloat from = pv.layer.presentationLayer ?
-            ((CALayer *)pv.layer.presentationLayer).cornerRadius :
-            pv.layer.cornerRadius;
-        [radiusPairs addObject:@[pv.layer, @(from)]];
+    if (pv) [pv.layer removeAllAnimations];
+    if (!self.minimalMorphLink) {
+        self.minimalMorphLink = [CADisplayLink
+            displayLinkWithTarget:self
+            selector:@selector(minimalMorphTick:)];
+        [self.minimalMorphLink addToRunLoop:[NSRunLoop mainRunLoop]
+            forMode:NSRunLoopCommonModes];
     }
-    [UIView animateWithDuration:0.48 delay:0
-        usingSpringWithDamping:0.82 initialSpringVelocity:0.15
-        options:UIViewAnimationOptionAllowUserInteraction |
-                UIViewAnimationOptionBeginFromCurrentState
-        animations:^{ [self applyBarRowStyleLayout]; }
-        completion:nil];
-    if (pv) pv.layer.cornerRadius = self.middleCapsule.layer.cornerRadius;
-    for (NSArray *pair in radiusPairs) {
-        CALayer *layer = pair[0];
-        CGFloat from = [pair[1] doubleValue];
-        CGFloat to = layer.cornerRadius;
-        if (fabs(to - from) < 0.01) continue;
-        CASpringAnimation *radiusAnim =
-            [CASpringAnimation animationWithKeyPath:@"cornerRadius"];
-        radiusAnim.fromValue = @(from);
-        radiusAnim.toValue = @(to);
-        radiusAnim.mass = 1.0;
-        radiusAnim.stiffness = pow(2.0 * M_PI / 0.48, 2.0);
-        radiusAnim.damping = 2.0 * 0.82 * sqrt(radiusAnim.stiffness);
-        radiusAnim.initialVelocity = 0.15 * (to - from);
-        radiusAnim.duration = radiusAnim.settlingDuration;
-        [layer addAnimation:radiusAnim forKey:@"minimalRadiusMorph"];
+}
+- (void)minimalMorphTick:(CADisplayLink *)link {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double dt = self.minimalMorphLast > 0
+        ? MIN(now - self.minimalMorphLast, 1.0 / 30.0) : 1.0 / 60.0;
+    self.minimalMorphLast = now;
+    double stiffness = pow(2.0 * M_PI / 0.48, 2.0);
+    double damping = 2.0 * 0.82 * sqrt(stiffness);
+    double accel = stiffness * (1.0 - self.minimalMorphP)
+                 - damping * self.minimalMorphV;
+    self.minimalMorphV += accel * dt;
+    self.minimalMorphP += self.minimalMorphV * dt;
+    BOOL done = fabs(1.0 - self.minimalMorphP) < 0.001 &&
+                fabs(self.minimalMorphV) < 0.01;
+    double p = done ? 1.0 : self.minimalMorphP;
+    NSMutableArray<NSNumber *> *v = [NSMutableArray array];
+    for (NSUInteger i = 0; i < self.minimalMorphFrom.count; i++) {
+        double a = [self.minimalMorphFrom[i] doubleValue];
+        double b = [self.minimalMorphTo[i] doubleValue];
+        [v addObject:@(a + (b - a) * p)];
+    }
+    CGFloat h = [v[0] doubleValue];
+    CGFloat inset = [v[1] doubleValue];
+    CGFloat cover = [v[2] doubleValue];
+    CGFloat leading = [v[3] doubleValue];
+    CGFloat coverRadius = [v[4] doubleValue];
+    CGFloat play = [v[5] doubleValue];
+    CGFloat textScale = [v[6] doubleValue];
+    CGFloat playScale = [v[7] doubleValue];
+    self.middleLeadingMinimal.constant = inset;
+    self.middleTrailingMinimal.constant = -inset;
+    self.barRowHeightConstraint.constant = h;
+    self.middleHeightConstraint.constant = h;
+    self.miniCoverLeadingConstraint.constant = leading;
+    self.miniCoverWidthConstraint.constant = cover;
+    self.miniCoverHeightConstraint.constant = cover;
+    self.miniPlayWidthConstraint.constant = play;
+    self.miniPlayHeightConstraint.constant = play;
+    // Radius = current height/2, same tick, every layer.
+    self.middleCapsule.layer.cornerRadius = h / 2.0;
+    self.coverView.layer.cornerRadius = coverRadius;
+    CodaBarProgressView *pv =
+        [self barProgressViewInCapsule:self.middleCapsule create:NO];
+    if (pv) pv.layer.cornerRadius = h / 2.0;
+    CGFloat rowW = self.barRow.bounds.size.width;
+    CGFloat capsuleW = rowW > 0 ? rowW - 2.0 * inset : 0;
+    CGFloat contentW = capsuleW > 0 ? capsuleW - 16.0 : 0;
+    CGFloat textW = contentW > 0
+        ? contentW - play - 6.0 - leading - cover
+        : self.miniTexts.bounds.size.width;
+    if (textW < 0) textW = 0;
+    CGFloat frameW = textScale > 0 ? textW / textScale : textW;
+    self.miniTextsTrailingConstraint.constant =
+        2.0 + (frameW - textW);
+    self.miniTexts.transform = CGAffineTransformConcat(
+        CGAffineTransformMakeScale(textScale, textScale),
+        CGAffineTransformMakeTranslation(
+            -(1.0 - textScale) * frameW / 2.0, 0));
+    self.playPauseButton.transform =
+        CGAffineTransformMakeScale(playScale, playScale);
+    [self.barRow.superview layoutIfNeeded];
+    if (done) {
+        [self.minimalMorphLink invalidate];
+        self.minimalMorphLink = nil;
+        self.minimalMorphFrom = nil;
+        self.minimalMorphTo = nil;
+        [self applyBarRowStyleLayout];
     }
 }
 
@@ -7316,7 +7400,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // test11: during the minimal size morph the radius is
         // spring-animated in lockstep with height; snapping it
         // here to the model height broke the fill corners.
-        if (![pv.layer animationForKey:@"minimalRadiusMorph"])
+        if (!self.minimalMorphLink)
             pv.layer.cornerRadius = CGRectGetHeight(capsule.bounds) / 2.0;
         if (self.barProgressDuration <= 0 && !self.barProgressScrubbing) pv.fraction = 0;
         else pv.fraction = fraction;
