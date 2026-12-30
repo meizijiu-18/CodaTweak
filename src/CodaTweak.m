@@ -5039,6 +5039,8 @@ static void CodaInstallEqualizerHooks(void) {
 @property (nonatomic, assign) BOOL widgetCopyFeedbackShown;
 @property (nonatomic, assign) BOOL widgetRefreshFeedbackShown;
 @property (nonatomic, assign) BOOL widgetClearFeedbackShown;
+@property (nonatomic, strong) UIButton *authorConfigButton;
+@property (nonatomic, strong) UIButton *clearConfigButton;
 @end
 
 @implementation CodaPluginSettingsViewController
@@ -5046,7 +5048,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版7";
+    self.title = @"CodaTweak v2.9 测试版8";
     return self;
 }
 
@@ -5081,6 +5083,101 @@ static void CodaInstallEqualizerHooks(void) {
     if (@available(iOS 15.0, *)) {
         self.tableView.sectionHeaderTopPadding = 18;
     }
+    // v2.9 test8: author config / clear button row at very top.
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 76)];
+    header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    UIButton *authorBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [authorBtn setTitle:@"作者一键配置" forState:UIControlStateNormal];
+    authorBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [authorBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    authorBtn.backgroundColor = [UIColor systemBlueColor];
+    authorBtn.layer.cornerRadius = 14;
+    authorBtn.layer.masksToBounds = YES;
+    authorBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [authorBtn addTarget:self action:@selector(authorConfigTapped) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *clearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [clearBtn setTitle:@"清空" forState:UIControlStateNormal];
+    clearBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [clearBtn setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+    clearBtn.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    clearBtn.layer.cornerRadius = 14;
+    clearBtn.layer.masksToBounds = YES;
+    clearBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [clearBtn addTarget:self action:@selector(clearConfigTapped) forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:authorBtn];
+    [header addSubview:clearBtn];
+    [NSLayoutConstraint activateConstraints:@[
+        [authorBtn.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:20],
+        [authorBtn.topAnchor constraintEqualToAnchor:header.topAnchor constant:16],
+        [authorBtn.heightAnchor constraintEqualToConstant:48],
+        [clearBtn.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-20],
+        [clearBtn.topAnchor constraintEqualToAnchor:header.topAnchor constant:16],
+        [clearBtn.heightAnchor constraintEqualToConstant:48],
+        [clearBtn.leadingAnchor constraintEqualToAnchor:authorBtn.trailingAnchor constant:12],
+        [authorBtn.widthAnchor constraintEqualToAnchor:clearBtn.widthAnchor multiplier:1.6],
+    ]];
+    self.authorConfigButton = authorBtn;
+    self.clearConfigButton = clearBtn;
+    self.tableView.tableHeaderView = header;
+}
+
+- (void)applyConfigAuthor:(BOOL)author {
+    CodaTweakManager *manager = [CodaTweakManager sharedManager];
+    [manager setCustomBgEnabled:NO];
+    [manager setStyle:author ? kStyleScrollCollapse : kStyleOriginal];
+    [manager setAutoPlayMode:author ? 2 : 0];
+    [manager setBarLyricsEnabled:NO];
+    [manager setExploreTopSearchEnabled:author];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:@[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0] forKey:kEQGainsDefaultsKey];
+    [d setFloat:5.0f forKey:kEQPreampDefaultsKey];
+    [d setFloat:0 forKey:kEQReverbDefaultsKey];
+    [d setObject:@"汽水" forKey:kEQPresetDefaultsKey];
+    [d setBool:author forKey:kEQEnabledDefaultsKey];
+    [d synchronize];
+    CodaEQApplyAll(author ? @"author-config" : @"clear-config");
+    [manager setBarProgressStyle:author ? 2 : 0];
+    [manager setBarProgressEnabled:author];
+    NSUserDefaults *w = CodaWidgetDefaults();
+    [w setInteger:3 forKey:@"widgetBackgroundMode"];
+    [w setInteger:2 forKey:@"widgetSpinMode"];
+    [w setInteger:0 forKey:@"widgetMediumSpinMode"];
+    [w setInteger:2 forKey:@"widgetLargeSpinMode"];
+    [w setBool:YES forKey:@"widgetMediumSquareCover"];
+    [w setBool:author forKey:@"widgetLyricsEnabled"];
+    [w synchronize];
+    CWBReloadWidgetTimelines();
+    [manager setDiagLogEnabled:NO];
+    [manager diagLog:@"FG config %@ applied", author ? @"author" : @"clear"];
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [self refreshSegmentedControl];
+    [self.tableView reloadData];
+    UIButton *btn = author ? self.authorConfigButton : self.clearConfigButton;
+    NSString *orig = author ? @"作者一键配置" : @"清空";
+    [btn setTitle:@"已应用" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [btn setTitle:orig forState:UIControlStateNormal];
+    });
+}
+
+- (void)authorConfigTapped { [self applyConfigAuthor:YES]; }
+
+- (void)clearConfigTapped {
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"清空配置"
+                                            message:@"把插件配置恢复到默认？自定义背景图片、均衡器自定义预设和共享组选择不会删除。"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"清空"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf applyConfigAuthor:NO];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+
 }
 
 /// Large-radius card background for a cell, rounding only the
