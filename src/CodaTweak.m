@@ -2084,7 +2084,7 @@ static NSString *CodaShortClassName(Class cls) {
     CGContextSaveGState(ctx);
     CGContextClipToRect(ctx, CGRectMake(0, 0, headX, h));
     CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(fmax(headX, 1), 0), 0);
-    CGContextRestoreGState();
+    CGContextRestoreGState(ctx);
     CGGradientRelease(grad);
     if (galaxy) {
         // Deterministic star specks inside the filled region.
@@ -2110,7 +2110,7 @@ static NSString *CodaShortClassName(Class cls) {
             CGContextSaveGState(ctx);
             CGContextClipToRect(ctx, CGRectMake(headX - tail, h * 0.30, tail, h * 0.40));
             CGContextDrawLinearGradient(ctx, tg, CGPointMake(headX - tail, 0), CGPointMake(headX, 0), 0);
-            CGContextRestoreGState();
+            CGContextRestoreGState(ctx);
             CGGradientRelease(tg);
         }
     }
