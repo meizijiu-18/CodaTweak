@@ -2080,8 +2080,8 @@ static NSString *CodaShortClassName(Class cls) {
     if (self.progressStyle == 0) {
         // 简洁: flat fill, only a light/dark step vs the unplayed
         // part, soft straight edge over the last few points.
-        UIColor *flat = self.darkAppearance ? [UIColor colorWithWhite:1.0 alpha:0.16]
-                                            : [UIColor colorWithWhite:0.0 alpha:0.14];
+        UIColor *flat = self.darkAppearance ? [UIColor colorWithWhite:1.0 alpha:0.08]
+                                            : [UIColor colorWithWhite:0.0 alpha:0.07];
         CGFloat soft = MIN(6.0, headX);
         [flat setFill];
         CGContextFillRect(ctx, CGRectMake(0, 0, headX - soft, h));
