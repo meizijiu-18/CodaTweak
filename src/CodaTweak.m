@@ -5103,7 +5103,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版10";
+    self.title = @"CodaTweak v3.0 测试版11";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7071,33 +7071,56 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (target == self.minimalShrunk) return;
     self.minimalShrunk = target;
     [self diagLog:@"FG minimal shrink %@ offY=%.0f", target ? @"small" : @"big", offset];
-    // v3.0 test8: shape morph (height/width/corner radius)
-    // on a softer spring so it flows instead of snapping;
-    // corner radii get explicit CA animations matching the
-    // spring duration (UIView blocks do not animate them).
-    CGFloat capsuleRadiusFrom = self.middleCapsule.layer.presentationLayer ?
-        ((CALayer *)self.middleCapsule.layer.presentationLayer).cornerRadius :
-        self.middleCapsule.layer.cornerRadius;
-    CGFloat coverRadiusFrom = self.coverView.layer.presentationLayer ?
-        ((CALayer *)self.coverView.layer.presentationLayer).cornerRadius :
-        self.coverView.layer.cornerRadius;
+    // v3.0 test11: corner radius must track height exactly
+    // (radius = presented height / 2 all the way). test8/10
+    // animated height on a spring but radius on easeInEaseOut
+    // — different curves, so mid-morph the ends were not
+    // semicircles (owner video). Fix: radius gets a
+    // CASpringAnimation with the SAME spring parameters as
+    // the UIView height spring (duration 0.48, dampingRatio
+    // 0.82, initial velocity 0.15 of distance). Same
+    // normalised curve + linear scaling => radius stays
+    // height/2 throughout, no per-frame writes (test9 stiff).
+    // Every rounded layer in the capsule joins: capsule
+    // glass/border/clip, cover, and the progress fill (its
+    // tick used to snap radius to the target model height).
+    NSMutableArray *radiusPairs = [NSMutableArray array];
+    for (CALayer *layer in @[self.middleCapsule.layer,
+                             self.coverView.layer]) {
+        CGFloat from = layer.presentationLayer ?
+            ((CALayer *)layer.presentationLayer).cornerRadius :
+            layer.cornerRadius;
+        [radiusPairs addObject:@[layer, @(from)]];
+    }
+    CodaBarProgressView *pv =
+        [self barProgressViewInCapsule:self.middleCapsule create:NO];
+    if (pv) {
+        CGFloat from = pv.layer.presentationLayer ?
+            ((CALayer *)pv.layer.presentationLayer).cornerRadius :
+            pv.layer.cornerRadius;
+        [radiusPairs addObject:@[pv.layer, @(from)]];
+    }
     [UIView animateWithDuration:0.48 delay:0
         usingSpringWithDamping:0.82 initialSpringVelocity:0.15
         options:UIViewAnimationOptionAllowUserInteraction |
-                UIViewAnimationOptionBeginFromCurrentState |
-                UIViewAnimationOptionCurveEaseInOut
+                UIViewAnimationOptionBeginFromCurrentState
         animations:^{ [self applyBarRowStyleLayout]; }
         completion:nil];
-    for (NSArray *pair in @[@[self.middleCapsule.layer, @(capsuleRadiusFrom)],
-                            @[self.coverView.layer, @(coverRadiusFrom)]]) {
+    if (pv) pv.layer.cornerRadius = self.middleCapsule.layer.cornerRadius;
+    for (NSArray *pair in radiusPairs) {
         CALayer *layer = pair[0];
-        CABasicAnimation *radiusAnim =
-            [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
-        radiusAnim.fromValue = pair[1];
-        radiusAnim.toValue = @(layer.cornerRadius);
-        radiusAnim.duration = 0.48;
-        radiusAnim.timingFunction =
-            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        CGFloat from = [pair[1] doubleValue];
+        CGFloat to = layer.cornerRadius;
+        if (fabs(to - from) < 0.01) continue;
+        CASpringAnimation *radiusAnim =
+            [CASpringAnimation animationWithKeyPath:@"cornerRadius"];
+        radiusAnim.fromValue = @(from);
+        radiusAnim.toValue = @(to);
+        radiusAnim.mass = 1.0;
+        radiusAnim.stiffness = pow(2.0 * M_PI / 0.48, 2.0);
+        radiusAnim.damping = 2.0 * 0.82 * sqrt(radiusAnim.stiffness);
+        radiusAnim.initialVelocity = 0.15 * (to - from);
+        radiusAnim.duration = radiusAnim.settlingDuration;
         [layer addAnimation:radiusAnim forKey:@"minimalRadiusMorph"];
     }
 }
@@ -7289,7 +7312,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         pv.progressStyle = self.barProgressStyle;
         pv.darkAppearance = (capsule.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
         pv.scrubbing = self.barProgressScrubbing;
-        pv.layer.cornerRadius = CGRectGetHeight(capsule.bounds) / 2.0;
+        // test11: during the minimal size morph the radius is
+        // spring-animated in lockstep with height; snapping it
+        // here to the model height broke the fill corners.
+        if (![pv.layer animationForKey:@"minimalRadiusMorph"])
+            pv.layer.cornerRadius = CGRectGetHeight(capsule.bounds) / 2.0;
         if (self.barProgressDuration <= 0 && !self.barProgressScrubbing) pv.fraction = 0;
         else pv.fraction = fraction;
         if (self.barProgressStyle == 2) [pv setNeedsDisplay]; // star twinkle
