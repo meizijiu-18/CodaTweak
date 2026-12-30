@@ -960,6 +960,9 @@ static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabl
 static NSString * const kMinimalCircularCoverDefaultsKey = @"CodaTweakMinimalCircularCover";
 static NSString * const kMinimalSmallDefaultsKey = @"CodaTweakMinimalSmall";
 static NSString * const kMinimalShrinkDefaultsKey = @"CodaTweakMinimalShrinkOnScroll";
+// v3.0 test5: 极简 size three-way 0=常规 1=小号 2=下滑缩小
+// (replaces test4 小号/下滑缩小 switches; old bools migrated).
+static NSString * const kMinimalSizeModeDefaultsKey = @"CodaTweakMinimalSizeMode";
 // Test (autoplay mode): 自动播放 selection, default 关闭.
 // 0=关闭, 1=首次进入自动播放 (once per process launch),
 // 2=每次打开自动播放 (launch + every foreground return).
@@ -2576,6 +2579,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) BOOL minimalCircularCoverEnabled;
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
 @property (nonatomic, assign) BOOL minimalShrinkEnabled;
+@property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
 @property (nonatomic, assign) BOOL minimalShrunk;
 @property (nonatomic, strong) CADisplayLink *minimalShrinkLink;
 @property (nonatomic, weak) UIScrollView *minimalShrinkScrollView;
@@ -5090,7 +5094,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版4";
+    self.title = @"CodaTweak v3.0 测试版5";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -5175,7 +5179,7 @@ static void CodaInstallEqualizerHooks(void) {
     [manager setStyle:author ? kStyleScrollCollapse : kStyleOriginal];
     [manager setAutoPlayMode:author ? 2 : 0];
     [manager setBarLyricsEnabled:NO];
-    if (!author) { [manager setMinimalCircularCoverEnabled:NO]; [manager setMinimalSmallEnabled:NO]; [manager setMinimalShrinkEnabled:NO]; }
+    if (!author) { [manager setMinimalCircularCoverEnabled:NO]; [manager setMinimalSizeMode:0]; }
     [manager setExploreTopSearchEnabled:author];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setObject:@[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0] forKey:kEQGainsDefaultsKey];
@@ -5330,7 +5334,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // log switch, clear, copy to clipboard.
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
-    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 4 : 1;
+    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 3 : 1; // style + 常规/小号/下滑缩小 + 圆形封面
     if (section == 1) return [[CodaTweakManager sharedManager] barProgressEnabled] ? 7 : 6; // + 底栏进度 (+简洁/星河)
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
@@ -5768,14 +5772,43 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         sw.on = [[CodaTweakManager sharedManager] barLyricsEnabled];
         return cell;
     }
-    if (indexPath.section == 0 && indexPath.row >= 1) {
-        BOOL smallRow = indexPath.row == 2;
-        BOOL shrinkRow = indexPath.row == 3;
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        // v3.0 test5: 常规 / 小号 / 下滑缩小 three-way segmented.
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaMinimalSizeCell"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                  reuseIdentifier:@"CodaMinimalSizeCell"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.accessoryView = nil;
+        UISegmentedControl *seg = (UISegmentedControl *)[cell.contentView viewWithTag:9102];
+        if (!seg) {
+            seg = [[UISegmentedControl alloc] initWithItems:@[@"常规", @"小号", @"下滑缩小"]];
+            seg.tag = 9102;
+            seg.translatesAutoresizingMaskIntoConstraints = NO;
+            [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor]}
+                               forState:UIControlStateNormal];
+            [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor]}
+                               forState:UIControlStateSelected];
+            [seg addTarget:self action:@selector(minimalSizeModeChanged:)
+          forControlEvents:UIControlEventValueChanged];
+            [cell.contentView addSubview:seg];
+            [NSLayoutConstraint activateConstraints:@[
+                [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+                [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+                [seg.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+                [seg.heightAnchor constraintEqualToConstant:36],
+            ]];
+        }
+        seg.selectedSegmentIndex = [[CodaTweakManager sharedManager] minimalSizeMode];
+        return cell;
+    }
+    if (indexPath.section == 0 && indexPath.row == 2) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaCircularCoverCell"];
         if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                                   reuseIdentifier:@"CodaCircularCoverCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = shrinkRow ? @"下滑缩小" : (smallRow ? @"小号" : @"圆形封面");
+        cell.textLabel.text = @"圆形封面";
         cell.accessoryType = UITableViewCellAccessoryNone;
         UISwitch *sw = (UISwitch *)cell.accessoryView;
         if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
@@ -5783,13 +5816,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = sw;
         }
         [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
-        [sw addTarget:self action:(shrinkRow ? @selector(minimalShrinkSwitchChanged:)
-                                   : smallRow ? @selector(minimalSmallSwitchChanged:)
-                                              : @selector(minimalCircularCoverSwitchChanged:))
+        [sw addTarget:self action:@selector(minimalCircularCoverSwitchChanged:)
      forControlEvents:UIControlEventValueChanged];
-        sw.on = shrinkRow ? [[CodaTweakManager sharedManager] minimalShrinkEnabled]
-              : smallRow ? [[CodaTweakManager sharedManager] minimalSmallEnabled]
-                         : [[CodaTweakManager sharedManager] minimalCircularCoverEnabled];
+        sw.on = [[CodaTweakManager sharedManager] minimalCircularCoverEnabled];
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
@@ -6283,11 +6312,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)minimalCircularCoverSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setMinimalCircularCoverEnabled:sender.isOn];
 }
-- (void)minimalSmallSwitchChanged:(UISwitch *)sender {
-    [[CodaTweakManager sharedManager] setMinimalSmallEnabled:sender.isOn];
-}
-- (void)minimalShrinkSwitchChanged:(UISwitch *)sender {
-    [[CodaTweakManager sharedManager] setMinimalShrinkEnabled:sender.isOn];
+- (void)minimalSizeModeChanged:(UISegmentedControl *)sender {
+    [[CodaTweakManager sharedManager] setMinimalSizeMode:sender.selectedSegmentIndex];
 }
 
 #pragma mark - Style change
@@ -6353,10 +6379,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
         id circCover = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalCircularCoverDefaultsKey];
         manager.minimalCircularCoverEnabled = circCover ? [circCover boolValue] : NO;
-        id minSmall = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalSmallDefaultsKey];
-        manager.minimalSmallEnabled = minSmall ? [minSmall boolValue] : NO;
-        id minShrink = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalShrinkDefaultsKey];
-        manager.minimalShrinkEnabled = minShrink ? [minShrink boolValue] : NO;
+        id minMode = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalSizeModeDefaultsKey];
+        if (minMode) {
+            manager.minimalSizeMode = MIN(MAX([minMode integerValue], 0), 2);
+        } else {
+            // Migrate test4 switches: 小号 on (always small, won
+            // over shrink) -> 小号; else 下滑缩小 on -> 下滑缩小.
+            BOOL oldSmall = [[NSUserDefaults standardUserDefaults] boolForKey:kMinimalSmallDefaultsKey];
+            BOOL oldShrink = [[NSUserDefaults standardUserDefaults] boolForKey:kMinimalShrinkDefaultsKey];
+            manager.minimalSizeMode = oldSmall ? 1 : (oldShrink ? 2 : 0);
+        }
+        manager.minimalSmallEnabled = manager.minimalSizeMode == 1;
+        manager.minimalShrinkEnabled = manager.minimalSizeMode == 2;
         // v2.9 test2: 底栏进度 default OFF, style default 简洁.
         // Migrate test1 choice: old 0 (简洁 effect) -> 旭日 (1),
         // old 1 (星河) -> 星河 (2); never chosen -> 简洁 (0).
@@ -6954,25 +6988,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG minimal circular-cover %@", enabled ? @"on" : @"off"];
     [self applyBarRowStyleLayout];
 }
-- (void)setMinimalSmallEnabled:(BOOL)enabled {
-    _minimalSmallEnabled = enabled;
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kMinimalSmallDefaultsKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    [self diagLog:@"FG minimal small %@", enabled ? @"on" : @"off"];
-    [self applyBarRowStyleLayout];
-}
-- (void)setMinimalShrinkEnabled:(BOOL)enabled {
-    _minimalShrinkEnabled = enabled;
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kMinimalShrinkDefaultsKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    [self diagLog:@"FG minimal shrink-on-scroll %@", enabled ? @"on" : @"off"];
-    if (!enabled) self.minimalShrunk = NO;
+- (void)setMinimalSizeMode:(NSInteger)mode {
+    mode = MIN(MAX(mode, 0), 2);
+    _minimalSizeMode = mode;
+    _minimalSmallEnabled = mode == 1;
+    _minimalShrinkEnabled = mode == 2;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setInteger:mode forKey:kMinimalSizeModeDefaultsKey];
+    [d setBool:_minimalSmallEnabled forKey:kMinimalSmallDefaultsKey];
+    [d setBool:_minimalShrinkEnabled forKey:kMinimalShrinkDefaultsKey];
+    [d synchronize];
+    [self diagLog:@"FG minimal size-mode %ld", (long)mode];
+    if (mode != 2) self.minimalShrunk = NO;
     self.minimalShrinkAnchorValid = NO;
     [self applyBarRowStyleLayout];
 }
 /// 下滑缩小: page scrolling down (offset grows) shrinks the
 /// minimal player to small size; scrolling up grows it back.
-/// 小号 on = always small; both off = always big.
+/// 常规 = always big; 小号 = always small; 下滑缩小 = scroll-driven.
 - (void)minimalShrinkTick:(CADisplayLink *)link {
     if (![self isLongPlayerStyle] || !self.minimalShrinkEnabled ||
         ![self isPortraitInterface] ||
