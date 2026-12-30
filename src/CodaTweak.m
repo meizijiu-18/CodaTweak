@@ -5114,7 +5114,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版14";
+    self.title = @"CodaTweak v3.0 测试版15";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -5210,7 +5210,7 @@ static void CodaInstallEqualizerHooks(void) {
     [d setBool:author forKey:kEQEnabledDefaultsKey];
     [d synchronize];
     CodaEQApplyAll(author ? @"author-config" : @"clear-config");
-    [manager setBarProgressStyle:author ? 2 : 3];
+    [manager setBarProgressStyle:3]; // 作者配置/恢复默认均为自动
     [manager setBarProgressEnabled:author];
     NSUserDefaults *w = CodaWidgetDefaults();
     [w setInteger:3 forKey:@"widgetBackgroundMode"];
