@@ -5069,7 +5069,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版2";
+    self.title = @"CodaTweak v3.0 测试版3";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -12171,7 +12171,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
     if (tap.state != UIGestureRecognizerStateEnded) return;
     if (!self.enabled || !self.tabBarController) return;
-    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    // v3.0 test3: minimal style shares the Safari capsule tap
+    // route; gating to safari only swallowed its player tap.
+    if (![self isSafariFamilyStyle]) return;
     if (![self isPortraitInterface]) return;
     if (self.revealRetryPending) return;
     // v2.7 test14: never re-enter the open chain while a sheet
@@ -12179,16 +12181,16 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // path has this guard (drawnActionsAllowed), Safari did not.
     UIViewController *presentedVC = self.tabBarController.presentedViewController;
     if (presentedVC && !presentedVC.isBeingDismissed) {
-        [self diagLog:@"FG breadcrumb player-tap skip style=safari presented=%@",
-            CodaShortClassName([presentedVC class])];
+        [self diagLog:@"FG breadcrumb player-tap skip style=%@ presented=%@",
+            [self readStyle], CodaShortClassName([presentedVC class])];
         return;
     }
     UIWindow *window = (UIWindow *)tap.view;
     if (![window isKindOfClass:[UIWindow class]]) window = [self hostWindow];
     if (!window) return;
     CGPoint pointInWindow = [tap locationInView:window];
-    [self diagLog:@"TAP passthrough tap at (%.0f,%.0f) style=safari acc=%p",
-        pointInWindow.x, pointInWindow.y, self.accessoryView];
+    [self diagLog:@"TAP passthrough tap at (%.0f,%.0f) style=%@ acc=%p",
+        pointInWindow.x, pointInWindow.y, [self readStyle], self.accessoryView];
     // Publisher-send first: if the passthrough already opened it,
     // the flag is set and there is nothing to do; if the closure
     // flips it, Now Playing opens immediately — no 0.4s wait.
@@ -13262,7 +13264,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             [strongSelf diagLog:@"TAP reveal retry aborted (no window)"];
             return;
         }
-        if ((![[strongSelf readStyle] isEqualToString:kStyleSafari] && !strongSelf.drawnActive) || ![strongSelf isPortraitInterface]) {
+        if ((![strongSelf isSafariFamilyStyle] && !strongSelf.drawnActive) || ![strongSelf isPortraitInterface]) {
             // Style / orientation changed mid-wait — the
             // style-switch path already restores the stock bar;
             // do not touch the tab bar here.
