@@ -18189,8 +18189,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         glass.alpha = 0;
         [self.longNavButtons addObject:glass];
     }
-    [UIView animateWithDuration:0.22 delay:0
-        usingSpringWithDamping:0.75 initialSpringVelocity:0.6
+    [UIView animateWithDuration:0.34 delay:0
+        usingSpringWithDamping:0.84 initialSpringVelocity:0.25
         options:UIViewAnimationOptionAllowUserInteraction
         animations:^{
             for (UIView *b in self.longNavButtons) {
@@ -18203,9 +18203,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [gen prepare]; [gen impactOccurred];
     // Owner: player bounces in place (elastic scale), position
     // does not move up.
-    self.middleCapsule.transform = CGAffineTransformMakeScale(1.02, 1.05);
-    [UIView animateWithDuration:0.55 delay:0
-        usingSpringWithDamping:0.45 initialSpringVelocity:0.8
+    self.middleCapsule.transform = CGAffineTransformMakeScale(1.015, 1.032);
+    [UIView animateWithDuration:0.72 delay:0
+        usingSpringWithDamping:0.62 initialSpringVelocity:0.35
         options:UIViewAnimationOptionAllowUserInteraction
         animations:^{
             self.middleCapsule.transform = CGAffineTransformIdentity;
