@@ -5050,7 +5050,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版12";
+    self.title = @"CodaTweak v2.9 测试版13";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7017,17 +7017,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     for (UIView *capsule in [self barProgressCapsules]) {
         CodaBarProgressView *pv = [self barProgressViewInCapsule:capsule create:YES];
-        // test12 ghost fix: during the scroll-collapse morph the
-        // progress layer sits inside the glass effect contentView
-        // and redraws every frame (galaxy twinkle) while the
-        // glass frame resizes; the backdrop then lags and page
-        // content ghosts through both surfaces (owner video
-        // 2026-12-30). Hide + stop redraws for the morph only;
-        // the tick unhides it the frame the morph settles.
-        BOOL morphing = self.drawnAnimating &&
-            (capsule == self.drawnExpandedPlayer || capsule == self.drawnPill);
-        pv.hidden = morphing;
-        if (morphing) continue;
+        // test13: keep the progress fill visible through the
+        // whole scroll-collapse morph (owner 2026-12-30: test12
+        // hiding it made it vanish then reappear, unnatural).
+        // The view autoresizes with the capsule and its corner
+        // radius is refreshed below every tick, so the fill
+        // follows the morph smoothly.
+        pv.hidden = NO;
         pv.progressStyle = self.barProgressStyle;
         pv.darkAppearance = (capsule.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
         pv.scrubbing = self.barProgressScrubbing;
