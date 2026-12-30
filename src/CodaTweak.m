@@ -5048,7 +5048,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版9";
+    self.title = @"CodaTweak v2.9 测试版10";
     return self;
 }
 
@@ -5083,8 +5083,10 @@ static void CodaInstallEqualizerHooks(void) {
     if (@available(iOS 15.0, *)) {
         self.tableView.sectionHeaderTopPadding = 18;
     }
+    [self.tableView registerClass:[UITableViewHeaderFooterView class]
+        forHeaderFooterViewReuseIdentifier:@"CodaStyleHeader"];
     // v2.9 test8: author config / clear button row at very top.
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 60)];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 56)];
     header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     UIButton *authorBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     [authorBtn setTitle:@"一键作者配置" forState:UIControlStateNormal];
@@ -5294,6 +5296,43 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // Bottom card (owner 2026-12-27): 立即刷新 + 共享组 above
     // 小组件日志开关 / 清空小组件日志 / 复制小组件日志.
     return 5;
+}
+
+// v2.9 test10: button row to "底栏样式" gap was 57pt on device
+// (measured from owner screenshot): tableHeaderView slack 4
+// (60 height, buttons end at 56) + sectionHeaderTopPadding 18
+// + ~35pt internal top inset inside the system section header
+// view (label sits at the bottom of a tall header). Shrinking
+// the table header (test9: 76->60) only removed slack. Fix:
+// table header height 56 (slack 0) and a custom section-0
+// header with the label pinned to its top, so the gap is just
+// sectionHeaderTopPadding = 18pt, like other section spacing.
+// Font/colour/inset matched to the system header in the
+// screenshot (17pt semibold, secondary, x aligned with rows).
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
+    if (section == 0) return 32;
+    return UITableViewAutomaticDimension;
+}
+
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    if (section != 0) return nil;
+    UITableViewHeaderFooterView *header =
+        [tableView dequeueReusableHeaderFooterViewWithIdentifier:@"CodaStyleHeader"];
+    UILabel *label = [header.contentView viewWithTag:2901];
+    if (!label) {
+        label = [[UILabel alloc] init];
+        label.tag = 2901;
+        label.text = @"底栏样式";
+        label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+        label.textColor = [UIColor secondaryLabelColor];
+        label.translatesAutoresizingMaskIntoConstraints = NO;
+        [header.contentView addSubview:label];
+        [NSLayoutConstraint activateConstraints:@[
+            [label.leadingAnchor constraintEqualToAnchor:header.contentView.leadingAnchor constant:40],
+            [label.topAnchor constraintEqualToAnchor:header.contentView.topAnchor],
+        ]];
+    }
+    return header;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
