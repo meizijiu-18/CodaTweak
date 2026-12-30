@@ -7053,12 +7053,35 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (target == self.minimalShrunk) return;
     self.minimalShrunk = target;
     [self diagLog:@"FG minimal shrink %@ offY=%.0f", target ? @"small" : @"big", offset];
-    [UIView animateWithDuration:0.38 delay:0
-        usingSpringWithDamping:0.86 initialSpringVelocity:0.2
+    // v3.0 test8: shape morph (height/width/corner radius)
+    // on a softer spring so it flows instead of snapping;
+    // corner radii get explicit CA animations matching the
+    // spring duration (UIView blocks do not animate them).
+    CGFloat capsuleRadiusFrom = self.middleCapsule.layer.presentationLayer ?
+        ((CALayer *)self.middleCapsule.layer.presentationLayer).cornerRadius :
+        self.middleCapsule.layer.cornerRadius;
+    CGFloat coverRadiusFrom = self.coverView.layer.presentationLayer ?
+        ((CALayer *)self.coverView.layer.presentationLayer).cornerRadius :
+        self.coverView.layer.cornerRadius;
+    [UIView animateWithDuration:0.48 delay:0
+        usingSpringWithDamping:0.82 initialSpringVelocity:0.15
         options:UIViewAnimationOptionAllowUserInteraction |
-                UIViewAnimationOptionBeginFromCurrentState
+                UIViewAnimationOptionBeginFromCurrentState |
+                UIViewAnimationOptionCurveEaseInOut
         animations:^{ [self applyBarRowStyleLayout]; }
         completion:nil];
+    for (NSArray *pair in @[@[self.middleCapsule.layer, @(capsuleRadiusFrom)],
+                            @[self.coverView.layer, @(coverRadiusFrom)]]) {
+        CALayer *layer = pair[0];
+        CABasicAnimation *radiusAnim =
+            [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+        radiusAnim.fromValue = pair[1];
+        radiusAnim.toValue = @(layer.cornerRadius);
+        radiusAnim.duration = 0.48;
+        radiusAnim.timingFunction =
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [layer addAnimation:radiusAnim forKey:@"minimalRadiusMorph"];
+    }
 }
 
 
