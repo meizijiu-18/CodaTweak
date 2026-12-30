@@ -2929,6 +2929,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) BOOL drawnActive;
 @property (nonatomic, assign) BOOL drawnCollapsed;
 @property (nonatomic, assign) BOOL drawnAnimating;
+@property (nonatomic, assign) CGFloat drawnSavedAdditionalBottomInset;
+@property (nonatomic, assign) BOOL drawnBottomReserveApplied;
 @property (nonatomic, assign) CGFloat drawnMorphProgress;
 @property (nonatomic, assign) CGFloat drawnMorphVelocity;
 @property (nonatomic, assign) CGFloat drawnMorphTarget;
@@ -5048,7 +5050,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版11";
+    self.title = @"CodaTweak v2.9 测试版12";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7015,7 +7017,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     for (UIView *capsule in [self barProgressCapsules]) {
         CodaBarProgressView *pv = [self barProgressViewInCapsule:capsule create:YES];
-        pv.hidden = NO;
+        // test12 ghost fix: during the scroll-collapse morph the
+        // progress layer sits inside the glass effect contentView
+        // and redraws every frame (galaxy twinkle) while the
+        // glass frame resizes; the backdrop then lags and page
+        // content ghosts through both surfaces (owner video
+        // 2026-12-30). Hide + stop redraws for the morph only;
+        // the tick unhides it the frame the morph settles.
+        BOOL morphing = self.drawnAnimating &&
+            (capsule == self.drawnExpandedPlayer || capsule == self.drawnPill);
+        pv.hidden = morphing;
+        if (morphing) continue;
         pv.progressStyle = self.barProgressStyle;
         pv.darkAppearance = (capsule.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
         pv.scrubbing = self.barProgressScrubbing;
@@ -17659,6 +17671,41 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
 }
 
+/// Bottom reserve (owner 2026-12-30): page bottom content must
+/// reserve the EXPANDED bar height, not the collapsed capsule,
+/// so the last content is never covered and does not jump when
+/// the bar collapses. additionalSafeAreaInsets on the tab
+/// controller propagates to child pages/scroll views.
+- (void)drawnApplyBottomReserve {
+    UITabBarController *tabs = self.tabBarController;
+    UIWindow *window = [self hostWindow];
+    if (!tabs || !window || CGRectIsEmpty(self.drawnPlayerFrame)) return;
+    if (!self.drawnBottomReserveApplied) {
+        self.drawnSavedAdditionalBottomInset = tabs.additionalSafeAreaInsets.bottom;
+        self.drawnBottomReserveApplied = YES;
+    }
+    CGFloat desired = CGRectGetHeight(window.bounds) -
+        CGRectGetMinY(self.drawnPlayerFrame) + 8.0;
+    CGFloat current = tabs.view.safeAreaInsets.bottom;
+    CGFloat delta = desired - current;
+    if (fabs(delta) < 0.5) return;
+    UIEdgeInsets insets = tabs.additionalSafeAreaInsets;
+    insets.bottom = MAX(0.0, insets.bottom + delta);
+    tabs.additionalSafeAreaInsets = insets;
+    [self diagLog:@"FG DRAWN bottom-reserve desired=%.0f was=%.0f additional=%.0f collapsed=%d",
+        desired, current, insets.bottom, (int)self.drawnCollapsed];
+}
+- (void)drawnRestoreBottomReserve {
+    if (!self.drawnBottomReserveApplied) return;
+    self.drawnBottomReserveApplied = NO;
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) return;
+    UIEdgeInsets insets = tabs.additionalSafeAreaInsets;
+    insets.bottom = self.drawnSavedAdditionalBottomInset;
+    tabs.additionalSafeAreaInsets = insets;
+    [self diagLog:@"FG DRAWN bottom-reserve restored additional=%.0f", insets.bottom];
+}
+
 /// Enter (or re-assert) the drawn style. Idempotent: called on
 /// style entry, every activation, and geometry changes. Native
 /// hiding goes through maintainSafariBar (generalised to this
@@ -17703,6 +17750,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnPendingScrollCount = 0;
     }
     [self drawnLayoutElements];
+    [self drawnApplyBottomReserve];
     [self drawnUpdateAppearance];
     [self drawnRefreshTabSelection];
     // v2.7 test10: teardown detaches the rest lens with the
@@ -17771,6 +17819,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         [self diagLog:@"FG DRAWN repair host-reattached"];
     }
     [self maintainSafariBar];
+    [self drawnApplyBottomReserve];
     [self drawnRefreshZOrder];
     [self ensureDrawnWindowRecognizers];
     [self drawnUpdateAppearance];
@@ -17803,6 +17852,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.drawnPendingScrollView = nil;
     self.drawnPendingScrollKnown = NO;
     self.drawnPendingScrollCount = 0;
+    [self drawnRestoreBottomReserve];
     [self drawnRestoreAccessory];
     if (!self.barHost) [self stopNowPlayingTimer];
     // Native tab bar + sweep-hidden views back, exactly as
