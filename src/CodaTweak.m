@@ -18203,13 +18203,23 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [gen prepare]; [gen impactOccurred];
     // Owner: player bounces in place (elastic scale), position
     // does not move up.
-    self.middleCapsule.transform = CGAffineTransformMakeScale(1.015, 1.032);
-    [UIView animateWithDuration:0.72 delay:0
-        usingSpringWithDamping:0.62 initialSpringVelocity:0.35
-        options:UIViewAnimationOptionAllowUserInteraction
+    // Ease into the squash first (no instant jump), then a
+    // soft spring back — jelly, not a stiff snap.
+    [UIView animateWithDuration:0.13 delay:0
+        options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionAllowUserInteraction |
+                UIViewAnimationOptionBeginFromCurrentState
         animations:^{
-            self.middleCapsule.transform = CGAffineTransformIdentity;
-        } completion:nil];
+            self.middleCapsule.transform = CGAffineTransformMakeScale(1.015, 1.032);
+        } completion:^(BOOL finished) {
+            [UIView animateWithDuration:0.66 delay:0
+                usingSpringWithDamping:0.62 initialSpringVelocity:0.35
+                options:UIViewAnimationOptionAllowUserInteraction |
+                        UIViewAnimationOptionBeginFromCurrentState
+                animations:^{
+                    self.middleCapsule.transform = CGAffineTransformIdentity;
+                } completion:nil];
+        }];
     [self diagLog:@"FG long-player nav show sel=%ld", (long)sel];
 }
 - (void)longNavUpdateHighlight:(CGPoint)pointInHost {
