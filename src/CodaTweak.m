@@ -2113,7 +2113,7 @@ static NSString *CodaShortClassName(Class cls) {
     if (galaxy) {
         // 星河 test3: translucent nebula (owner: previous fill too
         // opaque), fading out past the progress point, no hard edge.
-        CGFloat fade = MIN(44.0, MAX(w - headX, 0.0));
+        CGFloat fade = MIN(12.0, MAX(w - headX, 0.0));
         CGFloat total = headX + fade;
         UIColor *cClear = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:0];
         NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor, (id)cClear.CGColor];
@@ -2128,9 +2128,9 @@ static NSString *CodaShortClassName(Class cls) {
         // 旭日 test3: fill fades out past the progress point instead of
         // ending in a hard vertical edge (owner 2026-12-30). Gradient
         // reaches full colour at headX, then dissolves to clear over
-        // the next ~40pt so no dividing line is visible; the glowing
+        // the next ~12pt so no dividing line is visible; the glowing
         // head stays at headX.
-        CGFloat fade = MIN(44.0, MAX(w - headX, 0.0));
+        CGFloat fade = MIN(12.0, MAX(w - headX, 0.0));
         CGFloat total = headX + fade;
         UIColor *cClear = [UIColor colorWithRed:0.93 green:0.28 blue:0.28 alpha:0];
         NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor, (id)cClear.CGColor];
@@ -5047,7 +5047,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版3";
+    self.title = @"CodaTweak v2.9 测试版4";
     return self;
 }
 
