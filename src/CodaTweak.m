@@ -6681,6 +6681,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     } else if (self.barProgressLink) {
         self.barProgressLink.paused = YES;
     }
+    if (!self.barProgressEnabled) {
+        // Switch off = feature fully absent: remove long-press
+        // recognizers too, existing gestures untouched.
+        for (UILongPressGestureRecognizer *gr in self.barProgressWindowLPs)
+            [gr.view removeGestureRecognizer:gr];
+        [self.barProgressWindowLPs removeAllObjects];
+        self.barProgressScrubbing = NO;
+        [self.barProgressTimeLabel removeFromSuperview];
+    }
     for (UIView *capsule in @[self.middleCapsule ?: [NSNull null],
                               self.drawnExpandedPlayer ?: [NSNull null],
                               self.drawnPill ?: [NSNull null]]) {
