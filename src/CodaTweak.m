@@ -8779,6 +8779,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// Diagnostic only — apply/rerender/opaque logic untouched,
 /// no backing view.
 - (void)customBgDisplayCheckWithReason:(NSString *)reason {
+    if (!self.diagLogEnabled) return;
     if (!self.customBgEnabled || ![self customBgHasImage]) return;
     if (![self isPortraitInterface]) return;
     if (!self.customBgFirstApplyLogged) return;
@@ -8940,6 +8941,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// the dismissal animation is done and the page the owner
 /// actually sees is settled.
 - (void)customBgScheduleDelayedDisplayCheck:(NSString *)reason {
+    if (!self.diagLogEnabled) return;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.5 * NSEC_PER_SEC)),
