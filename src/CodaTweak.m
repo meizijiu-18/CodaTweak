@@ -7013,6 +7013,23 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UIScrollView *scroll = [self mainScrollViewForSelectedTab];
     if (!scroll) { self.minimalShrinkAnchorValid = NO; return; }
     CGFloat offset = scroll.contentOffset.y;
+    // v3.0 test6: overscroll bounce must not flip size. Only
+    // real finger-drag scrolling counts: while not dragging
+    // (bounce-back at top/bottom, momentum) keep re-anchoring
+    // so that movement is never measured; offsets outside the
+    // scrollable range are overscroll and likewise ignored.
+    CGFloat minY = -scroll.adjustedContentInset.top;
+    CGFloat maxY = scroll.contentSize.height +
+                   scroll.adjustedContentInset.bottom -
+                   scroll.bounds.size.height;
+    if (!scroll.isDragging || offset < minY - 0.5 ||
+        (maxY > minY && offset > maxY + 0.5)) {
+        self.minimalShrinkScrollView = scroll;
+        self.minimalShrinkAnchorOffset =
+            MIN(MAX(offset, minY), MAX(maxY, minY));
+        self.minimalShrinkAnchorValid = YES;
+        return;
+    }
     if (scroll != self.minimalShrinkScrollView || !self.minimalShrinkAnchorValid) {
         self.minimalShrinkScrollView = scroll;
         self.minimalShrinkAnchorOffset = offset;
