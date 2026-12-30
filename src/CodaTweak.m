@@ -2108,9 +2108,9 @@ static NSString *CodaShortClassName(Class cls) {
         c1 = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:self.darkAppearance ? 0.28 : 0.22];
     } else {
         // 旭日: pale warm gradient pink -> orange -> light yellow.
-        // test7: alpha lowered to 星河 level (owner: sunrise too deep).
-        c0 = [UIColor colorWithRed:0.98 green:0.55 blue:0.65 alpha:self.darkAppearance ? 0.26 : 0.20];
-        c1 = [UIColor colorWithRed:1.0 green:0.85 blue:0.45 alpha:self.darkAppearance ? 0.28 : 0.22];
+        // test7: dark alpha lowered only; light unchanged (owner).
+        c0 = [UIColor colorWithRed:0.98 green:0.55 blue:0.65 alpha:self.darkAppearance ? 0.20 : 0.24];
+        c1 = [UIColor colorWithRed:1.0 green:0.85 blue:0.45 alpha:self.darkAppearance ? 0.24 : 0.28];
     }
     if (galaxy) {
         // 星河 test3: translucent nebula (owner: previous fill too
