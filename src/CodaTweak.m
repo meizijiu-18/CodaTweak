@@ -1021,6 +1021,7 @@ static NSString * const kLastAccessoryDefaultsKey = @"CodaTweakLastAccessoryCand
 static NSString * const kStyleOriginal = @"original";
 static NSString * const kStyleScrollCollapse = @"scrollCollapse";
 static NSString * const kStyleSafari = @"safari";
+static NSString * const kStyleLongPlayer = @"longPlayer"; // v3.0 test1 长条播放器
 
 // PlayerService symbol names, looked up at runtime in the running
 // binary's own symbol table (LC_SYMTAB). These are stable Swift
@@ -2974,6 +2975,10 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) BOOL drawnSuppressCatchActive;
 @property (nonatomic, strong) CADisplayLink *drawnDisplayLink;
 @property (nonatomic, strong) CodaPassthroughView *drawnHost;
+@property (nonatomic, strong) UIView *longNavOverlay;
+@property (nonatomic, strong) NSMutableArray<UIView *> *longNavButtons;
+@property (nonatomic, assign) NSInteger longNavHighlighted;
+@property (nonatomic, assign) BOOL longNavShown;
 @property (nonatomic, strong) UIVisualEffectView *drawnExpandedPlayer;
 @property (nonatomic, weak) UIView *drawnExpandedContent;
 @property (nonatomic, weak) UIImageView *drawnExpandedCover;
@@ -3113,6 +3118,10 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 - (void)applyCurrentStyle;
 // v1.30 fully drawn scroll-collapse (defined below).
 - (void)applyDrawnStyle;
+- (BOOL)isLongPlayerStyle;
+- (BOOL)isDrawnFamilyStyle;
+- (CGRect)longPlayerFrame;
+- (void)longNavHide;
 - (void)maintainDrawnBar;
 - (void)teardownDrawnStyleWithReason:(NSString *)reason;
 - (void)removeAllPluginHostsForLandscape:(NSString *)reason;
@@ -5051,7 +5060,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版14";
+    self.title = @"CodaTweak v3.0 测试版1";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -5269,7 +5278,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSInteger index = 0; // 原始版本 default
     if ([current isEqualToString:kStyleOriginal]) index = 0;
     else if ([current isEqualToString:kStyleScrollCollapse]) index = 1;
-    else index = 2;
+    else if ([current isEqualToString:kStyleSafari]) index = 2;
+    else index = 3;
     if (self.styleSegmentedControl) {
         self.styleSegmentedControl.selectedSegmentIndex = index;
     }
@@ -5588,7 +5598,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                       reuseIdentifier:@"CodaBarProgressSwitchCell"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.text = @"底栏进度";
-            cell.detailTextLabel.text = @"滚动收缩和 Safari 风格时在播放器显示进度，长按滑动调节";
+            cell.detailTextLabel.text = @"滚动收缩、Safari 风格和长条播放器时在播放器显示进度，长按滑动调节";
             cell.detailTextLabel.numberOfLines = 0;
             cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
@@ -5711,7 +5721,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                   reuseIdentifier:@"CodaLyricsSwitchCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.text = @"底栏歌词显示";
-        cell.detailTextLabel.text = @"只有滚动收缩和 Safari 风格才能显示歌词";
+        cell.detailTextLabel.text = @"只有滚动收缩、Safari 风格和长条播放器才能显示歌词";
         cell.detailTextLabel.numberOfLines = 0;
         cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
@@ -5731,7 +5741,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (!self.styleSegmentedControl) {
         UISegmentedControl *seg = [[UISegmentedControl alloc]
-            initWithItems:@[@"原始版本", @"滚动收缩", @"Safari 风格"]];
+            initWithItems:@[@"原始版本", @"滚动收缩", @"Safari 风格", @"长条播放器"]];
+        seg.apportionsSegmentWidthsByContent = YES;
         seg.translatesAutoresizingMaskIntoConstraints = NO;
         // v2.7 test5: segment titles stayed black on the dark
         // settings page (owner screenshot 2026-12-28) while all
@@ -6218,7 +6229,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - Style change
 
 - (void)segmentedControlChanged:(UISegmentedControl *)sender {
-    NSArray<NSString *> *styles = @[kStyleOriginal, kStyleScrollCollapse, kStyleSafari];
+    NSArray<NSString *> *styles = @[kStyleOriginal, kStyleScrollCollapse, kStyleSafari, kStyleLongPlayer];
     NSInteger index = sender.selectedSegmentIndex;
     if (index < 0 || index >= (NSInteger)styles.count) return;
     NSString *selected = styles[(NSUInteger)index];
@@ -6440,7 +6451,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:kStyleDefaultsKey];
     if ([style isEqualToString:kStyleOriginal] ||
         [style isEqualToString:kStyleScrollCollapse] ||
-        [style isEqualToString:kStyleSafari]) {
+        [style isEqualToString:kStyleSafari] ||
+        [style isEqualToString:kStyleLongPlayer]) {
         return style;
     }
     return kStyleOriginal; // default (user 2026-12-16: 默认原始)
@@ -6451,7 +6463,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)setStyle:(NSString *)style {
     if (![style isEqualToString:kStyleOriginal] &&
         ![style isEqualToString:kStyleScrollCollapse] &&
-        ![style isEqualToString:kStyleSafari]) return;
+        ![style isEqualToString:kStyleSafari] &&
+        ![style isEqualToString:kStyleLongPlayer]) return;
+    [self diagLog:@"FG bar-style switch to=%@", style];
     [[NSUserDefaults standardUserDefaults] setObject:style forKey:kStyleDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self applyCurrentStyle];
@@ -6510,7 +6524,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // must be off.
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
         [self applySafariStyle];
-    } else if ([style isEqualToString:kStyleScrollCollapse]) {
+    } else if ([style isEqualToString:kStyleScrollCollapse] ||
+               [style isEqualToString:kStyleLongPlayer]) {
         // Stock bar (tab bar + accessory visible), then the SYSTEM
         // minimizes the tab bar on scroll down — the same mechanism
         // as the fork's .tabBarMinimizeBehavior(.onScrollDown).
@@ -6875,6 +6890,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG bar-progress style=%@", _barProgressStyle == 2 ? @"星河" : (_barProgressStyle == 1 ? @"旭日" : @"简洁")];
     [self barProgressRefresh];
 }
+- (BOOL)isLongPlayerStyle {
+    return [[self readStyle] isEqualToString:kStyleLongPlayer];
+}
+- (BOOL)isDrawnFamilyStyle {
+    NSString *st = [self readStyle];
+    return [st isEqualToString:kStyleScrollCollapse] ||
+           [st isEqualToString:kStyleLongPlayer];
+}
+/// v3.0 test1 长条播放器 frame: near-full-width player only,
+/// 60pt tall, bottom aligned with the drawn tab glass bottom.
+- (CGRect)longPlayerFrame {
+    CGRect tab = self.drawnTabFrame;
+    if (CGRectIsEmpty(tab)) return self.drawnPlayerFrame;
+    return CGRectMake(CGRectGetMinX(tab), CGRectGetMaxY(tab) - 60.0,
+                      CGRectGetWidth(tab), 60.0);
+}
 - (NSArray<UIView *> *)barProgressCapsules {
     NSMutableArray *out = [NSMutableArray array];
     NSString *style = [self readStyle];
@@ -6884,6 +6915,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (self.drawnExpandedPlayer) [out addObject:self.drawnExpandedPlayer];
         if (self.drawnPill) [out addObject:self.drawnPill];
     }
+    if ([style isEqualToString:kStyleLongPlayer] && self.drawnExpandedPlayer)
+        [out addObject:self.drawnExpandedPlayer];
     return out;
 }
 - (CodaBarProgressView *)barProgressViewInCapsule:(UIView *)capsule create:(BOOL)create {
@@ -9254,7 +9287,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isDrawnFamilyStyle]) return;
     if ([self modalCoveringBar]) return; // perf: sheet covers bar
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
@@ -9538,6 +9571,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [NSString stringWithFormat:@"landscape-%@", reason]];
     }
     self.drawnActive = NO;
+    [self longNavHide];
     [self drawnStopDisplayLink];
     [self removePluginBar];
     // Recursive sweep of EVERY window: the previous pass only
@@ -11500,7 +11534,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([self.drawnWindowPans containsObject:gestureRecognizer] ||
         [self.drawnWindowTaps containsObject:gestureRecognizer]) {
         if (!self.drawnActive) return NO;
-        if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return NO;
+        if (![self isDrawnFamilyStyle]) return NO;
         if (![self isPortraitInterface]) return NO;
         UIViewController *presented = self.tabBarController.presentedViewController;
         if (presented && !presented.isBeingDismissed) return NO;
@@ -16510,6 +16544,19 @@ static void collectAccessibleElementsInView(UIView *view,
     // hidden elements sit at their morph rects, ready to
     // animate from the correct start frame.
     [self drawnApplyMorphProgress:self.drawnMorphProgress];
+    if ([self isLongPlayerStyle]) {
+        self.drawnExpandedPlayer.frame = [self longPlayerFrame];
+        self.drawnExpandedPlayer.layer.cornerRadius = 30.0;
+        self.drawnExpandedPlayer.hidden = NO;
+        self.drawnExpandedPlayer.alpha = 1.0;
+        self.drawnExpandedPlayer.userInteractionEnabled = YES;
+        self.drawnTabGlass.hidden = YES;
+        self.drawnCapsule.hidden = YES;
+        self.drawnPill.hidden = YES;
+        if (self.drawnExpandedPlayTrailingConstraint)
+            self.drawnExpandedPlayTrailingConstraint.constant = -10.0;
+        [self.drawnExpandedPlayer layoutIfNeeded];
+    }
 }
 
 /// Resolve the interface style the drawn bar should wear.
@@ -16884,6 +16931,17 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// reversing mid-animation is seamless.
 - (void)drawnApplyMorphProgress:(CGFloat)p {
     if (!self.drawnHost) return;
+    if ([self isLongPlayerStyle]) {
+        self.drawnExpandedPlayer.frame = [self longPlayerFrame];
+        self.drawnExpandedPlayer.layer.cornerRadius = 30.0;
+        self.drawnExpandedPlayer.hidden = NO;
+        self.drawnExpandedPlayer.alpha = 1.0;
+        self.drawnExpandedPlayer.userInteractionEnabled = YES;
+        self.drawnTabGlass.hidden = YES;
+        self.drawnCapsule.hidden = YES;
+        self.drawnPill.hidden = YES;
+        return;
+    }
     CGFloat pc = CodaDrawnClamp01(p);
 
     // Single-surface rule (ghost fix): replacement glasses
@@ -17125,6 +17183,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                   trigger:(NSString *)trigger
                    offset:(CGFloat)offset {
     if (!self.drawnHost) return;
+    if ([self isLongPlayerStyle]) {
+        if (collapsed) return;
+        [self drawnApplyCollapsedInstantly:NO];
+        return;
+    }
     CGFloat target = collapsed ? 1.0 : 0.0;
     if (self.drawnCollapsed == collapsed &&
         (!self.drawnAnimating || self.drawnMorphTarget == target)) return;
@@ -17336,7 +17399,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || !tabs.view.window) return;
     if (![self isPortraitInterface]) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isDrawnFamilyStyle]) return;
 
     // Morph first, even under a modal, so a transition always
     // settles; the state machine below pauses under modals.
@@ -17388,6 +17451,13 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // Page pushes/pops flip the page scheme without a tab
     // switch; re-resolve every frame (change-only inside).
     [self drawnUpdateAppearance];
+    if ([self isLongPlayerStyle]) {
+        // No collapse state machine: the long player is the
+        // only surface, always settled expanded.
+        if (self.drawnCollapsed || self.drawnMorphProgress != 0)
+            [self drawnApplyCollapsedInstantly:NO];
+        return;
+    }
 
     NSInteger selected = tabs.selectedIndex;
     BOOL tabChanged = (selected != self.drawnLastSelected);
@@ -17692,8 +17762,10 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnSavedAdditionalBottomInset = tabs.additionalSafeAreaInsets.bottom;
         self.drawnBottomReserveApplied = YES;
     }
-    CGFloat desired = CGRectGetHeight(window.bounds) -
-        CGRectGetMinY(self.drawnPlayerFrame) + 8.0;
+    CGFloat reserveTop = [self isLongPlayerStyle]
+        ? CGRectGetMinY([self longPlayerFrame])
+        : CGRectGetMinY(self.drawnPlayerFrame);
+    CGFloat desired = CGRectGetHeight(window.bounds) - reserveTop + 8.0;
     CGFloat current = tabs.view.safeAreaInsets.bottom;
     CGFloat delta = desired - current;
     if (fabs(delta) < 0.5) return;
@@ -17758,6 +17830,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnPendingScrollCount = 0;
     }
     [self drawnLayoutElements];
+    if ([self isLongPlayerStyle]) [self drawnApplyCollapsedInstantly:NO];
     [self drawnApplyBottomReserve];
     [self drawnUpdateAppearance];
     [self drawnRefreshTabSelection];
@@ -17802,7 +17875,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isDrawnFamilyStyle]) return;
     if (![self isPortraitInterface] || [self deviceIsLandscape]) return;
     if (!self.drawnActive) {
         [self applyDrawnStyle];
@@ -17845,6 +17918,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     if (!self.drawnActive) return;
     BOOL wasActive = self.drawnActive;
     self.drawnActive = NO;
+    [self longNavHide];
     [self drawnStopDisplayLink];
     [self drawnLensCleanupWithReason:@"teardown"];
     self.drawnHost.overrideUserInterfaceStyle =
@@ -17882,7 +17956,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// log fires once per return.
 - (void)drawnForegroundReturn {
     if (!self.drawnActive) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse] ||
+    if (![self isDrawnFamilyStyle] ||
         ![self isPortraitInterface]) return;
     [self maintainDrawnBar];
     CGFloat offset = self.drawnLastOffset;
@@ -17919,9 +17993,123 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     UIViewController *presented =
         self.tabBarController.presentedViewController;
     return self.drawnActive && self.enabled && self.tabBarController &&
-           [[self readStyle] isEqualToString:kStyleScrollCollapse] &&
+           [self isDrawnFamilyStyle] &&
            [self isPortraitInterface] &&
            (!presented || presented.isBeingDismissed);
+}
+
+
+#pragma mark - v3.0 test1 长条播放器上滑导航
+// Swipe UP on the long player pops three nav buttons in an arc
+// (推荐 left-up / 探索 up / 音乐库 right-up); keep the finger
+// down, slide toward one to highlight, release to go there.
+// Release in the middle / below the arc cancels. Long-press
+// scrub (底栏进度) is untouched — different gesture.
+- (void)longNavHide {
+    self.longNavShown = NO;
+    self.longNavHighlighted = -1;
+    [self.longNavOverlay removeFromSuperview];
+    self.longNavOverlay = nil;
+    self.longNavButtons = nil;
+}
+- (void)longNavShow {
+    if (self.longNavShown || !self.drawnHost) return;
+    self.longNavShown = YES;
+    self.longNavHighlighted = -1;
+    UIView *overlay = [[UIView alloc] initWithFrame:self.drawnHost.bounds];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.userInteractionEnabled = NO;
+    overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
+    [self.drawnHost addSubview:overlay];
+    self.longNavOverlay = overlay;
+    self.longNavButtons = [NSMutableArray array];
+    NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
+    CGRect pf = [self longPlayerFrame];
+    CGFloat W = CGRectGetWidth(self.drawnHost.bounds);
+    CGFloat cx[3] = {W * 0.22, W * 0.5, W * 0.78};
+    CGFloat cy[3] = {CGRectGetMinY(pf) - 64, CGRectGetMinY(pf) - 96, CGRectGetMinY(pf) - 64};
+    NSInteger sel = self.tabBarController ? self.tabBarController.selectedIndex : 0;
+    BOOL dark = (self.drawnHost.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
+    UIColor *primary = dark ? [UIColor whiteColor] : [UIColor blackColor];
+    UIColor *accent = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
+    for (NSInteger i = 0; i < 3; i++) {
+        UIVisualEffectView *glass = [self drawnGlassWithCornerRadius:32.0];
+        glass.frame = CGRectMake(cx[i] - 32, cy[i] - 32, 64, 64);
+        glass.userInteractionEnabled = NO;
+        [overlay addSubview:glass];
+        UIImageView *icon = [[UIImageView alloc] init];
+        NSString *src = nil;
+        icon.image = [self drawnTabIconAtIndex:i source:&src];
+        icon.tintColor = (i == sel) ? accent : primary;
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        icon.frame = CGRectMake(18, 8, 28, 28);
+        [glass.contentView addSubview:icon];
+        UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(0, 38, 64, 18)];
+        lab.text = names[(NSUInteger)i];
+        lab.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        lab.textAlignment = NSTextAlignmentCenter;
+        lab.textColor = (i == sel) ? accent : primary;
+        [glass.contentView addSubview:lab];
+        glass.transform = CGAffineTransformMakeScale(0.6, 0.6);
+        glass.alpha = 0;
+        [self.longNavButtons addObject:glass];
+    }
+    [UIView animateWithDuration:0.22 delay:0
+        usingSpringWithDamping:0.75 initialSpringVelocity:0.6
+        options:UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            for (UIView *b in self.longNavButtons) {
+                b.transform = CGAffineTransformIdentity;
+                b.alpha = 1;
+            }
+        } completion:nil];
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleMedium];
+    [gen prepare]; [gen impactOccurred];
+    [self diagLog:@"FG long-player nav show sel=%ld", (long)sel];
+}
+- (void)longNavUpdateHighlight:(CGPoint)pointInHost {
+    if (!self.longNavShown) return;
+    NSInteger best = -1; CGFloat bestD = 110.0;
+    for (NSInteger i = 0; i < (NSInteger)self.longNavButtons.count; i++) {
+        CGPoint c = self.longNavButtons[(NSUInteger)i].center;
+        CGFloat d = hypot(pointInHost.x - c.x, pointInHost.y - c.y);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    // Middle / below the arc = cancel zone.
+    if (pointInHost.y > CGRectGetMinY([self longPlayerFrame]) - 24) best = -1;
+    if (best == self.longNavHighlighted) return;
+    self.longNavHighlighted = best;
+    for (NSInteger i = 0; i < (NSInteger)self.longNavButtons.count; i++) {
+        UIView *b = self.longNavButtons[(NSUInteger)i];
+        BOOL hi = (i == best);
+        [UIView animateWithDuration:0.15 animations:^{
+            b.transform = hi ? CGAffineTransformMakeScale(1.18, 1.18)
+                             : CGAffineTransformIdentity;
+        }];
+        b.layer.borderWidth = hi ? 2.0 : 0.5;
+        b.layer.borderColor = hi
+            ? [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0].CGColor
+            : [UIColor separatorColor].CGColor;
+    }
+    if (best >= 0) {
+        UISelectionFeedbackGenerator *tick = [[UISelectionFeedbackGenerator alloc] init];
+        [tick prepare]; [tick selectionChanged];
+        [self diagLog:@"FG long-player nav highlight=%ld", (long)best];
+    }
+}
+- (void)longNavFinish {
+    NSInteger target = self.longNavHighlighted;
+    [self longNavHide];
+    if (target < 0) {
+        [self diagLog:@"FG long-player nav cancel"];
+        return;
+    }
+    NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
+    [self diagLog:@"FG long-player nav go=%ld %@", (long)target, names[(NSUInteger)target]];
+    UIButton *fake = [UIButton buttonWithType:UIButtonTypeCustom];
+    fake.tag = 2000 + target;
+    [self drawnTabButtonTapped:fake];
 }
 
 /// Player tap (expanded or compact): open Now Playing via
@@ -17968,8 +18156,37 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// do nothing (no swipe-up in this style).
 - (void)drawnPlayerPan:(UIPanGestureRecognizer *)pan {
     if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
-    if (pan.state != UIGestureRecognizerStateEnded) return;
     if (![self drawnActionsAllowed]) return;
+    if ([self isLongPlayerStyle]) {
+        UIView *player = self.drawnExpandedPlayer;
+        if (!player) return;
+        CGPoint tr = [pan translationInView:player];
+        if (pan.state == UIGestureRecognizerStateChanged) {
+            if (!self.longNavShown && tr.y < -28.0 && fabs(tr.y) > fabs(tr.x)) {
+                [self longNavShow];
+            }
+            if (self.longNavShown) {
+                [self longNavUpdateHighlight:[pan locationInView:self.drawnHost]];
+            }
+            return;
+        }
+        if (pan.state == UIGestureRecognizerStateEnded ||
+            pan.state == UIGestureRecognizerStateCancelled ||
+            pan.state == UIGestureRecognizerStateFailed) {
+            if (self.longNavShown) {
+                if (pan.state == UIGestureRecognizerStateEnded)
+                    [self longNavUpdateHighlight:[pan locationInView:self.drawnHost]];
+                else self.longNavHighlighted = -1;
+                [self longNavFinish];
+                return;
+            }
+            // No menu: fall through to horizontal track change.
+        } else {
+            return;
+        }
+    } else if (pan.state != UIGestureRecognizerStateEnded) {
+        return;
+    }
     // Window-level recognizer (drawn12): pan.view is the
     // window; measure translation in the visible player.
     UIView *player = self.drawnCollapsed ? self.drawnPill
