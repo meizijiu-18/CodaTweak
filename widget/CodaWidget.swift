@@ -421,6 +421,7 @@ struct Provider:TimelineProvider{
   let forDur=d?.double(forKey:"nextForDuration") ?? 0
   if !forTitle.isEmpty && forTitle != current.title{ return nil }
   if forDur>0 && current.duration>0 && abs(forDur-current.duration)>2{ return nil }
+  checkFmtGuard(0,d?.double(forKey:"nextDuration") ?? 0,"loadNext")
   return Entry(date:date,title:title,artist:d?.string(forKey:"nextArtist") ?? "",
                album:d?.string(forKey:"nextAlbum") ?? "",elapsed:0,
                duration:d?.double(forKey:"nextDuration") ?? 0,playing:true,
@@ -474,6 +475,7 @@ struct Provider:TimelineProvider{
   }
   let tapLyricSkip=tapFresh && tapAge<1.5 // optimistic morph first; full 44s lyric timeline rebuilt after (policy 1.8s + bridge tap-lyric-rebuild 3s)
   if dur>0{el=min(el,dur)}
+  checkFmtGuard(el,dur,"load")
   var img:UIImage?=nil
   if let name=d?.string(forKey:"coverName"),let url=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:gid)?.appendingPathComponent(name),let data=try? Data(contentsOf:url),let raw=UIImage(data:data){
    // Downsample before archiving: the clock-hand effect itself is smooth
@@ -733,6 +735,11 @@ struct Provider:TimelineProvider{
  }
 }
 func fmt(_ s:Double)->String{let v=s.isFinite ? Int(min(max(s,0),359999)) : 0;return String(format:"%d:%02d",v/60,v%60)}
+var fmtGuardLastKey=""
+func checkFmtGuard(_ elapsed:Double,_ duration:Double,_ src:String){
+ let bad=(elapsed.isFinite&&elapsed>=0&&elapsed<=359999&&duration.isFinite&&duration>=0&&duration<=359999)==false
+ if bad{ let key="\(src)|\(elapsed)|\(duration)"; if key != fmtGuardLastKey{ fmtGuardLastKey=key; wlog("guard-reject A1-fmt src=\(src) elapsed=\(elapsed) duration=\(duration)") } }
+}
 struct DigitText:View{var text:String
  var body:some View{HStack(spacing:0){ForEach(Array(text.enumerated()),id:\.offset){i,ch in Text(String(ch)).monospacedDigit().id("\(i)-\(ch)").transaction{tx in tx.animation=nil}.contentTransition(.identity)}}}}
 struct TimeView:View{var entry:Entry;var size:CGFloat;var color:Color

@@ -797,6 +797,23 @@ BOOL CWBResetWidgetGroupToDefault(void){
 @end
 
 static void blog(NSString *msg){ if(![[[NSUserDefaults alloc] initWithSuiteName:WG()] boolForKey:@"widgetLogEnabled"]) return; @try{ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()]; if(!dir)return; NSString *line=[NSString stringWithFormat:@"%.3f %@\n",[NSDate date].timeIntervalSince1970,msg]; NSURL *u=[dir URLByAppendingPathComponent:@"bridge-log.txt"]; if(![[NSFileManager defaultManager] fileExistsAtPath:u.path]){ [line writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; } NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:u.path]; if(!h)return; [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile]; } @catch(id e){} }
+// test21: guard rejections bypass the widget-log switch (recorded
+// even when off), deduped once per guard per launch - a false
+// rejection is deterministic and must never be silent.
+static void blogGuard(const char *guard,NSString *msg){
+ static NSMutableSet *seen=nil;
+ if(!seen) seen=[NSMutableSet set];
+ NSString *key=[NSString stringWithUTF8String:guard];
+ if([seen containsObject:key]) return;
+ [seen addObject:key];
+ @try{ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()]; if(!dir)return;
+  NSString *line=[NSString stringWithFormat:@"%.3f guard-reject %s %@\n",[NSDate date].timeIntervalSince1970,guard,msg];
+  NSURL *u=[dir URLByAppendingPathComponent:@"bridge-log.txt"];
+  if(![[NSFileManager defaultManager] fileExistsAtPath:u.path]){ [line writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; }
+  NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:u.path]; if(!h)return;
+  [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile];
+ } @catch(id e){}
+}
 static uint32_t codaImageIndex(void){ uint32_t n=_dyld_image_count(); for(uint32_t i=0;i<n;i++){const char *name=_dyld_get_image_name(i); if(!name)continue; const char *b=strrchr(name,'/'); b=b?b+1:name; if(strcmp(b,"CodaIOS")==0||strstr(name,"CodaIOS.app"))return i;} return 0; }
 static const void *fileOffPtr(const struct mach_header_64 *h,uint32_t off,uintptr_t slide){ uintptr_t cur=(uintptr_t)(h+1); uintptr_t end=cur+h->sizeofcmds; for(uint32_t i=0;i<h->ncmds;i++){ if(cur+sizeof(struct load_command)>end)return NULL; struct load_command *lc=(struct load_command*)cur; if(lc->cmdsize<sizeof(struct load_command)||cur+lc->cmdsize>end)return NULL; if(lc->cmd==LC_SEGMENT_64){ if(lc->cmdsize<sizeof(struct segment_command_64))return NULL; struct segment_command_64 *seg=(struct segment_command_64*)lc; if(off>=seg->fileoff&&off<seg->fileoff+seg->filesize)return (const void*)(seg->vmaddr+(off-seg->fileoff)+slide);} cur+=lc->cmdsize;} return NULL; }
 static uintptr_t lookupSym(const char *name){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h||h->magic!=MH_MAGIC_64)return 0; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); struct symtab_command *st=NULL; uintptr_t cmdsEnd=cur+h->sizeofcmds; for(uint32_t i=0;i<h->ncmds;i++){ if(cur+sizeof(struct load_command)>cmdsEnd)break; struct load_command *lc=(struct load_command*)cur; if(lc->cmdsize<sizeof(struct load_command)||cur+lc->cmdsize>cmdsEnd)break; if(lc->cmd==LC_SYMTAB&&lc->cmdsize>=sizeof(struct symtab_command)){st=(struct symtab_command*)lc;break;} cur+=lc->cmdsize;} if(!st)return 0; const struct nlist_64 *syms=fileOffPtr(h,st->symoff,slide); const char *strs=fileOffPtr(h,st->stroff,slide); if(!syms||!strs)return 0; size_t len=strlen(name); for(uint32_t i=0;i<st->nsyms;i++){const struct nlist_64 *nl=&syms[i]; if(!nl->n_un.n_strx||nl->n_un.n_strx>=st->strsize||!memchr(strs+nl->n_un.n_strx,'\0',st->strsize-nl->n_un.n_strx)||!nl->n_value||!nl->n_sect)continue; const char *sn=strs+nl->n_un.n_strx; if(strncmp(sn,name,len)==0&&sn[len]=='\0')return (uintptr_t)nl->n_value+slide;} return 0; }
@@ -1085,17 +1102,17 @@ static BOOL qValidateMeta(uintptr_t accessor,const char *expectName,const char *
  const unsigned char *desc=*(const unsigned char**)((const unsigned char*)meta+8);
  if(kind!=0x200||!desc||((uintptr_t)desc&3)||(uintptr_t)desc<0x100000000ULL||
     !inSeg((uintptr_t)desc,"__TEXT")||!inSeg((uintptr_t)desc+27,"__TEXT")){
-  blog([NSString stringWithFormat:@"queue-meta %s fail kind=0x%lx desc=%p",expectName,(unsigned long)kind,desc]); return NO; }
+  blogGuard("A2-desc-seg",[NSString stringWithFormat:@"queue-meta %s fail kind=0x%lx desc=%p",expectName,(unsigned long)kind,desc]); return NO; }
  int32_t nameRel=*(const int32_t*)(desc+8);
  const char *name=(const char*)(desc+8+nameRel);
  uint32_t numFields=*(const uint32_t*)(desc+20);
  uint32_t fovOff=*(const uint32_t*)(desc+24);
  if(!qNameEqualsSeg(name,expectName)||numFields!=expectCount||fovOff<1||fovOff>16){
-  blog([NSString stringWithFormat:@"queue-meta %s fail name-seg-or-mismatch numFields=%u expectFields=%u fovOff=%u fields=[%@]",expectName,numFields,expectCount,fovOff,qActualFieldNames(desc,numFields)]); return NO; }
+  blogGuard("A2-name-seg",[NSString stringWithFormat:@"queue-meta %s fail name-seg-or-mismatch numFields=%u expectFields=%u fovOff=%u fields=[%@]",expectName,numFields,expectCount,fovOff,qActualFieldNames(desc,numFields)]); return NO; }
  int32_t fieldsRel=*(const int32_t*)(desc+16);
  const unsigned char *fd=desc+16+fieldsRel;
  if(!inSeg((uintptr_t)fd,"__TEXT")||!inSeg((uintptr_t)fd+15,"__TEXT")){
-  blog([NSString stringWithFormat:@"queue-meta %s fail fd=%p seg",expectName,fd]); return NO; }
+  blogGuard("A2-fd-seg",[NSString stringWithFormat:@"queue-meta %s fail fd=%p seg",expectName,fd]); return NO; }
  uint16_t fdKind=*(const uint16_t*)(fd+8);
  uint16_t recSize=*(const uint16_t*)(fd+10);
  uint32_t fdNum=*(const uint32_t*)(fd+12);
@@ -1107,7 +1124,7 @@ static BOOL qValidateMeta(uintptr_t accessor,const char *expectName,const char *
   const char *fn=(const char*)(rec+8+fnRel);
   if(!inSeg((uintptr_t)rec,"__TEXT")||!inSeg((uintptr_t)rec+11,"__TEXT")||
      !qNameEqualsSeg(fn,expectFields[i])){
-   blog([NSString stringWithFormat:@"queue-meta %s fail field[%u] seg-or-mismatch expect=%s",expectName,i,expectFields[i]]); return NO; }
+   blogGuard("A2-field-seg",[NSString stringWithFormat:@"queue-meta %s fail field[%u] seg-or-mismatch expect=%s",expectName,i,expectFields[i]]); return NO; }
  }
  const void *vwt=*(const void**)((const unsigned char*)meta-8);
  if(!vwt||((uintptr_t)vwt&7)){ blog([NSString stringWithFormat:@"queue-meta %s fail vwt=%p",expectName,vwt]); return NO; }
@@ -1164,7 +1181,7 @@ static NSDictionary *qTrackAt(uintptr_t getter,void *svc,NSString *src,long long
  if(qTrackOff[4]+qAlbumSize>qTrackSize||qAlbumOff[1]+16>qAlbumSize||
     qAlbumOff[2]+16>qAlbumSize||qTrackOff[1]+16>qTrackSize||
     qTrackOff[5]+8>qTrackSize){
-  blog([NSString stringWithFormat:@"queue-read src=%@ album-fit fail trackSize=%llu albumSize=%llu",src,qTrackSize,qAlbumSize]);
+  blogGuard("A4-album-fit",[NSString stringWithFormat:@"queue-read src=%@ album-fit fail trackSize=%llu albumSize=%llu",src,qTrackSize,qAlbumSize]);
   qReleaseWord(buf); return nil; }
  const unsigned char *elem=(const unsigned char*)(buf+32+index*(long long)qTrackStride);
  int64_t tid=*(const int64_t*)(elem+qTrackOff[0]);
@@ -1480,7 +1497,7 @@ static void lRefresh(NSString *reason,int attempt){
    void *destroyFn=(vwt&&qPtrLike((uintptr_t)vwt))?*(void**)((const unsigned char*)vwt+8):NULL;
    blog([NSString stringWithFormat:@"lyric-schedule destroy meta=%p vwt=%p fn=%p linesBuf=%p",meta,vwt,destroyFn,(void*)linesBuf]);
    if(destroyFn&&qPtrLike((uintptr_t)destroyFn)&&inSeg((uintptr_t)destroyFn,"__TEXT")) ((void(*)(void*,void*))destroyFn)(buf,meta);
-   else blog(@"lyric-schedule destroy SKIPPED bad-pointer (leak one copy, no crash)");
+   else blogGuard("A3-destroy-seg",@"lyric-schedule destroy SKIPPED bad-pointer (leak one copy, no crash)");
   }
   free(buf);
   if(![forTitle isEqualToString:trueTitle?:@""]){ blog([NSString stringWithFormat:@"lyric-schedule stale for=%@ cur=%@",forTitle,trueTitle]); return; }
