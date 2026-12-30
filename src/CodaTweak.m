@@ -957,6 +957,7 @@ static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
 // bar follows that text (ON = pre-toggle behaviour) or only ever
 // shows the song's own title/artist/album (OFF).
 static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabled";
+static NSString * const kMinimalCircularCoverDefaultsKey = @"CodaTweakMinimalCircularCover";
 // Test (autoplay mode): 自动播放 selection, default 关闭.
 // 0=关闭, 1=首次进入自动播放 (once per process launch),
 // 2=每次打开自动播放 (launch + every foreground return).
@@ -2569,6 +2570,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // remembers the last raw title/artist seen so a suppressed lyric
 // line is logged once per line, not once per refresh.
 @property (nonatomic, assign) BOOL barLyricsEnabled;
+@property (nonatomic, assign) BOOL minimalCircularCoverEnabled;
 @property (nonatomic, assign) BOOL barProgressEnabled;
 @property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1旭日 2星河
 @property (nonatomic, strong) CADisplayLink *barProgressLink;
@@ -5162,6 +5164,7 @@ static void CodaInstallEqualizerHooks(void) {
     [manager setStyle:author ? kStyleScrollCollapse : kStyleOriginal];
     [manager setAutoPlayMode:author ? 2 : 0];
     [manager setBarLyricsEnabled:NO];
+    if (!author) [manager setMinimalCircularCoverEnabled:NO];
     [manager setExploreTopSearchEnabled:author];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setObject:@[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0] forKey:kEQGainsDefaultsKey];
@@ -5316,7 +5319,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // log switch, clear, copy to clipboard.
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
-    if (section == 0) return 1;
+    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 2 : 1;
     if (section == 1) return [[CodaTweakManager sharedManager] barProgressEnabled] ? 7 : 6; // + 底栏进度 (+简洁/星河)
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
@@ -5752,6 +5755,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [sw addTarget:self action:@selector(barLyricsSwitchChanged:)
      forControlEvents:UIControlEventValueChanged];
         sw.on = [[CodaTweakManager sharedManager] barLyricsEnabled];
+        return cell;
+    }
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaCircularCoverCell"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                  reuseIdentifier:@"CodaCircularCoverCell"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = @"圆形封面";
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        UISwitch *sw = (UISwitch *)cell.accessoryView;
+        if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+            sw = [[UISwitch alloc] init];
+            cell.accessoryView = sw;
+        }
+        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
+        [sw addTarget:self action:@selector(minimalCircularCoverSwitchChanged:)
+     forControlEvents:UIControlEventValueChanged];
+        sw.on = [[CodaTweakManager sharedManager] minimalCircularCoverEnabled];
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
@@ -6242,6 +6263,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)exploreTopSearchSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setExploreTopSearchEnabled:sender.isOn];
 }
+- (void)minimalCircularCoverSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setMinimalCircularCoverEnabled:sender.isOn];
+}
 
 #pragma mark - Style change
 
@@ -6267,6 +6291,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *action) {
             [[CodaTweakManager sharedManager] setStyle:(minimal ? kStyleLongPlayer : kStyleSafari)];
+            [weakSelf.tableView reloadData];
+            [weakSelf.tableView layoutIfNeeded];
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                                   style:UIAlertActionStyleCancel
@@ -6277,6 +6303,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self presentViewController:alert animated:YES completion:nil];
     } else {
         [manager setStyle:selected];
+        [self.tableView reloadData];
+        [self.tableView layoutIfNeeded];
     }
 }
 
@@ -6300,6 +6328,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // v1.33 test (lyrics toggle): default OFF.
         id lyricsEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarLyricsEnabledDefaultsKey];
         manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
+        id circCover = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalCircularCoverDefaultsKey];
+        manager.minimalCircularCoverEnabled = circCover ? [circCover boolValue] : NO;
         // v2.9 test2: 底栏进度 default OFF, style default 简洁.
         // Migrate test1 choice: old 0 (简洁 effect) -> 旭日 (1),
         // old 1 (星河) -> 星河 (2); never chosen -> 简洁 (0).
@@ -6889,6 +6919,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG lyrics-toggle %@", enabled ? @"on" : @"off"];
     [self refreshNowPlaying];
     [self refreshDrawnNowPlaying];
+}
+- (void)setMinimalCircularCoverEnabled:(BOOL)enabled {
+    _minimalCircularCoverEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kMinimalCircularCoverDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG minimal circular-cover %@", enabled ? @"on" : @"off"];
+    [self applyBarRowStyleLayout];
 }
 
 
@@ -10449,7 +10486,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat cover = minimal ? 44.0 : kCoverSize;
     self.miniCoverWidthConstraint.constant = cover;
     self.miniCoverHeightConstraint.constant = cover;
-    self.coverView.layer.cornerRadius = minimal ? 12.0 : 10.0;
+    self.coverView.layer.cornerRadius = minimal ? (self.minimalCircularCoverEnabled ? cover / 2.0 : 12.0) : 10.0;
     self.miniTitleHeightConstraint.constant = minimal ? 22.0 : 19.0;
     self.miniSubtitleHeightConstraint.constant = minimal ? 17.0 : 14.0;
     self.titleMarquee.font = [UIFont systemFontOfSize:(minimal ? 17.0 : 15.0) weight:UIFontWeightSemibold];
