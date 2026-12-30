@@ -10644,16 +10644,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // (Safari sizes restored exactly when leaving minimal).
     // v3.0 test6 circular cover: concentric with the bar's
     // rounded left end. Centre sits h/2 from the left edge,
-    // vertically centred. v3.0 test7: regular diameter 44
-    // (same as square cover, 8pt inset; leading constant
-    // 30 - 22 - 8 = 0); small unchanged diameter = h - 10
+    // vertically centred. v3.0 test7: regular diameter 46
+    // (slightly smaller, 7pt inset, same centre; leading
+    // constant 30 - 23 - 8 = -1); small unchanged diameter = h - 10
     // (49 -> 39, 5pt inset, leading -3). Content view starts
     // 8pt inside the capsule. Text follows cover.trailing
     // + 8. Square cover unchanged.
     BOOL circular = minimal && self.minimalCircularCoverEnabled;
-    CGFloat cover = circular ? (big ? 44.0 : (h - 10.0))
+    CGFloat cover = circular ? (big ? 46.0 : (h - 10.0))
                              : (big ? 44.0 : kCoverSize);
-    self.miniCoverLeadingConstraint.constant = circular ? (big ? 0.0 : -3.0) : 4.0;
+    self.miniCoverLeadingConstraint.constant = circular ? (big ? -1.0 : -3.0) : 4.0;
     self.miniCoverWidthConstraint.constant = cover;
     self.miniCoverHeightConstraint.constant = cover;
     self.coverView.layer.cornerRadius = circular ? cover / 2.0 : (big ? 12.0 : 10.0);
