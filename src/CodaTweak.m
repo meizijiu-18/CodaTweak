@@ -7302,9 +7302,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             (long)retry];
         starLogged = YES;
     }
-    if (panelOpen) {
-        [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=1 retries=%ld activates=%ld panelSource=%@",
-            (int)(star != nil || starFound), (int)(!activated), (int)activated, (long)retry, (long)activates, panelSource];
+    // v3.0 test20 stale already-open guard (second test19
+    // log, gen11/gen13): after the panel opened and the
+    // player closed, the next tap at retry=0, before
+    // presentation, read stale accessibility state of the
+    // reused player view (star y=116 selected=1), logged
+    // panelAlreadyOpen=1 and skipped activation, but
+    // visually no panel. Do not trust an already-open
+    // verdict (element or selected) until presentation has
+    // settled -- same gate as first activation -- then
+    // this tick's fresh scan decides: still open = skip,
+    // gone = activate below. Early star line above keeps
+    // the stale selected=1/retry=0 visible in the log.
+    BOOL presentedUp = window.rootViewController.presentedViewController != nil ||
+        self.tabBarController.presentedViewController != nil;
+    BOOL verdictReady = elapsed >= 0.15 && retry >= 1 &&
+        (presentedUp || retry >= 7);
+    if (panelOpen && verdictReady) {
+        [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=1 retries=%ld activates=%ld panelSource=%@ elapsed=%.2f",
+            (int)(star != nil || starFound), (int)(!activated), (int)activated, (long)retry, (long)activates, panelSource, elapsed];
         return;
     }
     // v3.0 test18 safety cap: accessibilityActivate returning
@@ -7329,8 +7345,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // Schedule: attempt1 >=0.15s, attempt2 (fallback)
     // >=0.30s and >=0.15s after attempt1, attempt3 >=0.30s
     // after attempt2; max 3 activates as before.
-    BOOL presentedUp = window.rootViewController.presentedViewController != nil ||
-        self.tabBarController.presentedViewController != nil;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     BOOL activateReady = NO;
     if (activates == 0) {
@@ -7377,8 +7391,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         });
         return;
     }
-    [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=0 retries=%ld activates=%ld panelSource=%@",
-        (int)(star != nil || starFound), (int)panelAlreadyOpen, (int)activated, (long)retry, (long)activates, panelSource];
+    [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=0 retries=%ld activates=%ld panelSource=%@ elapsed=%.2f",
+        (int)(star != nil || starFound), (int)panelAlreadyOpen, (int)activated, (long)retry, (long)activates, panelSource, elapsed];
     // v3.0 test18: labels on ANY panelShown=0 (was star-not-
     // found only), so activated-but-no-panel is classifiable.
     [self diagLog:@"FG fav labels %@",
