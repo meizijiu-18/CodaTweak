@@ -965,9 +965,12 @@ static NSString * const kAutoPlayModeDefaultsKey = @"CodaTweakAutoPlayMode";
 static NSString * const kAutoPlayOnLaunchDefaultsKey = @"CodaTweakAutoPlayOnLaunchEnabled";
 // v1.35 test: 探索页已在顶部时点底部探索弹出搜索输入, default OFF.
 static NSString * const kExploreTopSearchDefaultsKey = @"CodaTweakExploreTopSearchEnabled";
-// v2.9 test1: 底栏进度 (default OFF; style 0=简洁 1=星河).
+// v2.9 test2: 底栏进度 (default OFF; style 0=简洁 1=旭日 2=星河).
+// test1 saved 0=简洁(now 旭日) 1=星河 under the old key; migrated
+// once into the v2 key so the effect they picked does not change.
 static NSString * const kBarProgressEnabledDefaultsKey = @"CodaTweakBarProgressEnabled";
 static NSString * const kBarProgressStyleDefaultsKey = @"CodaTweakBarProgressStyle";
+static NSString * const kBarProgressStyleV2DefaultsKey = @"CodaTweakBarProgressStyleV2";
 // v2.6 test: 自定义背景 (whole-app page base image, one image
 // shared by light/dark). Default OFF, opacity 100%, blur 0.
 static NSString * const kCustomBgEnabledDefaultsKey = @"CodaTweakCustomBgEnabled";
@@ -2031,9 +2034,12 @@ static NSString *CodaShortClassName(Class cls) {
 /// full-screen host and for the bar row, so the glass elements do not
 /// swallow taps on the content behind them.
 
-/// v2.9 test1: 底栏进度 fill, drawn under capsule content.
-/// fraction 0..1; style 0=简洁 translucent gradient + soft head,
-/// 1=星河 star specks + glowing comet head with tail.
+/// v2.9 test2: 底栏进度 fill, drawn under capsule content.
+/// fraction 0..1; style 0=简洁 flat translucent fill, played part
+/// only darker (light capsule) / lighter (dark capsule), soft
+/// straight leading edge, no head/dot/stars/colour gradient;
+/// 1=旭日 (test1 简洁 renamed, unchanged) translucent gradient +
+/// glowing orange head; 2=星河 star specks + comet head.
 @interface CodaBarProgressView : UIView
 @property (nonatomic, assign) CGFloat fraction;
 @property (nonatomic, assign) NSInteger progressStyle;
@@ -2062,13 +2068,35 @@ static NSString *CodaShortClassName(Class cls) {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGFloat w = CGRectGetWidth(rect), h = CGRectGetHeight(rect);
     CGFloat headX = w * self.fraction;
-    BOOL galaxy = (self.progressStyle == 1);
+    BOOL galaxy = (self.progressStyle == 2);
     // Clip to capsule shape.
     CGPathRef clip = CGPathCreateWithRoundedRect(rect, h / 2.0, h / 2.0, NULL);
     CGContextAddPath(ctx, clip);
     CGContextClip(ctx);
     CGPathRelease(clip);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (self.progressStyle == 0) {
+        // 简洁: flat fill, only a light/dark step vs the unplayed
+        // part, soft straight edge over the last few points.
+        UIColor *flat = self.darkAppearance ? [UIColor colorWithWhite:1.0 alpha:0.16]
+                                            : [UIColor colorWithWhite:0.0 alpha:0.14];
+        CGFloat soft = MIN(6.0, headX);
+        [flat setFill];
+        CGContextFillRect(ctx, CGRectMake(0, 0, headX - soft, h));
+        if (soft > 0) {
+            UIColor *fade = self.darkAppearance ? [UIColor colorWithWhite:1.0 alpha:0]
+                                                : [UIColor colorWithWhite:0.0 alpha:0];
+            NSArray *fc = @[(id)flat.CGColor, (id)fade.CGColor];
+            CGGradientRef fg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)fc, NULL);
+            CGContextSaveGState(ctx);
+            CGContextClipToRect(ctx, CGRectMake(headX - soft, 0, soft, h));
+            CGContextDrawLinearGradient(ctx, fg, CGPointMake(headX - soft, 0), CGPointMake(headX, 0), 0);
+            CGContextRestoreGState(ctx);
+            CGGradientRelease(fg);
+        }
+        CGColorSpaceRelease(cs);
+        return;
+    }
     // Fill gradient: translucent, stronger near the head.
     UIColor *c0, *c1;
     if (galaxy) {
@@ -2508,7 +2536,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // line is logged once per line, not once per refresh.
 @property (nonatomic, assign) BOOL barLyricsEnabled;
 @property (nonatomic, assign) BOOL barProgressEnabled;
-@property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1星河
+@property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1旭日 2星河
 @property (nonatomic, strong) CADisplayLink *barProgressLink;
 @property (nonatomic, assign) double barProgressAnchorElapsed;
 @property (nonatomic, assign) double barProgressAnchorRate;
@@ -4979,7 +5007,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版1";
+    self.title = @"CodaTweak v2.9 测试版2";
     return self;
 }
 
@@ -5402,7 +5430,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = nil;
             UISegmentedControl *seg = (UISegmentedControl *)[cell.contentView viewWithTag:9101];
             if (!seg) {
-                seg = [[UISegmentedControl alloc] initWithItems:@[@"简洁", @"星河"]];
+                seg = [[UISegmentedControl alloc] initWithItems:@[@"简洁", @"旭日", @"星河"]];
                 seg.tag = 9101;
                 seg.translatesAutoresizingMaskIntoConstraints = NO;
                 [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor]}
@@ -6055,10 +6083,23 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // v1.33 test (lyrics toggle): default OFF.
         id lyricsEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarLyricsEnabledDefaultsKey];
         manager.barLyricsEnabled = lyricsEnabled ? [lyricsEnabled boolValue] : NO;
-        // v2.9 test1: 底栏进度 default OFF, style default 简洁.
+        // v2.9 test2: 底栏进度 default OFF, style default 简洁.
+        // Migrate test1 choice: old 0 (简洁 effect) -> 旭日 (1),
+        // old 1 (星河) -> 星河 (2); never chosen -> 简洁 (0).
         id bpEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressEnabledDefaultsKey];
         manager.barProgressEnabled = bpEnabled ? [bpEnabled boolValue] : NO;
-        manager.barProgressStyle = MIN(MAX([[NSUserDefaults standardUserDefaults] integerForKey:kBarProgressStyleDefaultsKey], 0), 1);
+        id bpStyleV2 = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressStyleV2DefaultsKey];
+        if (bpStyleV2) {
+            manager.barProgressStyle = MIN(MAX([bpStyleV2 integerValue], 0), 2);
+        } else {
+            id bpStyleOld = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressStyleDefaultsKey];
+            manager.barProgressStyle = bpStyleOld ? ([bpStyleOld integerValue] == 1 ? 2 : 1) : 0;
+            if (bpStyleOld) {
+                [[NSUserDefaults standardUserDefaults] setInteger:manager.barProgressStyle
+                                                           forKey:kBarProgressStyleV2DefaultsKey];
+                [[NSUserDefaults standardUserDefaults] synchronize];
+            }
+        }
         // Test (autoplay mode): default 关闭; old bool ON -> 首次进入.
         id autoPlayMode = [[NSUserDefaults standardUserDefaults] objectForKey:kAutoPlayModeDefaultsKey];
         if (autoPlayMode) {
@@ -6635,14 +6676,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBarProgressEnabledDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self diagLog:@"FG bar-progress %@ style=%@", enabled ? @"on" : @"off",
-        self.barProgressStyle == 1 ? @"星河" : @"简洁"];
+        self.barProgressStyle == 2 ? @"星河" : (self.barProgressStyle == 1 ? @"旭日" : @"简洁")];
     [self barProgressRefresh];
 }
 - (void)setBarProgressStyle:(NSInteger)style {
-    _barProgressStyle = MIN(MAX(style, 0), 1);
-    [[NSUserDefaults standardUserDefaults] setInteger:_barProgressStyle forKey:kBarProgressStyleDefaultsKey];
+    _barProgressStyle = MIN(MAX(style, 0), 2);
+    [[NSUserDefaults standardUserDefaults] setInteger:_barProgressStyle forKey:kBarProgressStyleV2DefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    [self diagLog:@"FG bar-progress style=%@", _barProgressStyle == 1 ? @"星河" : @"简洁"];
+    [self diagLog:@"FG bar-progress style=%@", _barProgressStyle == 2 ? @"星河" : (_barProgressStyle == 1 ? @"旭日" : @"简洁")];
     [self barProgressRefresh];
 }
 - (NSArray<UIView *> *)barProgressCapsules {
@@ -6762,7 +6803,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         pv.layer.cornerRadius = CGRectGetHeight(capsule.bounds) / 2.0;
         if (self.barProgressDuration <= 0 && !self.barProgressScrubbing) pv.fraction = 0;
         else pv.fraction = fraction;
-        if (self.barProgressStyle == 1) [pv setNeedsDisplay]; // star twinkle
+        if (self.barProgressStyle == 2) [pv setNeedsDisplay]; // star twinkle
         [pv.superview sendSubviewToBack:pv];
     }
 }
