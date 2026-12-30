@@ -2588,8 +2588,6 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
 @property (nonatomic, assign) BOOL minimalShrunk;
 @property (nonatomic, strong) CADisplayLink *minimalShrinkLink;
-@property (nonatomic, strong) CADisplayLink *minimalMorphLink;
-@property (nonatomic, assign) NSTimeInterval minimalMorphDeadline;
 @property (nonatomic, assign) CFAbsoluteTime lastInstallApplyTime;
 @property (nonatomic, weak) UITabBarController *lastInstallTabs;
 @property (nonatomic, weak) UIScrollView *minimalShrinkScrollView;
@@ -5105,7 +5103,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版9";
+    self.title = @"CodaTweak v3.0 测试版10";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7077,6 +7075,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // on a softer spring so it flows instead of snapping;
     // corner radii get explicit CA animations matching the
     // spring duration (UIView blocks do not animate them).
+    CGFloat capsuleRadiusFrom = self.middleCapsule.layer.presentationLayer ?
+        ((CALayer *)self.middleCapsule.layer.presentationLayer).cornerRadius :
+        self.middleCapsule.layer.cornerRadius;
+    CGFloat coverRadiusFrom = self.coverView.layer.presentationLayer ?
+        ((CALayer *)self.coverView.layer.presentationLayer).cornerRadius :
+        self.coverView.layer.cornerRadius;
     [UIView animateWithDuration:0.48 delay:0
         usingSpringWithDamping:0.82 initialSpringVelocity:0.15
         options:UIViewAnimationOptionAllowUserInteraction |
@@ -7084,39 +7088,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 UIViewAnimationOptionCurveEaseInOut
         animations:^{ [self applyBarRowStyleLayout]; }
         completion:nil];
-    // v3.0 test9: keep both ends semicircular through the
-    // morph. A separate cornerRadius animation never matches
-    // the height spring exactly, so the ends stretched. Track
-    // the presentation height every frame instead:
-    // cornerRadius = presentation height / 2, always.
-    self.minimalMorphDeadline = CACurrentMediaTime() + 0.7;
-    if (!self.minimalMorphLink) {
-        self.minimalMorphLink = [CADisplayLink displayLinkWithTarget:self
-            selector:@selector(minimalMorphTick:)];
-        [self.minimalMorphLink addToRunLoop:[NSRunLoop mainRunLoop]
-                                    forMode:NSRunLoopCommonModes];
+    for (NSArray *pair in @[@[self.middleCapsule.layer, @(capsuleRadiusFrom)],
+                            @[self.coverView.layer, @(coverRadiusFrom)]]) {
+        CALayer *layer = pair[0];
+        CABasicAnimation *radiusAnim =
+            [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+        radiusAnim.fromValue = pair[1];
+        radiusAnim.toValue = @(layer.cornerRadius);
+        radiusAnim.duration = 0.48;
+        radiusAnim.timingFunction =
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [layer addAnimation:radiusAnim forKey:@"minimalRadiusMorph"];
     }
 }
 
 
 
-/// v3.0 test9: per-frame corner tracking during minimal
-/// size morph so capsule ends stay semicircular and the
-/// cover corner follows its presentation size.
-- (void)minimalMorphTick:(CADisplayLink *)link {
-    CALayer *cap = self.middleCapsule.layer.presentationLayer ?: self.middleCapsule.layer;
-    self.middleCapsule.layer.cornerRadius = cap.bounds.size.height / 2.0;
-    CALayer *cov = self.coverView.layer.presentationLayer ?: self.coverView.layer;
-    BOOL circular = [self isLongPlayerStyle] && self.minimalCircularCoverEnabled;
-    self.coverView.layer.cornerRadius = circular ? cov.bounds.size.width / 2.0
-        : cov.bounds.size.width * (12.0 / 44.0);
-    if (CACurrentMediaTime() > self.minimalMorphDeadline) {
-        [link invalidate];
-        if (self.minimalMorphLink == link) self.minimalMorphLink = nil;
-        // settle exact final radii
-        [self applyBarRowStyleLayout];
-    }
-}
 
 #pragma mark - v2.9 test1 底栏进度
 
