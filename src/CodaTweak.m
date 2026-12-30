@@ -1236,29 +1236,6 @@ static UIVisualEffect *CodaFreshGlassEffect(void) {
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
 }
 
-/// A FRESH glass effect for the selected-tab highlight, tinted
-/// for the current appearance. This must never reuse
-/// CodaGlassEffect's cached instance: tinting that shared
-/// effect would tint every capsule/player/tab glass in the
-/// bar. Runtime lookup for the same older-SDK reason as above;
-/// falls back to a thin system material blur where UIGlassEffect
-/// is unavailable.
-static UIVisualEffect *CodaTintedGlassEffect(UIColor *tint) {
-    Class glassClass = NSClassFromString(@"UIGlassEffect");
-    if (glassClass) {
-        UIVisualEffect *effect = [[glassClass alloc] init];
-        if ([effect isKindOfClass:[UIVisualEffect class]]) {
-            SEL tintSel = NSSelectorFromString(@"setTintColor:");
-            if (tint && [effect respondsToSelector:tintSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(effect, tintSel, tint);
-            }
-            return effect;
-        }
-    }
-    return [UIBlurEffect effectWithStyle:
-        UIBlurEffectStyleSystemThinMaterial];
-}
-
 /// v1.31 liquidglass6: selected-tab highlight states.
 /// Rest 微毛玻璃 = real ultra-thin blur material + whisper
 /// of white fill. Drag/press-hold 透亮液态玻璃 = CLEAR
@@ -1400,10 +1377,15 @@ static const void *CodaMachOFileOffsetToPointer(const struct mach_header_64 *hea
                                                 uint32_t fileoff,
                                                 uintptr_t slide) {
     uintptr_t cursor = (uintptr_t)(header + 1);
+    uintptr_t cmdsEnd = cursor + header->sizeofcmds;
     for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (cursor + sizeof(struct load_command) > cmdsEnd) return NULL;
         struct load_command *lc = (struct load_command *)cursor;
+        if (lc->cmdsize < sizeof(struct load_command) ||
+            cursor + lc->cmdsize > cmdsEnd) return NULL;
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (lc->cmdsize < sizeof(struct segment_command_64)) return NULL;
             if (fileoff >= seg->fileoff && fileoff < seg->fileoff + seg->filesize) {
                 return (const void *)(seg->vmaddr + (fileoff - seg->fileoff) + slide);
             }
@@ -1469,10 +1451,17 @@ static BOOL CodaMainBinarySymtab(const struct nlist_64 **outSymbols,
     if (!header || header->magic != MH_MAGIC_64) return NO;
     uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
     uintptr_t cursor = (uintptr_t)(header + 1);
+    uintptr_t cmdsEnd = cursor + header->sizeofcmds;
     struct symtab_command *symtab = NULL;
     for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (cursor + sizeof(struct load_command) > cmdsEnd) break;
         struct load_command *lc = (struct load_command *)cursor;
-        if (lc->cmd == LC_SYMTAB) { symtab = (struct symtab_command *)lc; break; }
+        if (lc->cmdsize < sizeof(struct load_command) ||
+            cursor + lc->cmdsize > cmdsEnd) break;
+        if (lc->cmd == LC_SYMTAB &&
+            lc->cmdsize >= sizeof(struct symtab_command)) {
+            symtab = (struct symtab_command *)lc; break;
+        }
         cursor += lc->cmdsize;
     }
     if (!symtab || symtab->nsyms == 0) return NO;
@@ -1496,10 +1485,15 @@ static BOOL CodaMainImageSegmentRange(const char *segName,
     if (!header || header->magic != MH_MAGIC_64) return NO;
     uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
     uintptr_t cursor = (uintptr_t)(header + 1);
+    uintptr_t cmdsEnd = cursor + header->sizeofcmds;
     for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (cursor + sizeof(struct load_command) > cmdsEnd) return NO;
         struct load_command *lc = (struct load_command *)cursor;
+        if (lc->cmdsize < sizeof(struct load_command) ||
+            cursor + lc->cmdsize > cmdsEnd) return NO;
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (lc->cmdsize < sizeof(struct segment_command_64)) return NO;
             if (strncmp(seg->segname, segName, sizeof(seg->segname)) == 0) {
                 *outStart = (uintptr_t)seg->vmaddr + slide;
                 *outEnd = (uintptr_t)(seg->vmaddr + seg->vmsize) + slide;
@@ -1533,6 +1527,14 @@ static BOOL CodaAddressIsInDataSegment(uintptr_t addr) {
     return NO;
 }
 
+/// test21 A5: symbol name must NUL-terminate inside the string
+/// table before any strcmp/strstr/strlen reads past its end.
+static BOOL CodaSymNameTerminated(const char *strings, uint32_t strx,
+                                  uint32_t strsize) {
+    if (!strings || strx == 0 || strx >= strsize) return NO;
+    return memchr(strings + strx, '\0', strsize - strx) != NULL;
+}
+
 static BOOL CodaStringEndsWith(const char *str, const char *suffix) {
     size_t strLen = strlen(str);
     size_t suffixLen = strlen(suffix);
@@ -1554,7 +1556,7 @@ static uintptr_t CodaLookupSymbolInMainBinary(const char *name) {
     size_t nameLen = strlen(name);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue; // undefined / absolute
         const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, name, nameLen) == 0 && symName[nameLen] == '\0') {
@@ -1577,7 +1579,7 @@ static uintptr_t CodaLookupAdvanceToNextInMainBinary(void) {
     size_t prefixLen = strlen(kPlayerServiceNextPrefix);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
         const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, kPlayerServiceNextPrefix, prefixLen) != 0) continue;
@@ -1825,7 +1827,7 @@ static uintptr_t CodaResolveSeekAddress(void) {
     size_t prefixLen = strlen(prefix);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
         const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, prefix, prefixLen) != 0) continue;
@@ -1966,7 +1968,7 @@ static uintptr_t CodaResolveMiniPlayerSetClosureAddress(void) {
     size_t prefixLen = strlen(kMiniPlayerSetClosurePrefix);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
         const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, kMiniPlayerSetClosurePrefix, prefixLen) != 0) continue;
@@ -2057,6 +2059,7 @@ static NSString *CodaShortClassName(Class cls) {
 /// fine star specks + orange glowing comet head (simple smile),
 /// independent of 旭日, no pink base.
 static void CodaLaunchCrumb(NSString *step);
+static BOOL CodaLaunchCrumbActive(void);
 
 @interface CodaBarProgressView : UIView
 @property (nonatomic, assign) CGFloat fraction;
@@ -2547,7 +2550,6 @@ static void collectAccessibleElementsInView(UIView *view,
 @interface CodaTweakManager : NSObject <UIGestureRecognizerDelegate>
 
 @property (nonatomic, assign) BOOL enabled; // bundle ID matches (UI gate)
-@property (nonatomic, assign) BOOL directPlaybackAvailable; // runtime-resolved PlayerService addresses available
 @property (nonatomic, weak) UITabBarController *tabBarController;
 @property (nonatomic, strong) CodaPassthroughView *barHost; // full-screen host
 @property (nonatomic, strong) UIView *barRow;               // the 3-element row
@@ -2618,10 +2620,8 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1旭日 2星河 3自动
 @property (nonatomic, assign) UIUserInterfaceStyle barProgressAutoLastVerdict;
 @property (nonatomic, strong) CADisplayLink *barProgressLink;
-@property (nonatomic, assign) double barProgressAnchorElapsed;
 @property (nonatomic, assign) double barProgressAnchorRate;
 @property (nonatomic, assign) double barProgressDuration;
-@property (nonatomic, assign) CFAbsoluteTime barProgressAnchorTime;
 @property (nonatomic, assign) NSInteger barProgressTickCount;
 @property (nonatomic, assign) double barProgressDisplayElapsed;
 @property (nonatomic, assign) BOOL barProgressDisplayValid;
@@ -2726,7 +2726,6 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) CGFloat lastScrollDumpOffY;
 @property (nonatomic, assign) BOOL scrollDumpOffYKnown;
 @property (nonatomic, assign) NSInteger lastScrollDumpSel;
-@property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
@@ -3063,11 +3062,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, weak) UIButton *drawnPrevButton;
 @property (nonatomic, weak) UIButton *drawnExpandedPlayButton;
 @property (nonatomic, weak) UIButton *drawnNextButton;
-@property (nonatomic, weak) NSLayoutConstraint *drawnPrevWidthConstraint;
-@property (nonatomic, strong) NSLayoutConstraint *drawnTextsTrailingConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *drawnExpandedPlayTrailingConstraint;
-@property (nonatomic, weak) NSLayoutConstraint *drawnNextWidthConstraint;
-@property (nonatomic, weak) NSLayoutConstraint *drawnNextTrailingConstraint;
 @property (nonatomic, strong) UIVisualEffectView *drawnTabGlass;
 @property (nonatomic, weak) UIVisualEffectView *drawnTabHighlight;
 @property (nonatomic, assign) BOOL drawnTabDragging;
@@ -3281,7 +3276,6 @@ static void collectAccessibleElementsInView(UIView *view,
 - (BOOL)isTabBarContainerChromeView:(UIView *)view;
 - (void)ensureCapsuleWindowRecognizers;
 - (void)handleCapsuleWindowTap:(UITapGestureRecognizer *)tap;
-- (BOOL)isNowPlayingOpen;
 // v1.27 crash fix #2: breadcrumbs — one ring-log line that bypasses
 // the log switch (so a previous run's last action survives even
 // when the switch was off), and the two NSUserDefaults writers.
@@ -3545,6 +3539,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
     cell.accessoryView=nil;
     NSInteger optRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row;
+    if (optRow<0) optRow=0; if (optRow>2) optRow=2;
     cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)optRow];
     cell.detailTextLabel.text=(optRow==2)?@"小组件帧率限制，可能看起来有掉帧感":nil;
     cell.detailTextLabel.font=[UIFont systemFontOfSize:13];
@@ -3558,6 +3553,7 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     [t deselectRowAtIndexPath:ip animated:YES];
     if (ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row==1) return;
     NSInteger optRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row;
+    if (optRow<0) optRow=0; if (optRow>2) optRow=2;
     if (ip.section==0) CodaWidgetMaterializeMediumSpinMode(); // 改小号前先冻结中号旧值,兜底
     NSUserDefaults *d=CodaWidgetDefaults();
     [d setInteger:(NSInteger[]){0,2,1}[optRow] forKey:(ip.section==0?@"widgetSpinMode":ip.section==1?@"widgetMediumSpinMode":@"widgetLargeSpinMode")];
@@ -3647,6 +3643,12 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     cell.textLabel.numberOfLines=0;
     cell.textLabel.font=[UIFont systemFontOfSize:15];
     if(!groups.count){
+        cell.textLabel.text=@"没有授权的共享组";
+        cell.selectionStyle=UITableViewCellSelectionStyleNone;
+        cell.accessoryType=UITableViewCellAccessoryNone;
+        return cell;
+    }
+    if (ip.row<0 || ip.row>=(NSInteger)groups.count) {
         cell.textLabel.text=@"没有授权的共享组";
         cell.selectionStyle=UITableViewCellSelectionStyleNone;
         cell.accessoryType=UITableViewCellAccessoryNone;
@@ -5147,7 +5149,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版20";
+    self.title = @"CodaTweak v3.0 测试版21";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -6520,7 +6522,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         manager = [[CodaTweakManager alloc] init];
-        manager.currentStyle = kStyleSafari;
         manager.diagLogLines = [NSMutableArray array];
         // v1.26 (release): log switch, OFF unless the user turned
         // it on (persisted separately from the style). A stored
@@ -6714,7 +6715,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     self.lastInstallTabs = tabs;
     self.lastInstallApplyTime = nowInstall;
-    CodaLaunchCrumb([NSString stringWithFormat:@"install tabs style=%@", [self readStyle]]);
+    if (CodaLaunchCrumbActive()) CodaLaunchCrumb([NSString stringWithFormat:@"install tabs style=%@", [self readStyle]]);
     self.tabBarController = tabs;
 
     // v23/v24: attach the two-finger long-press entry (one
@@ -6764,7 +6765,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.enabled || !self.tabBarController) return;
 
     NSString *style = [self readStyle];
-    self.currentStyle = style;
 
     // v10: PORTRAIT ONLY (the fork's "竖屏时这样改，横屏不变").
     // In landscape the plugin must not touch anything: no capsules,
@@ -6930,11 +6930,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                     usingBlock:^(NSNotification *note) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.enabled) return;
-            [strongSelf diagLog:[NSString stringWithFormat:
-                @"FG breadcrumb app-state %@",
+            [strongSelf diagLog:@"FG breadcrumb app-state %@",
                 [note.name isEqualToString:
                     UIApplicationWillResignActiveNotification]
-                    ? @"resign-active" : @"background"]];
+                    ? @"resign-active" : @"background"];
             [strongSelf removeAllPluginHostsForLandscape:
                 [note.name isEqualToString:
                     UIApplicationWillResignActiveNotification]
@@ -7783,8 +7782,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             }
             self.barProgressLastRate = rate;
             self.barProgressLastNPElapsed = elapsed;
-            self.barProgressAnchorElapsed = elapsed;
-            self.barProgressAnchorTime = now;
             self.barProgressAnchorRate = rate;
             self.barProgressDuration = dur;
         } else {
@@ -7943,8 +7940,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         target, seek != 0, direct, valid, gPlayerSeekSymbol ?: @"-"];
     if (seek && valid) {
         CodaSwiftCallSeek(seek, svc, target);
-        self.barProgressAnchorElapsed = target;
-        self.barProgressAnchorTime = CFAbsoluteTimeGetCurrent();
         [self diagLog:@"FG bar-progress seek called target=%.1f", target];
     }
 }
@@ -8653,13 +8648,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             setTop = YES;
         }
     }
-    if (setRoot || setTop || [phase isEqualToString:@"will-appear"]) {
-        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@",
+    if (self.diagLogEnabled &&
+        (setRoot || setTop || [phase isEqualToString:@"will-appear"])) {
+        // test21 A12: dedupe identical log lines only; the
+        // functional opaque re-assert above is untouched.
+        NSString *action = setRoot && setTop ? @"set-root+top" :
+            setRoot ? @"set-root" : setTop ? @"set-top" : @"none";
+        NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%.2f|%.2f|%d|%@",
             phase ?: @"-", CodaShortClassName([vc class]),
             CodaShortClassName([top class]), rootAlpha, topAlpha,
-            (int)CodaCustomBgPresentedOpaque,
-            setRoot && setTop ? @"set-root+top" :
-            setRoot ? @"set-root" : setTop ? @"set-top" : @"none"];
+            (int)CodaCustomBgPresentedOpaque, action];
+        static NSString *lastPanelOpaqueSig = nil;
+        if (![action isEqualToString:@"none"] &&
+            ![sig isEqualToString:lastPanelOpaqueSig]) {
+            lastPanelOpaqueSig = [sig copy];
+            [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@",
+                phase ?: @"-", CodaShortClassName([vc class]),
+                CodaShortClassName([top class]), rootAlpha, topAlpha,
+                (int)CodaCustomBgPresentedOpaque, action];
+        }
     }
 }
 
@@ -9123,8 +9130,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [reason isEqualToString:@"transform"] ||
         [reason isEqualToString:@"opaque-heal"] ||
         [reason isEqualToString:@"switch-on"]) {
-        [self customBgDisplayCheckWithReason:
-            [@"pre-" stringByAppendingString:reason]];
+        if (self.diagLogEnabled)
+            [self customBgDisplayCheckWithReason:
+                [@"pre-" stringByAppendingString:reason]];
     }
     // Portrait only (user 2026-12-25): landscape is fully stock.
     if (![self isPortraitInterface]) {
@@ -9172,7 +9180,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         CFAbsoluteTimeGetCurrent() - CodaCustomBgPresentedOpaqueSince];
 }
 - (void)applyCustomBackgroundWithReason:(NSString *)reason {
-    CodaLaunchCrumb([NSString stringWithFormat:@"custom-bg apply begin reason=%@", reason ?: @"-"]);
+    if (CodaLaunchCrumbActive()) CodaLaunchCrumb([NSString stringWithFormat:@"custom-bg apply begin reason=%@", reason ?: @"-"]);
     [self customBgClearStalePresentedOpaqueWithReason:reason];
     self.customBgLastApplyTime = CFAbsoluteTimeGetCurrent();
     if (![self isPortraitInterface]) {
@@ -9467,8 +9475,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [reason isEqualToString:@"transform"] ||
         [reason isEqualToString:@"opaque-heal"] ||
         [reason isEqualToString:@"switch-on"]) {
-        [self customBgDisplayCheckWithReason:
-            [@"post-" stringByAppendingString:reason]];
+        if (self.diagLogEnabled)
+            [self customBgDisplayCheckWithReason:
+                [@"post-" stringByAppendingString:reason]];
     }
     if ([reason isEqualToString:@"panel-dismiss"] ||
         [reason isEqualToString:@"opaque-heal"]) {
@@ -10368,6 +10377,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)diagLogScrollHeartbeat {
+    if (!self.diagLogEnabled) return; // test21 A14: diagnostic only
     if (![NSThread isMainThread]) return;
     if (!self.enabled) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
@@ -11639,12 +11649,26 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (minimal) {
         CodaLaunchCrumb(@"minimal surfaces apply");
-        [self diagLog:@"FG long-player surfaces apply homeHidden=%d libraryHidden=%d capsuleHidden=%d capsuleAlpha=%.2f nativeHidden=%d nativeAlpha=%.2f",
-            (int)self.homeContainer.hidden,
-            (int)self.libraryContainer.hidden,
-            (int)self.middleCapsule.hidden, self.middleCapsule.alpha,
-            (int)CodaIsTabBarHidden(self.tabBarController),
-            self.tabBarController.tabBar.alpha];
+        // test21 A11: log only when the surface state changes
+        // (was 198 identical lines in one 1000-line log).
+        if (self.diagLogEnabled) {
+            NSString *sig = [NSString stringWithFormat:@"%d|%d|%d|%.2f|%d|%.2f",
+                (int)self.homeContainer.hidden,
+                (int)self.libraryContainer.hidden,
+                (int)self.middleCapsule.hidden, self.middleCapsule.alpha,
+                (int)CodaIsTabBarHidden(self.tabBarController),
+                self.tabBarController.tabBar.alpha];
+            static NSString *lastSurfacesSig = nil;
+            if (![sig isEqualToString:lastSurfacesSig]) {
+                lastSurfacesSig = [sig copy];
+                [self diagLog:@"FG long-player surfaces apply homeHidden=%d libraryHidden=%d capsuleHidden=%d capsuleAlpha=%.2f nativeHidden=%d nativeAlpha=%.2f",
+                    (int)self.homeContainer.hidden,
+                    (int)self.libraryContainer.hidden,
+                    (int)self.middleCapsule.hidden, self.middleCapsule.alpha,
+                    (int)CodaIsTabBarHidden(self.tabBarController),
+                    self.tabBarController.tabBar.alpha];
+            }
+        }
     }
 }
 - (void)showBarRow {
@@ -12005,9 +12029,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // Breadcrumb (2026-12-28 intermittent scene-update watchdog,
     // no plugin frames in ips): mark panel presentation begin/end
     // so a recurrence log shows whether it died mid-transition.
-    [self diagLog:[NSString stringWithFormat:
-        @"FG breadcrumb panel-present begin top=%@",
-        top ? NSStringFromClass([top class]) : @"nil"]];
+    [self diagLog:@"FG breadcrumb panel-present begin top=%@",
+        top ? NSStringFromClass([top class]) : @"nil"];
     if (top) {
         __weak typeof(self) weakSelf = self;
         [top presentViewController:nav animated:YES completion:^{
@@ -12362,7 +12385,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSMutableArray<NSString *> *presentShowOpen = [NSMutableArray array];
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
         const char *symName = strings + nl->n_un.n_strx;
         NSString *name = [NSString stringWithUTF8String:symName];
@@ -13100,15 +13123,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 #pragma mark - Passthrough tap (v1.27 fix #16)
-
-/// Is Now Playing open (a modal sheet presented from the tab bar
-/// controller)? Same test as the verify line. Used by the window
-/// recognizers' delegate (a covered capsule must never fire) and
-/// by the passthrough fallback verify.
-- (BOOL)isNowPlayingOpen {
-    UITabBarController *tabs = self.tabBarController;
-    return tabs && tabs.presentedViewController != nil;
-}
 
 /// CodaBarHostView.hitTest calls this for every touch that lands on
 /// the host. Return the native mini-player graphics view when the
@@ -13956,13 +13970,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (void)playPauseTapped:(id)sender {
     [self handlePlayPauseTapWithSource:@"safari-tap"];
-}
-
-/// Kept for existing callers: icon state now renders through
-/// applyPlayButtonState (spinner wins while loading).
-- (void)setPlayPauseButtonPlaying:(BOOL)playing {
-    self.playPauseShowsPlaying = playing;
-    [self applyPlayButtonState];
 }
 
 /// action: 0 = toggle play/pause, 1 = previous, 2 = next.
@@ -15825,16 +15832,23 @@ static void collectAccessibleElementsInView(UIView *view,
         customBgDepthOld = [self appearanceCurrentNavDepth];
         customBgDepthDeep = [self customBgNavDepthDeep];
         customBgGate = (tabs == nil || customBgDepthDeep == 1);
-        static CFAbsoluteTime lastGateLog = 0;
-        CFAbsoluteTime nowGate = CFAbsoluteTimeGetCurrent();
-        if (nowGate - lastGateLog > 2.0) {
-            lastGateLog = nowGate;
-            [self diagLog:@"FG custom-bg bar-gate fire=%d "
-                "depth=%ld deep=%ld sel=%ld win=%ld keep=%ld",
+        // test21 A13: log only when gate values change.
+        if (self.diagLogEnabled) {
+            static NSString *lastGateSig = nil;
+            NSString *gateSig = [NSString stringWithFormat:@"%d|%ld|%ld|%ld|%ld|%ld",
                 (int)customBgGate, (long)customBgDepthOld,
                 (long)customBgDepthDeep,
                 (long)(tabs ? tabs.selectedIndex : -1),
                 (long)winStyle, (long)current];
+            if (![gateSig isEqualToString:lastGateSig]) {
+                lastGateSig = [gateSig copy];
+                [self diagLog:@"FG custom-bg bar-gate fire=%d "
+                    "depth=%ld deep=%ld sel=%ld win=%ld keep=%ld",
+                    (int)customBgGate, (long)customBgDepthOld,
+                    (long)customBgDepthDeep,
+                    (long)(tabs ? tabs.selectedIndex : -1),
+                    (long)winStyle, (long)current];
+            }
         }
     }
     if (customBgGate) {
@@ -16191,13 +16205,24 @@ static void collectAccessibleElementsInView(UIView *view,
     } else if ([self isSafariFamilyStyle]) {
         [self safariUpdateAppearance];
     }
-    [self diagLog:@"FG appearance resume phase=%@ dt=%.2fs "
-        "drawn=%ld safari=%ld lum=%.2f",
-        phase,
-        CFAbsoluteTimeGetCurrent() - self.appearanceResumeStart,
-        (long)self.drawnAppearanceStyle,
-        (long)self.safariAppearanceStyle,
-        self.appearanceLuminance];
+    // test21 A17: log the final phase, or earlier phases only
+    // when the verdict actually changed.
+    if (self.diagLogEnabled) {
+        static NSInteger lastResumeDrawn = -1, lastResumeSafari = -1;
+        BOOL changed = (NSInteger)self.drawnAppearanceStyle != lastResumeDrawn ||
+                       (NSInteger)self.safariAppearanceStyle != lastResumeSafari;
+        if (changed || [phase isEqualToString:@"0.5"]) {
+            lastResumeDrawn = (NSInteger)self.drawnAppearanceStyle;
+            lastResumeSafari = (NSInteger)self.safariAppearanceStyle;
+            [self diagLog:@"FG appearance resume phase=%@ dt=%.2fs "
+                "drawn=%ld safari=%ld lum=%.2f",
+                phase,
+                CFAbsoluteTimeGetCurrent() - self.appearanceResumeStart,
+                (long)self.drawnAppearanceStyle,
+                (long)self.safariAppearanceStyle,
+                self.appearanceLuminance];
+        }
+    }
 }
 
 - (void)appearanceResumeBurst {
@@ -16244,7 +16269,7 @@ static void collectAccessibleElementsInView(UIView *view,
                                reason:(NSString *)reason
                                 retry:(NSInteger)retry {
     if (generation != self.appearanceRecheckGeneration) {
-        if (self.customBgEnabled && [self customBgHasImage])
+        if (self.diagLogEnabled && self.customBgEnabled && [self customBgHasImage])
             [self diagLog:@"FG custom-bg recheck-skip "
                 "why=generation delay=%.1f reason=%@",
                 delay, reason ?: @"-"];
@@ -16254,7 +16279,7 @@ static void collectAccessibleElementsInView(UIView *view,
     UITabBarController *tabs = self.tabBarController;
     if (tabs.presentedViewController != nil ||
         tabs.selectedViewController.presentedViewController != nil) {
-        if (self.customBgEnabled && [self customBgHasImage])
+        if (self.diagLogEnabled && self.customBgEnabled && [self customBgHasImage])
             [self diagLog:@"FG custom-bg recheck-skip "
                 "why=modal delay=%.1f reason=%@ deep=%ld",
                 delay, reason ?: @"-",
@@ -16263,7 +16288,7 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     if (CFAbsoluteTimeGetCurrent() <
             self.appearanceModalExitGraceUntil) {
-        if (self.customBgEnabled && [self customBgHasImage])
+        if (self.diagLogEnabled && self.customBgEnabled && [self customBgHasImage])
             [self diagLog:@"FG custom-bg recheck-skip "
                 "why=modal-grace delay=%.1f reason=%@ deep=%ld",
                 delay, reason ?: @"-",
@@ -16275,7 +16300,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // landing after the old finite window were the flip).
     if (self.appearanceTraitFreezeStyle !=
             UIUserInterfaceStyleUnspecified) {
-        if (self.customBgEnabled && [self customBgHasImage])
+        if (self.diagLogEnabled && self.customBgEnabled && [self customBgHasImage])
             [self diagLog:@"FG custom-bg recheck-skip "
                 "why=trait-freeze delay=%.1f reason=%@ deep=%ld",
                 delay, reason ?: @"-",
@@ -16343,7 +16368,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // every freeze that could suppress the recolour, so
     // cold-start -> detail -> tab switch -> detail can be
     // read straight off the log.
-    if (self.customBgEnabled && [self customBgHasImage]) {
+    if (self.diagLogEnabled && self.customBgEnabled && [self customBgHasImage]) {
         UITabBarController *tabsLog = self.tabBarController;
         [self diagLog:@"FG custom-bg page-refresh reason=%@ "
             "depth=%ld deep=%ld sel=%ld keep=%ld traitFreeze=%ld "
@@ -17369,10 +17394,6 @@ static void collectAccessibleElementsInView(UIView *view,
         NSLayoutConstraint *textsTrailing =
             [texts.trailingAnchor constraintEqualToAnchor:prev.leadingAnchor
                                                 constant:-10];
-        self.drawnPrevWidthConstraint = prevWidth;
-        self.drawnNextWidthConstraint = nextWidth;
-        self.drawnNextTrailingConstraint = nextTrailing;
-        self.drawnTextsTrailingConstraint = textsTrailing;
         [constraints addObjectsFromArray:@[
             textsTrailing,
             [prev.trailingAnchor constraintEqualToAnchor:play.leadingAnchor constant:-10],
@@ -18025,12 +18046,6 @@ static void collectAccessibleElementsInView(UIView *view,
     /// window is Light, the page is dark; a dark window is dark;
     /// otherwise light. Safari style is untouched (separate host,
     /// no override applied there).
-- (UIUserInterfaceStyle)drawnResolveAppearanceStyle:(NSString **)outDetail {
-    // Bound to the Safari player logic: same inputs, same
-    // shared current verdict — never a drawn-only resolve.
-    return [self safariResolveAppearanceStyle:outDetail];
-}
-
 /// Apply the resolved style to the drawn host (glass + dynamic
 /// colours follow the override) and set explicit foreground
 /// colours like native: white over dark glass, dark over light
@@ -19560,7 +19575,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         return;
     }
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
-    [self diagLog:@"FG long-player nav go=%ld %@", (long)target, names[(NSUInteger)target]];
+    [self diagLog:@"FG long-player nav go=%ld %@",
+        (long)target,
+        (target>=0 && target<(NSInteger)names.count) ? names[(NSUInteger)target] : @"?"];
     if (target == 1 && self.tabBarController.selectedIndex == 1) {
         [self swipeUpToExplore];
     } else {
@@ -19649,11 +19666,6 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                    dispatch_get_main_queue(), ^{
         [weakSelf refreshDrawnNowPlaying];
     });
-}
-
-- (void)drawnSetPlayButtonsPlaying:(BOOL)playing {
-    self.playPauseShowsPlaying = playing;
-    [self applyPlayButtonState];
 }
 
 /// Play/pause (either player): optimistic flip at once on both
@@ -21070,8 +21082,10 @@ static BOOL CodaLensIsIntType(char t) {
             // reselect-to-top); settling flag stops the tap
             // handler settling twice. Then spring home.
             self.drawnTabDragSettling = YES;
-            [self drawnTabButtonTapped:
-                self.drawnTabButtons[(NSUInteger)nearest]];
+            if (nearest>=0 &&
+                nearest<(NSInteger)self.drawnTabButtons.count)
+                [self drawnTabButtonTapped:
+                    self.drawnTabButtons[(NSUInteger)nearest]];
             [self drawnTabDragSettleToIndex:nearest];
             break;
         }
@@ -21757,6 +21771,7 @@ static void CodaInstallCustomBgColorSwizzle(void) {
 static CFAbsoluteTime gLaunchCrumbT0 = 0;
 static NSMutableArray<NSString *> *gLaunchCrumbs = nil;
 static BOOL gLaunchCrumbDone = NO;
+static BOOL CodaLaunchCrumbActive(void) { return !gLaunchCrumbDone; }
 static void CodaLaunchCrumb(NSString *step) {
     if (gLaunchCrumbDone) return;
     if (!gLaunchCrumbs) { gLaunchCrumbs = [NSMutableArray array]; gLaunchCrumbT0 = CFAbsoluteTimeGetCurrent(); }
@@ -21806,7 +21821,7 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // now, synchronously at load, so the first track-start
         // write is seen and cached.
         CodaInstallNowPlayingInfoSwizzle();
-        manager.directPlaybackAvailable = [manager checkDirectPlayback];
+        [manager checkDirectPlayback]; // resolves/caches playback addresses
 
         // v1.27 crash fix #2 — crash breadcrumbs: the in-memory log
         // is lost when the app dies, so if the last run ended in a

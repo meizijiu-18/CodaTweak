@@ -732,7 +732,7 @@ struct Provider:TimelineProvider{
   }
  }
 }
-func fmt(_ s:Double)->String{let v=max(0,Int(s));return String(format:"%d:%02d",v/60,v%60)}
+func fmt(_ s:Double)->String{let v=s.isFinite ? Int(min(max(s,0),359999)) : 0;return String(format:"%d:%02d",v/60,v%60)}
 struct DigitText:View{var text:String
  var body:some View{HStack(spacing:0){ForEach(Array(text.enumerated()),id:\.offset){i,ch in Text(String(ch)).monospacedDigit().id("\(i)-\(ch)").transaction{tx in tx.animation=nil}.contentTransition(.identity)}}}}
 struct TimeView:View{var entry:Entry;var size:CGFloat;var color:Color
