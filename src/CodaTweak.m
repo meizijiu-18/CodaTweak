@@ -2576,6 +2576,12 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) double barProgressDuration;
 @property (nonatomic, assign) CFAbsoluteTime barProgressAnchorTime;
 @property (nonatomic, assign) NSInteger barProgressTickCount;
+@property (nonatomic, assign) double barProgressDisplayElapsed;
+@property (nonatomic, assign) BOOL barProgressDisplayValid;
+@property (nonatomic, assign) double barProgressPendingError;
+@property (nonatomic, assign) double barProgressLastNPElapsed;
+@property (nonatomic, assign) double barProgressLastRate;
+@property (nonatomic, assign) CFAbsoluteTime barProgressLastTickTime;
 @property (nonatomic, assign) BOOL barProgressScrubbing;
 @property (nonatomic, assign) double barProgressScrubFraction;
 @property (nonatomic, assign) CFAbsoluteTime barProgressSuppressUntil;
@@ -6120,6 +6126,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // Migrate test1 choice: old 0 (简洁 effect) -> 旭日 (1),
         // old 1 (星河) -> 星河 (2); never chosen -> 简洁 (0).
         id bpEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressEnabledDefaultsKey];
+        manager.barProgressLastRate = -1;
+        manager.barProgressLastNPElapsed = -1;
         manager.barProgressEnabled = bpEnabled ? [bpEnabled boolValue] : NO;
         id bpStyleV2 = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressStyleV2DefaultsKey];
         if (bpStyleV2) {
@@ -6798,34 +6806,67 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)barProgressTick:(CADisplayLink *)link {
     if (!self.barProgressEnabled || ![self isPortraitInterface]) return;
     self.barProgressTickCount++;
-    // Re-anchor from Now Playing ~2x/s; extrapolate between reads.
-    if (self.barProgressTickCount % 30 == 1 || link == nil) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double dt = self.barProgressLastTickTime > 0 ? MIN(now - self.barProgressLastTickTime, 0.1) : 0;
+    self.barProgressLastTickTime = now;
+    // Display clock: integrate at playback rate, correct toward the
+    // real Now Playing elapsed quickly but smoothly (test7: pause /
+    // resume must not jump, and display must match real elapsed).
+    if (self.barProgressDisplayValid && !self.barProgressScrubbing) {
+        if (self.barProgressAnchorRate > 0) self.barProgressDisplayElapsed += dt * self.barProgressAnchorRate;
+        if (fabs(self.barProgressPendingError) > 0.001) {
+            double k = 1.0 - exp(-dt / 0.12); // ~0.3s to converge
+            double step = self.barProgressPendingError * k;
+            self.barProgressDisplayElapsed += step;
+            self.barProgressPendingError -= step;
+        }
+    }
+    // Poll Now Playing ~10x/s so pause/resume is caught promptly.
+    if (self.barProgressTickCount % 6 == 1 || link == nil) {
         NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
         double dur = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
         double elapsed = info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
             ? [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue] : -1;
         double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
         if (dur > 0 && elapsed >= 0) {
-            // Track change / seek shows as a jump: re-anchor hard.
-            double predicted = self.barProgressAnchorElapsed +
-                self.barProgressAnchorRate * (CFAbsoluteTimeGetCurrent() - self.barProgressAnchorTime);
-            if (fabs(elapsed - predicted) > 1.5 || dur != self.barProgressDuration) {
-                self.barProgressAnchorElapsed = elapsed;
-                self.barProgressAnchorTime = CFAbsoluteTimeGetCurrent();
+            BOOL durChanged = (self.barProgressDuration > 0 && dur != self.barProgressDuration);
+            BOOL fresh = fabs(elapsed - self.barProgressLastNPElapsed) > 0.001;
+            if (!self.barProgressDisplayValid || durChanged) {
+                self.barProgressDisplayElapsed = elapsed;
+                self.barProgressDisplayValid = YES;
+                self.barProgressPendingError = 0;
+                [self diagLog:@"FG bar-progress anchor display=%.2f np=%.2f dur=%.0f rate=%.2f", self.barProgressDisplayElapsed, elapsed, dur, rate];
+            } else if (rate == 0 || fresh) {
+                double err = elapsed - self.barProgressDisplayElapsed;
+                if (fabs(err) > 2.5) { // seek / track change: align now
+                    self.barProgressDisplayElapsed = elapsed;
+                    self.barProgressPendingError = 0;
+                    [self diagLog:@"FG bar-progress snap display=%.2f np=%.2f dur=%.0f rate=%.2f", self.barProgressDisplayElapsed, elapsed, dur, rate];
+                } else {
+                    self.barProgressPendingError = err;
+                }
             }
+            if (self.barProgressLastRate > 0 && rate == 0) {
+                [self diagLog:@"FG bar-progress pause display=%.2f np=%.2f dur=%.0f", self.barProgressDisplayElapsed, elapsed, dur];
+            } else if (self.barProgressLastRate == 0 && rate > 0) {
+                [self diagLog:@"FG bar-progress resume display=%.2f np=%.2f dur=%.0f", self.barProgressDisplayElapsed, elapsed, dur];
+            }
+            self.barProgressLastRate = rate;
+            self.barProgressLastNPElapsed = elapsed;
+            self.barProgressAnchorElapsed = elapsed;
+            self.barProgressAnchorTime = now;
             self.barProgressAnchorRate = rate;
             self.barProgressDuration = dur;
         } else {
             self.barProgressDuration = 0;
+            self.barProgressDisplayValid = NO;
         }
     }
     double fraction = 0;
     if (self.barProgressScrubbing) {
         fraction = self.barProgressScrubFraction;
-    } else if (self.barProgressDuration > 0) {
-        double elapsed = self.barProgressAnchorElapsed +
-            self.barProgressAnchorRate * (CFAbsoluteTimeGetCurrent() - self.barProgressAnchorTime);
-        fraction = MIN(MAX(elapsed / self.barProgressDuration, 0), 1);
+    } else if (self.barProgressDuration > 0 && self.barProgressDisplayValid) {
+        fraction = MIN(MAX(self.barProgressDisplayElapsed / self.barProgressDuration, 0), 1);
     }
     for (UIView *capsule in [self barProgressCapsules]) {
         CodaBarProgressView *pv = [self barProgressViewInCapsule:capsule create:YES];
