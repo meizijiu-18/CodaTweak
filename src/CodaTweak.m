@@ -1021,7 +1021,7 @@ static NSString * const kLastAccessoryDefaultsKey = @"CodaTweakLastAccessoryCand
 static NSString * const kStyleOriginal = @"original";
 static NSString * const kStyleScrollCollapse = @"scrollCollapse";
 static NSString * const kStyleSafari = @"safari";
-static NSString * const kStyleLongPlayer = @"longPlayer"; // v3.0 test1 长条播放器
+static NSString * const kStyleLongPlayer = @"longPlayer"; // v3.0 test1 极简样式
 
 // PlayerService symbol names, looked up at runtime in the running
 // binary's own symbol table (LC_SYMTAB). These are stable Swift
@@ -2721,6 +2721,14 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // long press on the key window as an additional entry — a different
 // gesture from the deleted single-finger ones, see below.)
 
+@property (nonatomic, weak) UIView *homeContainer;
+@property (nonatomic, weak) UIView *libraryContainer;
+@property (nonatomic, strong) NSLayoutConstraint *middleLeadingNormal;
+@property (nonatomic, strong) NSLayoutConstraint *middleTrailingNormal;
+@property (nonatomic, strong) NSLayoutConstraint *middleLeadingMinimal;
+@property (nonatomic, strong) NSLayoutConstraint *middleTrailingMinimal;
+@property (nonatomic, strong) NSLayoutConstraint *barRowHeightConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *middleHeightConstraint;
 @property (nonatomic, weak) UIButton *homeButton;
 @property (nonatomic, weak) UIButton *libraryButton;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
@@ -3119,8 +3127,9 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 // v1.30 fully drawn scroll-collapse (defined below).
 - (void)applyDrawnStyle;
 - (BOOL)isLongPlayerStyle;
+- (BOOL)isSafariFamilyStyle;
+- (void)applyBarRowStyleLayout;
 - (BOOL)isDrawnFamilyStyle;
-- (CGRect)longPlayerFrame;
 - (void)longNavHide;
 - (void)maintainDrawnBar;
 - (void)teardownDrawnStyleWithReason:(NSString *)reason;
@@ -5060,7 +5069,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版1";
+    self.title = @"CodaTweak v3.0 测试版2";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -5598,7 +5607,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                       reuseIdentifier:@"CodaBarProgressSwitchCell"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.text = @"底栏进度";
-            cell.detailTextLabel.text = @"滚动收缩、Safari 风格和长条播放器时在播放器显示进度，长按滑动调节";
+            cell.detailTextLabel.text = @"滚动收缩、Safari 风格和极简样式时在播放器显示进度，长按滑动调节";
             cell.detailTextLabel.numberOfLines = 0;
             cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
@@ -5721,7 +5730,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                   reuseIdentifier:@"CodaLyricsSwitchCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.text = @"底栏歌词显示";
-        cell.detailTextLabel.text = @"只有滚动收缩、Safari 风格和长条播放器才能显示歌词";
+        cell.detailTextLabel.text = @"只有滚动收缩、Safari 风格和极简样式才能显示歌词";
         cell.detailTextLabel.numberOfLines = 0;
         cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
@@ -5741,7 +5750,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (!self.styleSegmentedControl) {
         UISegmentedControl *seg = [[UISegmentedControl alloc]
-            initWithItems:@[@"原始版本", @"滚动收缩", @"Safari 风格", @"长条播放器"]];
+            initWithItems:@[@"原始版本", @"滚动收缩", @"Safari 风格", @"极简样式"]];
         seg.apportionsSegmentWidthsByContent = YES;
         seg.translatesAutoresizingMaskIntoConstraints = NO;
         // v2.7 test5: segment titles stayed black on the dark
@@ -6517,15 +6526,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
 
-    if ([style isEqualToString:kStyleSafari]) {
+    if ([style isEqualToString:kStyleSafari] ||
+        [style isEqualToString:kStyleLongPlayer]) {
         [self teardownDrawnStyleWithReason:@"style-safari"];
         // Safari: the fork sets .never for every non-scrollCollapse
         // style; the tab bar is hidden here anyway, so minimizing
         // must be off.
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
         [self applySafariStyle];
-    } else if ([style isEqualToString:kStyleScrollCollapse] ||
-               [style isEqualToString:kStyleLongPlayer]) {
+    } else if ([style isEqualToString:kStyleScrollCollapse]) {
         // Stock bar (tab bar + accessory visible), then the SYSTEM
         // minimizes the tab bar on scroll down — the same mechanism
         // as the fork's .tabBarMinimizeBehavior(.onScrollDown).
@@ -6894,29 +6903,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return [[self readStyle] isEqualToString:kStyleLongPlayer];
 }
 - (BOOL)isDrawnFamilyStyle {
-    NSString *st = [self readStyle];
-    return [st isEqualToString:kStyleScrollCollapse] ||
-           [st isEqualToString:kStyleLongPlayer];
+    return [[self readStyle] isEqualToString:kStyleScrollCollapse];
 }
-/// v3.0 test1 长条播放器 frame: near-full-width player only,
-/// 60pt tall, bottom aligned with the drawn tab glass bottom.
-- (CGRect)longPlayerFrame {
-    CGRect tab = self.drawnTabFrame;
-    if (CGRectIsEmpty(tab)) return self.drawnPlayerFrame;
-    return CGRectMake(CGRectGetMinX(tab), CGRectGetMaxY(tab) - 60.0,
-                      CGRectGetWidth(tab), 60.0);
+/// v3.0 test2: minimal style is built on the Safari capsule
+/// (owner direction) — same native-hide machinery, single
+/// surface, side buttons removed and capsule widened.
+- (BOOL)isSafariFamilyStyle {
+    NSString *st = [self readStyle];
+    return [st isEqualToString:kStyleSafari] ||
+           [st isEqualToString:kStyleLongPlayer];
 }
 - (NSArray<UIView *> *)barProgressCapsules {
     NSMutableArray *out = [NSMutableArray array];
     NSString *style = [self readStyle];
-    if ([style isEqualToString:kStyleSafari] && self.middleCapsule)
+    if ([self isSafariFamilyStyle] && self.middleCapsule)
         [out addObject:self.middleCapsule];
     if ([style isEqualToString:kStyleScrollCollapse]) {
         if (self.drawnExpandedPlayer) [out addObject:self.drawnExpandedPlayer];
         if (self.drawnPill) [out addObject:self.drawnPill];
     }
-    if ([style isEqualToString:kStyleLongPlayer] && self.drawnExpandedPlayer)
-        [out addObject:self.drawnExpandedPlayer];
     return out;
 }
 - (CodaBarProgressView *)barProgressViewInCapsule:(UIView *)capsule create:(BOOL)create {
@@ -9621,7 +9626,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (![self isPortraitInterface]) return;
     BOOL drawn = self.drawnActive &&
         [[self readStyle] isEqualToString:kStyleScrollCollapse];
-    if (!drawn && ![[self readStyle] isEqualToString:kStyleSafari]) return;
+    if (!drawn && ![self isSafariFamilyStyle]) return;
     if ([self modalCoveringBar]) return; // perf: no full-tree sweeps under a sheet; viewDidAppear+heartbeat resume on exit
     UITabBarController *tabs = self.tabBarController;
     // v11: hide the tab bar UNCONDITIONALLY here. The old code only
@@ -9708,7 +9713,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.enabled || !self.tabBarController) return;
     if (![self isPortraitInterface]) return;
     if (!self.barHost) return;
-    if (![[self readStyle] isEqualToString:kStyleSafari]) {
+    if (![self isSafariFamilyStyle]) {
         if (self.drawnActive) {
             // Drawn style owns the bottom: drop a leaked Safari
             // host WITHOUT restoring sweep-hidden native chrome
@@ -10356,6 +10361,33 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 #pragma mark - Bar row (three separate elements, beta2 design)
 
+/// v3.0 test2 minimal style on the Safari row: side buttons
+/// hidden, capsule stretched to the full row width, 60pt tall.
+/// Safari style restores the exact original three-element row.
+- (void)applyBarRowStyleLayout {
+    if (!self.barRow || !self.middleCapsule) return;
+    BOOL minimal = [self isLongPlayerStyle];
+    self.homeContainer.hidden = minimal;
+    self.libraryContainer.hidden = minimal;
+    self.middleLeadingNormal.active = !minimal;
+    self.middleTrailingNormal.active = !minimal;
+    self.middleLeadingMinimal.active = minimal;
+    self.middleTrailingMinimal.active = minimal;
+    CGFloat h = minimal ? 60.0 : kBarHeight;
+    self.barRowHeightConstraint.constant = h;
+    self.middleHeightConstraint.constant = h;
+    self.middleCapsule.layer.cornerRadius = h / 2.0;
+    [self.barRow setNeedsLayout];
+    [self.barRow layoutIfNeeded];
+    if (minimal) {
+        [self diagLog:@"FG long-player surfaces apply homeHidden=%d libraryHidden=%d capsuleHidden=%d capsuleAlpha=%.2f nativeHidden=%d nativeAlpha=%.2f",
+            (int)self.homeContainer.hidden,
+            (int)self.libraryContainer.hidden,
+            (int)self.middleCapsule.hidden, self.middleCapsule.alpha,
+            (int)CodaIsTabBarHidden(self.tabBarController),
+            self.tabBarController.tabBar.alpha];
+    }
+}
 - (void)showBarRow {
     if (![self isPortraitInterface]) return;
     UIWindow *window = [self hostWindow];
@@ -10385,11 +10417,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UIView *home = [self circleButtonWithImage:[self tabBarItemImageAtIndex:0]
                                       fallbackName:@"house"
                                             action:@selector(homeButtonTapped:)];
+        self.homeContainer = home;
         self.homeButton = (UIButton *)[home viewWithTag:1001];
         UIView *middle = [self buildMiddleCapsule];
         UIView *library = [self circleButtonWithImage:[self tabBarItemImageAtIndex:2]
                                          fallbackName:@"square.stack"
                                                action:@selector(libraryButtonTapped:)];
+        self.libraryContainer = library;
         self.libraryButton = (UIButton *)[library viewWithTag:1001];
 
         [row addSubview:home];
@@ -10398,21 +10432,31 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
         self.barRowBottomConstraint = [row.bottomAnchor constraintEqualToAnchor:host.bottomAnchor constant:-8];
         host.barRowBottomConstraint = self.barRowBottomConstraint;
+        self.barRowHeightConstraint =
+            [row.heightAnchor constraintEqualToConstant:kBarHeight];
+        self.middleHeightConstraint =
+            [middle.heightAnchor constraintEqualToConstant:kBarHeight];
+        self.middleLeadingNormal =
+            [middle.leadingAnchor constraintEqualToAnchor:home.trailingAnchor constant:kBarElementGap];
+        self.middleTrailingNormal =
+            [middle.trailingAnchor constraintEqualToAnchor:library.leadingAnchor constant:-kBarElementGap];
+        self.middleLeadingMinimal =
+            [middle.leadingAnchor constraintEqualToAnchor:row.leadingAnchor];
+        self.middleTrailingMinimal =
+            [middle.trailingAnchor constraintEqualToAnchor:row.trailingAnchor];
         [NSLayoutConstraint activateConstraints:@[
             [row.leadingAnchor constraintEqualToAnchor:host.leadingAnchor constant:kBarHorizontalMargin],
             [row.trailingAnchor constraintEqualToAnchor:host.trailingAnchor constant:-kBarHorizontalMargin],
             self.barRowBottomConstraint,
-            [row.heightAnchor constraintEqualToConstant:kBarHeight],
+            self.barRowHeightConstraint,
 
             [home.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
             [home.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
             [home.widthAnchor constraintEqualToConstant:kSideButtonDiameter],
             [home.heightAnchor constraintEqualToConstant:kSideButtonDiameter],
 
-            [middle.leadingAnchor constraintEqualToAnchor:home.trailingAnchor constant:kBarElementGap],
-            [middle.trailingAnchor constraintEqualToAnchor:library.leadingAnchor constant:-kBarElementGap],
             [middle.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [middle.heightAnchor constraintEqualToConstant:kBarHeight],
+            self.middleHeightConstraint,
 
             [library.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
             [library.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
@@ -10428,6 +10472,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // live at once and break the row's layout (side buttons pressed
     // onto the capsule, v10 screenshot).
     if (self.barHost && self.barHost.superview == window) {
+        [self applyBarRowStyleLayout];
         [self safariUpdateAppearance];
         [self refreshTabButtons];
         [self refreshBarVisibility];
@@ -10464,6 +10509,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self.barHost setNeedsLayout];
         [self.barHost layoutIfNeeded];
     }
+    [self applyBarRowStyleLayout];
     [self safariUpdateAppearance];
     [self refreshTabButtons];
     [self refreshBarVisibility];
@@ -11497,7 +11543,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if ([self.capsuleWindowPans containsObject:gestureRecognizer] ||
         [self.capsuleWindowTaps containsObject:gestureRecognizer]) {
-        if (![[self readStyle] isEqualToString:kStyleSafari]) return NO;
+        if (![self isSafariFamilyStyle]) return NO;
         if (![self isPortraitInterface]) return NO;
         // v1.27 fix #17 (swipe recovery): a sheet that is already
         // dismissing no longer covers the capsule — but
@@ -11601,6 +11647,31 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGPoint translation = [pan translationInView:capsule];
     CGPoint velocity = [pan velocityInView:capsule];
 
+    if ([self isLongPlayerStyle]) {
+        if (pan.state == UIGestureRecognizerStateChanged) {
+            if (!self.longNavShown && translation.y < -28.0 &&
+                fabs(translation.y) > fabs(translation.x)) {
+                [self longNavShow];
+            }
+            if (self.longNavShown)
+                [self longNavUpdateHighlight:[pan locationInView:self.barHost]];
+            return;
+        }
+        if (pan.state == UIGestureRecognizerStateEnded ||
+            pan.state == UIGestureRecognizerStateCancelled ||
+            pan.state == UIGestureRecognizerStateFailed) {
+            if (self.longNavShown) {
+                if (pan.state == UIGestureRecognizerStateEnded)
+                    [self longNavUpdateHighlight:[pan locationInView:self.barHost]];
+                else self.longNavHighlighted = -1;
+                [self longNavFinish];
+                return;
+            }
+            // No menu shown: fall through to horizontal track change.
+        } else {
+            return;
+        }
+    }
     switch (pan.state) {
         case UIGestureRecognizerStateChanged: {
             CGFloat horizontal = translation.x;
@@ -11662,7 +11733,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             } else {
                 // Swipe up: commit only if still past the threshold when
                 // the finger lifts; sliding back cancels the entry.
-                if (vertical < -kSwipeCommitDistance || predictedY < -kSwipePredictedDistance) {
+                if (![self isLongPlayerStyle] &&
+                    (vertical < -kSwipeCommitDistance || predictedY < -kSwipePredictedDistance)) {
                     [self swipeUpToExplore];
                     return;
                 }
@@ -11697,7 +11769,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// be tapped directly.
 - (UIView *)passthroughTargetForHit:(UIView *)hit point:(CGPoint)point {
     if (!self.enabled || !self.tabBarController) return nil;
-    if (![[self readStyle] isEqualToString:kStyleSafari]) return nil;
+    if (![self isSafariFamilyStyle]) return nil;
     if (![self isPortraitInterface]) return nil;
     UIView *capsule = self.middleCapsule;
     if (!capsule || !capsule.window) return nil;
@@ -11859,7 +11931,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return NO;
     }
     if (!self.enabled || !self.tabBarController) return NO;
-    if (![[self readStyle] isEqualToString:kStyleSafari]) return NO;
+    if (![self isSafariFamilyStyle]) return NO;
     if (![self isPortraitInterface]) return NO;
     UIView *capsule = self.middleCapsule;
     UIWindow *window = capsule ? capsule.window : nil;
@@ -14725,7 +14797,7 @@ static void collectAccessibleElementsInView(UIView *view,
     NSString *style = [self readStyle];
     if ([style isEqualToString:kStyleScrollCollapse]) {
         [self drawnUpdateAppearance];
-    } else if ([style isEqualToString:kStyleSafari]) {
+    } else if ([self isSafariFamilyStyle]) {
         [self safariUpdateAppearance];
     }
     [self diagLog:@"FG appearance resume phase=%@ dt=%.2fs "
@@ -15006,7 +15078,7 @@ static void collectAccessibleElementsInView(UIView *view,
         NSString *style = [strongSelf readStyle];
         if ([style isEqualToString:kStyleScrollCollapse]) {
             [strongSelf drawnUpdateAppearance];
-        } else if ([style isEqualToString:kStyleSafari]) {
+        } else if ([strongSelf isSafariFamilyStyle]) {
             [strongSelf safariUpdateAppearance];
         }
     };
@@ -15079,7 +15151,7 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)safariUpdateAppearance {
     if (![self isPortraitInterface]) return;
     if (!self.barHost || self.drawnActive) return;
-    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    if (![self isSafariFamilyStyle]) return;
     [self updateSharedBarAppearance];
 }
 
@@ -15101,7 +15173,7 @@ static void collectAccessibleElementsInView(UIView *view,
     self.safariAppearanceStyle = style;
     self.drawnAppearanceStyle = style;
     if (self.barHost && !self.drawnActive &&
-        [[self readStyle] isEqualToString:kStyleSafari])
+        [self isSafariFamilyStyle])
         [self applySafariAppearanceStyle:style detail:detail];
     if (self.drawnHost)
         [self applyDrawnAppearanceStyle:style detail:detail];
@@ -15376,6 +15448,7 @@ static void collectAccessibleElementsInView(UIView *view,
                          titleChanged:trackChanged
                              identity:identity];
     if (![self modalCoveringBar]) { // perf: covered bar needs no per-second appearance work
+        [self applyBarRowStyleLayout];
         [self safariUpdateAppearance];
         [self refreshTabButtons];
         [self refreshBarVisibility];
@@ -16544,19 +16617,6 @@ static void collectAccessibleElementsInView(UIView *view,
     // hidden elements sit at their morph rects, ready to
     // animate from the correct start frame.
     [self drawnApplyMorphProgress:self.drawnMorphProgress];
-    if ([self isLongPlayerStyle]) {
-        self.drawnExpandedPlayer.frame = [self longPlayerFrame];
-        self.drawnExpandedPlayer.layer.cornerRadius = 30.0;
-        self.drawnExpandedPlayer.hidden = NO;
-        self.drawnExpandedPlayer.alpha = 1.0;
-        self.drawnExpandedPlayer.userInteractionEnabled = YES;
-        self.drawnTabGlass.hidden = YES;
-        self.drawnCapsule.hidden = YES;
-        self.drawnPill.hidden = YES;
-        if (self.drawnExpandedPlayTrailingConstraint)
-            self.drawnExpandedPlayTrailingConstraint.constant = -10.0;
-        [self.drawnExpandedPlayer layoutIfNeeded];
-    }
 }
 
 /// Resolve the interface style the drawn bar should wear.
@@ -16931,17 +16991,6 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// reversing mid-animation is seamless.
 - (void)drawnApplyMorphProgress:(CGFloat)p {
     if (!self.drawnHost) return;
-    if ([self isLongPlayerStyle]) {
-        self.drawnExpandedPlayer.frame = [self longPlayerFrame];
-        self.drawnExpandedPlayer.layer.cornerRadius = 30.0;
-        self.drawnExpandedPlayer.hidden = NO;
-        self.drawnExpandedPlayer.alpha = 1.0;
-        self.drawnExpandedPlayer.userInteractionEnabled = YES;
-        self.drawnTabGlass.hidden = YES;
-        self.drawnCapsule.hidden = YES;
-        self.drawnPill.hidden = YES;
-        return;
-    }
     CGFloat pc = CodaDrawnClamp01(p);
 
     // Single-surface rule (ghost fix): replacement glasses
@@ -17183,11 +17232,6 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                   trigger:(NSString *)trigger
                    offset:(CGFloat)offset {
     if (!self.drawnHost) return;
-    if ([self isLongPlayerStyle]) {
-        if (collapsed) return;
-        [self drawnApplyCollapsedInstantly:NO];
-        return;
-    }
     CGFloat target = collapsed ? 1.0 : 0.0;
     if (self.drawnCollapsed == collapsed &&
         (!self.drawnAnimating || self.drawnMorphTarget == target)) return;
@@ -17451,13 +17495,6 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     // Page pushes/pops flip the page scheme without a tab
     // switch; re-resolve every frame (change-only inside).
     [self drawnUpdateAppearance];
-    if ([self isLongPlayerStyle]) {
-        // No collapse state machine: the long player is the
-        // only surface, always settled expanded.
-        if (self.drawnCollapsed || self.drawnMorphProgress != 0)
-            [self drawnApplyCollapsedInstantly:NO];
-        return;
-    }
 
     NSInteger selected = tabs.selectedIndex;
     BOOL tabChanged = (selected != self.drawnLastSelected);
@@ -17762,9 +17799,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnSavedAdditionalBottomInset = tabs.additionalSafeAreaInsets.bottom;
         self.drawnBottomReserveApplied = YES;
     }
-    CGFloat reserveTop = [self isLongPlayerStyle]
-        ? CGRectGetMinY([self longPlayerFrame])
-        : CGRectGetMinY(self.drawnPlayerFrame);
+    CGFloat reserveTop = CGRectGetMinY(self.drawnPlayerFrame);
     CGFloat desired = CGRectGetHeight(window.bounds) - reserveTop + 8.0;
     CGFloat current = tabs.view.safeAreaInsets.bottom;
     CGFloat delta = desired - current;
@@ -17830,7 +17865,6 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         self.drawnPendingScrollCount = 0;
     }
     [self drawnLayoutElements];
-    if ([self isLongPlayerStyle]) [self drawnApplyCollapsedInstantly:NO];
     [self drawnApplyBottomReserve];
     [self drawnUpdateAppearance];
     [self drawnRefreshTabSelection];
@@ -17999,7 +18033,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 }
 
 
-#pragma mark - v3.0 test1 长条播放器上滑导航
+#pragma mark - v3.0 test1 极简样式上滑导航
 // Swipe UP on the long player pops three nav buttons in an arc
 // (推荐 left-up / 探索 up / 音乐库 right-up); keep the finger
 // down, slide toward one to highlight, release to go there.
@@ -18013,23 +18047,23 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     self.longNavButtons = nil;
 }
 - (void)longNavShow {
-    if (self.longNavShown || !self.drawnHost) return;
+    if (self.longNavShown || !self.barHost || !self.middleCapsule) return;
     self.longNavShown = YES;
     self.longNavHighlighted = -1;
-    UIView *overlay = [[UIView alloc] initWithFrame:self.drawnHost.bounds];
+    UIView *overlay = [[UIView alloc] initWithFrame:self.barHost.bounds];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     overlay.userInteractionEnabled = NO;
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
-    [self.drawnHost addSubview:overlay];
+    [self.barHost addSubview:overlay];
     self.longNavOverlay = overlay;
     self.longNavButtons = [NSMutableArray array];
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
-    CGRect pf = [self longPlayerFrame];
-    CGFloat W = CGRectGetWidth(self.drawnHost.bounds);
+    CGRect pf = [self.middleCapsule convertRect:self.middleCapsule.bounds toView:self.barHost];
+    CGFloat W = CGRectGetWidth(self.barHost.bounds);
     CGFloat cx[3] = {W * 0.22, W * 0.5, W * 0.78};
     CGFloat cy[3] = {CGRectGetMinY(pf) - 64, CGRectGetMinY(pf) - 96, CGRectGetMinY(pf) - 64};
     NSInteger sel = self.tabBarController ? self.tabBarController.selectedIndex : 0;
-    BOOL dark = (self.drawnHost.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
+    BOOL dark = (self.barHost.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
     UIColor *primary = dark ? [UIColor whiteColor] : [UIColor blackColor];
     UIColor *accent = [UIColor colorWithRed:0.925 green:0.286 blue:0.286 alpha:1.0];
     for (NSInteger i = 0; i < 3; i++) {
@@ -18077,7 +18111,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         if (d < bestD) { bestD = d; best = i; }
     }
     // Middle / below the arc = cancel zone.
-    if (pointInHost.y > CGRectGetMinY([self longPlayerFrame]) - 24) best = -1;
+    CGRect pf = [self.middleCapsule convertRect:self.middleCapsule.bounds toView:self.barHost];
+    if (pointInHost.y > CGRectGetMinY(pf) - 24) best = -1;
     if (best == self.longNavHighlighted) return;
     self.longNavHighlighted = best;
     for (NSInteger i = 0; i < (NSInteger)self.longNavButtons.count; i++) {
@@ -18107,9 +18142,11 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
     [self diagLog:@"FG long-player nav go=%ld %@", (long)target, names[(NSUInteger)target]];
-    UIButton *fake = [UIButton buttonWithType:UIButtonTypeCustom];
-    fake.tag = 2000 + target;
-    [self drawnTabButtonTapped:fake];
+    if (target == 1 && self.tabBarController.selectedIndex == 1) {
+        [self swipeUpToExplore];
+    } else {
+        [self selectTab:target];
+    }
 }
 
 /// Player tap (expanded or compact): open Now Playing via
@@ -18157,34 +18194,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)drawnPlayerPan:(UIPanGestureRecognizer *)pan {
     if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
     if (![self drawnActionsAllowed]) return;
-    if ([self isLongPlayerStyle]) {
-        UIView *player = self.drawnExpandedPlayer;
-        if (!player) return;
-        CGPoint tr = [pan translationInView:player];
-        if (pan.state == UIGestureRecognizerStateChanged) {
-            if (!self.longNavShown && tr.y < -28.0 && fabs(tr.y) > fabs(tr.x)) {
-                [self longNavShow];
-            }
-            if (self.longNavShown) {
-                [self longNavUpdateHighlight:[pan locationInView:self.drawnHost]];
-            }
-            return;
-        }
-        if (pan.state == UIGestureRecognizerStateEnded ||
-            pan.state == UIGestureRecognizerStateCancelled ||
-            pan.state == UIGestureRecognizerStateFailed) {
-            if (self.longNavShown) {
-                if (pan.state == UIGestureRecognizerStateEnded)
-                    [self longNavUpdateHighlight:[pan locationInView:self.drawnHost]];
-                else self.longNavHighlighted = -1;
-                [self longNavFinish];
-                return;
-            }
-            // No menu: fall through to horizontal track change.
-        } else {
-            return;
-        }
-    } else if (pan.state != UIGestureRecognizerStateEnded) {
+    if (pan.state != UIGestureRecognizerStateEnded) {
         return;
     }
     // Window-level recognizer (drawn12): pan.view is the
