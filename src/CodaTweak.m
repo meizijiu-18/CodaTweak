@@ -2083,7 +2083,7 @@ static NSString *CodaShortClassName(Class cls) {
     CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, NULL);
     CGContextSaveGState(ctx);
     CGContextClipToRect(ctx, CGRectMake(0, 0, headX, h));
-    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(MAX(headX, 1), 0), 0);
+    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(fmax(headX, 1), 0), 0);
     CGContextRestoreGState();
     CGGradientRelease(grad);
     if (galaxy) {
@@ -2117,7 +2117,7 @@ static NSString *CodaShortClassName(Class cls) {
     // Glowing head.
     CGFloat hr = galaxy ? h * 0.30 : h * 0.20;
     if (self.scrubbing) hr *= 1.35;
-    CGPoint hc = CGPointMake(MIN(headX, w - 2), h / 2.0);
+    CGPoint hc = CGPointMake(fmin(headX, w - 2), h / 2.0);
     NSArray *hcColors = @[(id)[UIColor colorWithRed:1 green:0.75 blue:0.4 alpha:galaxy ? 0.95 : 0.8].CGColor,
                           (id)[UIColor colorWithRed:1 green:0.45 blue:0.2 alpha:0].CGColor];
     CGGradientRef hg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)hcColors, NULL);
