@@ -4816,7 +4816,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.8 测试版18";
+    self.title = @"CodaTweak v2.8";
     return self;
 }
 
