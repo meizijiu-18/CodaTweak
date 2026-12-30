@@ -3304,6 +3304,8 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
 - (void)customBgDisplayCheckWithReason:(NSString *)reason;
 - (void)customBgScheduleDelayedDisplayCheck:(NSString *)reason;
+- (void)customBgHealStuckPresentedOpaqueWithReason:(NSString *)reason;
+- (void)customBgScheduleOpaqueHealWithReason:(NSString *)reason;
 - (void)prepareCustomBgForLaunch;
 - (void)prepareCustomBgForLaunchDeferred:(NSNotification *)note;
 - (void)customBgEarlyApply:(NSNotification *)note;
@@ -5144,7 +5146,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版17";
+    self.title = @"CodaTweak v3.0 测试版18";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -6885,6 +6887,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // visible frame after return (both styles).
         [strongSelf appearanceResumeBurst];
         [strongSelf scheduleCustomBackgroundApply:@"foreground" force:YES];
+        // v3.0 test18: dismissal may complete just after the
+        // foreground notification (share sheet over settings);
+        // delayed heal catches a stuck opaque flag then.
+        [strongSelf customBgScheduleOpaqueHealWithReason:@"foreground"];
         // v1.26 (thirteenth pass): tap the currently selected tab
         // button once, 0.4s after the return, so the UI is back
         // before the tap. The 1s dedupe above guarantees one
@@ -7204,12 +7210,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 - (void)favButtonTapped:(id)sender {
+    // v3.0 test18 diagnostic: tap entry, so a failure log
+    // separates "tap never entered fav path" (no line) from
+    // star-search / activate / panel-detection failures.
+    [self diagLog:@"FG fav tap likeActive=%d title=%@",
+        (int)[MPRemoteCommandCenter sharedCommandCenter]
+            .likeCommand.isActive,
+        self.lastTrackTitle ?: @""];
     UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
     CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
                                          CGRectGetHeight(window.bounds) - 60.0)
                            : CGPointZero;
     [self openNowPlayingAtPoint:point];
-    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO];
+    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO activates:0 starLogged:NO];
 }
 /// Bounded retry (~0.15s, ~2s cap): find the player-page star
 /// in the window accessibility tree and activate it to open
@@ -7221,10 +7234,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)favOpenPanelRetry:(NSInteger)retry
                 starFound:(BOOL)starFound
          panelAlreadyOpen:(BOOL)panelAlreadyOpen
-                activated:(BOOL)activated {
+                activated:(BOOL)activated
+                activates:(NSInteger)activates
+               starLogged:(BOOL)starLogged {
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
     id star = nil;
+    NSString *starSource = @"-";
     BOOL panelOpen = NO;
+    BOOL panelByElement = NO, panelBySelected = NO;
     NSMutableArray<NSString *> *labels = [NSMutableArray array];
     if (window) {
         NSMutableArray<id> *found = [NSMutableArray array];
@@ -7238,11 +7255,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             if (label.length > 0 && labels.count < 80 &&
                 ![labels containsObject:label])
                 [labels addObject:label];
-            if (label && [label containsString:@"关闭收藏到歌单"]) panelOpen = YES;
+            if (label && [label containsString:@"关闭收藏到歌单"]) { panelOpen = YES; panelByElement = YES; }
             NSString *ident = [el respondsToSelector:@selector(accessibilityIdentifier)]
                 ? [el accessibilityIdentifier] : nil;
             if ([ident isEqualToString:@"iPadAddToPlaylistButton"]) {
-                star = el;
+                star = el; starSource = @"ident";
             } else if (!labelStar && label &&
                        [label isEqualToString:@"收藏"] &&
                        [el respondsToSelector:@selector(accessibilityTraits)] &&
@@ -7253,24 +7270,49 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                     labelStar = el;
             }
         }
-        if (!star) star = labelStar;
+        if (!star && labelStar) { star = labelStar; starSource = @"label"; }
         if (star && [star respondsToSelector:@selector(accessibilityTraits)] &&
-            ([star accessibilityTraits] & UIAccessibilityTraitSelected) != 0)
-            panelOpen = YES;
+            ([star accessibilityTraits] & UIAccessibilityTraitSelected) != 0) {
+            panelOpen = YES; panelBySelected = YES;
+        }
+    }
+    NSString *panelSource = panelByElement && panelBySelected
+        ? @"element+selected" : panelByElement ? @"element"
+        : panelBySelected ? @"selected" : @"-";
+    if (star && !starLogged) {
+        CGRect sf = [self accessibilityFrameOf:star];
+        UIAccessibilityTraits traits =
+            [star respondsToSelector:@selector(accessibilityTraits)]
+                ? [star accessibilityTraits] : 0;
+        [self diagLog:@"FG fav star source=%@ frame=%.0f,%.0f %.0fx%.0f traits=0x%llx selected=%d retry=%ld",
+            starSource, sf.origin.x, sf.origin.y,
+            sf.size.width, sf.size.height,
+            (unsigned long long)traits,
+            (int)((traits & UIAccessibilityTraitSelected) != 0),
+            (long)retry];
+        starLogged = YES;
     }
     if (panelOpen) {
-        [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=1 retries=%ld",
-            (int)(star != nil || starFound), (int)(!activated), (int)activated, (long)retry];
+        [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=1 retries=%ld activates=%ld panelSource=%@",
+            (int)(star != nil || starFound), (int)(!activated), (int)activated, (long)retry, (long)activates, panelSource];
         return;
     }
-    if (star && !activated) {
+    // v3.0 test18 safety cap: accessibilityActivate returning
+    // NO used to retry every 0.15s forever (star branch never
+    // checked the retry budget). Cap at 3 activate attempts;
+    // panel detection still runs to the existing ~2s budget.
+    if (star && !activated && activates < 3) {
         BOOL ok = [star respondsToSelector:@selector(accessibilityActivate)] &&
                   [star accessibilityActivate];
+        [self diagLog:@"FG fav activate attempt=%ld ok=%d retry=%ld",
+            (long)(activates + 1), (int)ok, (long)retry];
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [weakSelf favOpenPanelRetry:retry + 1 starFound:YES
-                       panelAlreadyOpen:NO activated:ok];
+                       panelAlreadyOpen:NO activated:ok
+                              activates:activates + 1
+                             starLogged:starLogged];
         });
         return;
     }
@@ -7281,14 +7323,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [weakSelf favOpenPanelRetry:retry + 1
                               starFound:(star != nil || starFound)
                        panelAlreadyOpen:panelAlreadyOpen
-                              activated:activated];
+                              activated:activated
+                              activates:activates
+                             starLogged:starLogged];
         });
         return;
     }
-    [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=0 retries=%ld",
-        (int)(star != nil || starFound), (int)panelAlreadyOpen, (int)activated, (long)retry];
-    if (!star && !starFound)
-        [self diagLog:@"FG fav labels %@", [labels componentsJoinedByString:@" | "]];
+    [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=0 retries=%ld activates=%ld panelSource=%@",
+        (int)(star != nil || starFound), (int)panelAlreadyOpen, (int)activated, (long)retry, (long)activates, panelSource];
+    // v3.0 test18: labels on ANY panelShown=0 (was star-not-
+    // found only), so activated-but-no-panel is classifiable.
+    [self diagLog:@"FG fav labels %@",
+        labels.count ? [labels componentsJoinedByString:@" | "]
+                     : @"(none)"];
 }
 - (void)setMinimalSizeMode:(NSInteger)mode {
     mode = MIN(MAX(mode, 0), 2);
@@ -8952,6 +8999,48 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     });
 }
 
+/// v3.0 test18 fix (owner log 2026-12-31 04:37): after the
+/// diagnostic-export share sheet + compose + background/
+/// foreground, modal-exit fired at +26.3s but NO apply ran
+/// until the tab switch at +30.4s, so the stale-clear /
+/// clear-no-presented inside apply never got a trigger and
+/// presentedOpaque stayed set with presented=nil — dark
+/// opaque system base covered the custom image (page black)
+/// until the tab switch. Heal: flag set + presented chain
+/// empty = stuck; clear it and force an apply with rerender
+/// (existing machinery, reason opaque-heal). Chain non-empty
+/// (login/settings/player up) never clears. Behaviour, not
+/// diagnostic: runs with the diagnostic switch off too; only
+/// the log line is gated by diagLog: as usual.
+- (void)customBgHealStuckPresentedOpaqueWithReason:(NSString *)reason {
+    if (!CodaCustomBgPresentedOpaque) return;
+    if (!self.customBgEnabled || ![self customBgHasImage]) return;
+    if (![self isPortraitInterface]) return;
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    if (!window || !window.rootViewController) return;
+    if (window.rootViewController.presentedViewController) return;
+    if (self.tabBarController.presentedViewController) return;
+    CodaCustomBgPresentedOpaque = NO;
+    [self diagLog:@"FG custom-bg opaque-heal reason=%@ presented=nil opaqueWas=1 rerender=1",
+        reason ?: @"-"];
+    [self scheduleCustomBackgroundApply:@"opaque-heal" force:YES];
+}
+
+/// Delayed heal ~0.5s after a dismissal/modal-exit/foreground
+/// moment, when the dismissal animation is done and the
+/// presented chain has settled. No-op unless the flag is set.
+- (void)customBgScheduleOpaqueHealWithReason:(NSString *)reason {
+    if (!CodaCustomBgPresentedOpaque) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf customBgHealStuckPresentedOpaqueWithReason:reason];
+    });
+}
+
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -8968,6 +9057,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [reason isEqualToString:@"page-appear"] ||
         [reason isEqualToString:@"image-changed"] ||
         [reason isEqualToString:@"transform"] ||
+        [reason isEqualToString:@"opaque-heal"] ||
         [reason isEqualToString:@"switch-on"]) {
         [self customBgDisplayCheckWithReason:
             [@"pre-" stringByAppendingString:reason]];
@@ -9226,6 +9316,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
          [reason isEqualToString:@"panel-dismiss"] ||
          [reason isEqualToString:@"image-changed"] ||
          [reason isEqualToString:@"transform"] ||
+         [reason isEqualToString:@"opaque-heal"] ||
          [reason isEqualToString:@"switch-on"] ||
          [reason isEqualToString:@"switch-on-settled"])) {
         rerender = YES;
@@ -9310,11 +9401,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [reason isEqualToString:@"tab-switch"] ||
         [reason isEqualToString:@"image-changed"] ||
         [reason isEqualToString:@"transform"] ||
+        [reason isEqualToString:@"opaque-heal"] ||
         [reason isEqualToString:@"switch-on"]) {
         [self customBgDisplayCheckWithReason:
             [@"post-" stringByAppendingString:reason]];
     }
-    if ([reason isEqualToString:@"panel-dismiss"]) {
+    if ([reason isEqualToString:@"panel-dismiss"] ||
+        [reason isEqualToString:@"opaque-heal"]) {
         [self customBgScheduleDelayedDisplayCheck:
             @"panel-dismiss-delayed"];
     }
@@ -12072,6 +12165,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
         [strongSelf refreshSettingsEntryButton];
+        // v3.0 test18 safety net: stuck presentedOpaque with an
+        // empty presented chain heals within ~1s even if every
+        // dismissal trigger was missed. Age guard mirrors the
+        // stale-clear: flag set <1s ago may be a presentation
+        // still being established (login panel), never clear.
+        if (CodaCustomBgPresentedOpaque &&
+            CFAbsoluteTimeGetCurrent() -
+                CodaCustomBgPresentedOpaqueSince >= 1.0) {
+            [strongSelf customBgHealStuckPresentedOpaqueWithReason:
+                @"heartbeat"];
+        }
         // v23: keep the two-finger long-press entry attached to
         // the current key window (recovers a window change).
         [strongSelf ensureTwoFingerLongPress];
@@ -15439,6 +15543,10 @@ static void collectAccessibleElementsInView(UIView *view,
         return current;
     }
     if (!modalUp && self.appearanceModalFrozen) {
+        // v3.0 test18: modal exit is the trigger the stuck-
+        // opaque case was missing (share-sheet exit fired no
+        // apply); delayed heal once the chain has settled.
+        [self customBgScheduleOpaqueHealWithReason:@"modal-exit"];
         // v1.33: modal exit is NOT a page change — the
         // page underneath is the same page, so keep the
         // pre-modal verdict and do not open the immediate
@@ -21228,6 +21336,13 @@ static BOOL CodaLensIsIntType(char t) {
     // v2.6 test: new page may carry a fresh system base layer.
     [[CodaTweakManager sharedManager]
         scheduleCustomBackgroundApply:@"page-appear" force:NO];
+    // v3.0 test18: underlying page did-appear after a dismissal
+    // with the opaque flag still set = stuck; heal now (chain
+    // guard inside protects login/settings/player).
+    if (self.presentingViewController == nil) {
+        [[CodaTweakManager sharedManager]
+            customBgHealStuckPresentedOpaqueWithReason:@"page-appear"];
+    }
     // v2.6 panel test: re-assert the opaque presented base in
     // case the panel re-set it after our will-appear ran.
     if (self.presentingViewController != nil) {
