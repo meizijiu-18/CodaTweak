@@ -6152,8 +6152,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// v2.9 test1: 底栏进度 switch + 简洁/星河.
 - (void)barProgressSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setBarProgressEnabled:sender.isOn];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
-                  withRowAnimation:UITableViewRowAnimationAutomatic];
+    // v2.9 test8 fix: animated section reload overlapped rows
+    // below when the style row appeared/disappeared (owner
+    // video). Clean relayout with no row animation.
+    [self.tableView reloadData];
+    [self.tableView layoutIfNeeded];
 }
 - (void)barProgressStyleChanged:(UISegmentedControl *)sender {
     [[CodaTweakManager sharedManager] setBarProgressStyle:sender.selectedSegmentIndex];
