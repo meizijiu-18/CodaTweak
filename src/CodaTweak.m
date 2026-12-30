@@ -2106,9 +2106,9 @@ static NSString *CodaShortClassName(Class cls) {
         c0 = [UIColor colorWithRed:0.22 green:0.24 blue:0.55 alpha:self.darkAppearance ? 0.34 : 0.28];
         c1 = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:self.darkAppearance ? 0.36 : 0.30];
     } else {
-        c0 = self.darkAppearance ? [UIColor colorWithWhite:1.0 alpha:0.06]
-                                 : [UIColor colorWithWhite:0.0 alpha:0.05];
-        c1 = [UIColor colorWithRed:0.93 green:0.28 blue:0.28 alpha:self.darkAppearance ? 0.30 : 0.24];
+        // 旭日: pale warm gradient pink -> orange -> light yellow.
+        c0 = [UIColor colorWithRed:0.98 green:0.55 blue:0.65 alpha:self.darkAppearance ? 0.30 : 0.24];
+        c1 = [UIColor colorWithRed:1.0 green:0.85 blue:0.45 alpha:self.darkAppearance ? 0.34 : 0.28];
     }
     if (galaxy) {
         // 星河 test3: translucent nebula (owner: previous fill too
@@ -2132,9 +2132,11 @@ static NSString *CodaShortClassName(Class cls) {
         // head stays at headX.
         CGFloat fade = MIN(12.0, MAX(w - headX, 0.0));
         CGFloat total = headX + fade;
-        UIColor *cClear = [UIColor colorWithRed:0.93 green:0.28 blue:0.28 alpha:0];
-        NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor, (id)cClear.CGColor];
-        CGFloat locs[3] = {0.0, total > 0 ? headX / total : 1.0, 1.0};
+        UIColor *cMid = [UIColor colorWithRed:1.0 green:0.62 blue:0.35 alpha:self.darkAppearance ? 0.32 : 0.26];
+        UIColor *cClear = [UIColor colorWithRed:1.0 green:0.85 blue:0.45 alpha:0];
+        NSArray *colors = @[(id)c0.CGColor, (id)cMid.CGColor, (id)c1.CGColor, (id)cClear.CGColor];
+        CGFloat headLoc = total > 0 ? headX / total : 1.0;
+        CGFloat locs[4] = {0.0, headLoc * 0.55, headLoc, 1.0};
         CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, locs);
         CGContextSaveGState(ctx);
         CGContextClipToRect(ctx, CGRectMake(0, 0, total, h));
@@ -2180,19 +2182,7 @@ static NSString *CodaShortClassName(Class cls) {
         // reference video was the owner's screen-recording pointer).
         // Only translucent nebula + star specks, soft fading front.
     }
-    if (!galaxy) {
-        // 旭日 glowing head at the progress point.
-        CGFloat hr = h * 0.20;
-        if (self.scrubbing) hr *= 1.35;
-        CGPoint hc = CGPointMake(fmin(headX, w - 2), h / 2.0);
-        NSArray *hcColors = @[(id)[UIColor colorWithRed:1 green:0.75 blue:0.4 alpha:0.8].CGColor,
-                              (id)[UIColor colorWithRed:1 green:0.45 blue:0.2 alpha:0].CGColor];
-        CGGradientRef hg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)hcColors, NULL);
-        CGContextDrawRadialGradient(ctx, hg, hc, 0, hc, hr * 2.2, 0);
-        CGGradientRelease(hg);
-        [[UIColor colorWithRed:1 green:0.85 blue:0.6 alpha:0.95] setFill];
-        CGContextFillEllipseInRect(ctx, CGRectMake(hc.x - hr * 0.45, hc.y - hr * 0.45, hr * 0.9, hr * 0.9));
-    }
+    // 旭日 test4: no glowing dot/head, warm gradient only (owner).
     CGColorSpaceRelease(cs);
 }
 @end
