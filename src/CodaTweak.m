@@ -5111,7 +5111,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版12";
+    self.title = @"CodaTweak v3.0 测试版13";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7149,7 +7149,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     double dt = self.minimalMorphLast > 0
         ? MIN(now - self.minimalMorphLast, 1.0 / 30.0) : 1.0 / 60.0;
     self.minimalMorphLast = now;
-    double stiffness = pow(2.0 * M_PI / 0.68, 2.0);
+    double stiffness = pow(2.0 * M_PI / 0.55, 2.0);
     double damping = 2.0 * 0.92 * sqrt(stiffness);
     double accel = stiffness * (1.0 - self.minimalMorphP)
                  - damping * self.minimalMorphV;
