@@ -2103,8 +2103,9 @@ static NSString *CodaShortClassName(Class cls) {
     UIColor *c0, *c1;
     if (galaxy) {
         // 星河: deep blue-purple nebula, no 旭日 pink base.
-        c0 = [UIColor colorWithRed:0.22 green:0.24 blue:0.55 alpha:self.darkAppearance ? 0.34 : 0.28];
-        c1 = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:self.darkAppearance ? 0.36 : 0.30];
+        // test6: lighter than 旭日 (owner: galaxy still too opaque).
+        c0 = [UIColor colorWithRed:0.22 green:0.24 blue:0.55 alpha:self.darkAppearance ? 0.26 : 0.20];
+        c1 = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:self.darkAppearance ? 0.28 : 0.22];
     } else {
         // 旭日: pale warm gradient pink -> orange -> light yellow.
         c0 = [UIColor colorWithRed:0.98 green:0.55 blue:0.65 alpha:self.darkAppearance ? 0.30 : 0.24];
@@ -2158,7 +2159,7 @@ static NSString *CodaShortClassName(Class cls) {
             BOOL violet = (i % 2 == 0);
             NSArray *nc = @[(id)[UIColor colorWithRed:violet ? 0.55 : 0.20
                                                 green:violet ? 0.30 : 0.45
-                                                 blue:1.0 alpha:0.08].CGColor,
+                                                 blue:1.0 alpha:0.05].CGColor,
                             (id)[UIColor colorWithRed:0.2 green:0.2 blue:0.8 alpha:0].CGColor];
             CGGradientRef ng = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)nc, NULL);
             CGContextDrawRadialGradient(ctx, ng, CGPointMake(nx, ny), 0, CGPointMake(nx, ny), nr, 0);
@@ -5038,7 +5039,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版5";
+    self.title = @"CodaTweak v2.9 测试版6";
     return self;
 }
 
