@@ -2050,6 +2050,8 @@ static NSString *CodaShortClassName(Class cls) {
 /// glowing orange head; 2=星河 deep blue-purple nebula fill with
 /// fine star specks + orange glowing comet head (simple smile),
 /// independent of 旭日, no pink base.
+static void CodaLaunchCrumb(NSString *step);
+
 @interface CodaBarProgressView : UIView
 @property (nonatomic, assign) CGFloat fraction;
 @property (nonatomic, assign) NSInteger progressStyle;
@@ -5099,7 +5101,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版8";
+    self.title = @"CodaTweak v3.0 测试版9";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -6549,7 +6551,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (key.rootViewController) {
         tabs = [[self class] tabBarControllerIn:key.rootViewController];
     }
-    if (!tabs) return; // not ready yet; the retry timer / next activation retries
+    if (!tabs) { CodaLaunchCrumb(@"install no-tabs"); return; }
+    CodaLaunchCrumb([NSString stringWithFormat:@"install tabs style=%@", [self readStyle]]);
     self.tabBarController = tabs;
 
     // v23/v24: attach the two-finger long-press entry (one
@@ -6560,7 +6563,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // (same one-per-window pattern; the delegate gates them to
     // touches beginning inside the capsule).
     [self ensureCapsuleWindowRecognizers];
+    CodaLaunchCrumb(@"applyCurrentStyle begin");
     [self applyCurrentStyle];
+    CodaLaunchCrumb(@"applyCurrentStyle end");
     // v2.6 test: custom background (portrait only, throttled).
     [self scheduleCustomBackgroundApply:@"install" force:NO];
 }
@@ -8238,8 +8243,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     static BOOL done = NO;
     if (done) return;
     done = YES;
+    CodaLaunchCrumb(@"custom-bg prep begin");
     [self diagLog:@"FG custom-bg launch-prep deferred"];
     [self prepareCustomBgForLaunch];
+    CodaLaunchCrumb(@"custom-bg prep end");
 }
 
 /// Window-visible / did-become-active, registered before the
@@ -8364,6 +8371,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         CFAbsoluteTimeGetCurrent() - CodaCustomBgPresentedOpaqueSince];
 }
 - (void)applyCustomBackgroundWithReason:(NSString *)reason {
+    CodaLaunchCrumb([NSString stringWithFormat:@"custom-bg apply begin reason=%@", reason ?: @"-"]);
     [self customBgClearStalePresentedOpaqueWithReason:reason];
     self.customBgLastApplyTime = CFAbsoluteTimeGetCurrent();
     if (![self isPortraitInterface]) {
@@ -10706,7 +10714,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.miniPlayHeightConstraint.constant = play;
     [self applyPlayButtonState];
     [self.barRow setNeedsLayout];
-    [self.barRow layoutIfNeeded];
     BOOL wantShrinkLink = minimal && self.minimalShrinkEnabled;
     if (wantShrinkLink && !self.minimalShrinkLink) {
         self.minimalShrinkLink = [CADisplayLink displayLinkWithTarget:self
@@ -10719,6 +10726,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.minimalShrinkAnchorValid = NO;
     }
     if (minimal) {
+        CodaLaunchCrumb(@"minimal surfaces apply");
         [self diagLog:@"FG long-player surfaces apply homeHidden=%d libraryHidden=%d capsuleHidden=%d capsuleAlpha=%.2f nativeHidden=%d nativeAlpha=%.2f",
             (int)self.homeContainer.hidden,
             (int)self.libraryContainer.hidden,
@@ -10846,7 +10854,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         ];
         [NSLayoutConstraint activateConstraints:self.barHostWindowConstraints];
         [self.barHost setNeedsLayout];
-        [self.barHost layoutIfNeeded];
     }
     [self applyBarRowStyleLayout];
     [self safariUpdateAppearance];
@@ -20682,16 +20689,41 @@ static void CodaInstallCustomBgColorSwizzle(void) {
     });
 }
 
+
+#pragma mark - Launch breadcrumbs (v3.0 test9 diagnostic)
+// Owner test7/test8: scene-create watchdog, main thread stuck
+// in SwiftUI first commit, no plugin frames. In-memory diag log
+// dies with the process, so launch steps are persisted to
+// defaults synchronously (few lines, launch phase only) and
+// replayed into the log on the next launch.
+static CFAbsoluteTime gLaunchCrumbT0 = 0;
+static NSMutableArray<NSString *> *gLaunchCrumbs = nil;
+static BOOL gLaunchCrumbDone = NO;
+static void CodaLaunchCrumb(NSString *step) {
+    if (gLaunchCrumbDone) return;
+    if (!gLaunchCrumbs) { gLaunchCrumbs = [NSMutableArray array]; gLaunchCrumbT0 = CFAbsoluteTimeGetCurrent(); }
+    if (gLaunchCrumbs.count >= 48) return;
+    [gLaunchCrumbs addObject:[NSString stringWithFormat:@"+%.3fs %@",
+        CFAbsoluteTimeGetCurrent() - gLaunchCrumbT0, step]];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:[gLaunchCrumbs copy] forKey:@"CodaTweakLaunchCrumbs"];
+    [d synchronize];
+}
+
 #pragma mark - Constructor (entry point)
 
 __attribute__((constructor)) static void CodaTweakInit(void) {
     @autoreleasepool {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
+        for (NSString *line in [[NSUserDefaults standardUserDefaults]
+                 arrayForKey:@"CodaTweakLaunchCrumbs"] ?: @[])
+            [manager diagLogBreadcrumb:@"CRUMB prev-launch %@", line];
+        CodaLaunchCrumb(@"constructor begin");
         // UI gate: executable name only (v25 — the bundle-ID gate is gone).
         // Playback addresses are resolved at runtime from the running
         // binary's own symbol table, so the bar still appears (and
         // playback still works) in builds other than build 15.
-        if (![manager checkTargetApp]) return;
+        if (![manager checkTargetApp]) { CodaLaunchCrumb(@"constructor not-target"); return; }
         manager.enabled = YES;
         // v2.8 test1: EQ hooks before any deck engine is built.
         CodaInstallEqualizerHooks();
@@ -20725,6 +20757,21 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         if (lastAcc) [manager diagLogBreadcrumb:@"CRUMB last accessory: %@", lastAcc];
 
         NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidFinishLaunchingNotification
+                            object:nil queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *n) {
+            CodaLaunchCrumb(@"didFinishLaunching");
+            __block CADisplayLink *link = [CADisplayLink displayLinkWithTarget:[NSBlockOperation blockOperationWithBlock:^{
+                CodaLaunchCrumb(@"first-frame");
+                [link invalidate]; link = nil;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    CodaLaunchCrumb(@"launch-phase end");
+                    gLaunchCrumbDone = YES;
+                });
+            }] selector:@selector(main)];
+            [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }];
         [center addObserver:manager
                    selector:@selector(prepareCustomBgForLaunchDeferred:)
                        name:UIApplicationDidFinishLaunchingNotification
@@ -20774,6 +20821,7 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         // Install on the main queue, and keep retrying briefly in case
         // the app sets up its root view controller late (v1 fix).
         dispatch_async(dispatch_get_main_queue(), ^{
+            CodaLaunchCrumb(@"main-queue begin");
             // test16: deferred custom-bg launch prep (once;
             // no-op if DidFinishLaunching already ran it).
             [manager prepareCustomBgForLaunchDeferred:nil];
@@ -20792,7 +20840,6 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             // TRACE BUILD: start the trace now if the diagnostic
             // log was already ON (it persists across launches);
             // otherwise traceStart runs when the switch is flipped.
-            if (manager.diagLogEnabled) { [manager traceStart]; }
             [manager startInstallRetryTimer];
             // v2.6 test4: if a window already exists, put the
             // image in now instead of waiting for the tab bar
@@ -20801,13 +20848,24 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
                 [manager isPortraitInterface]) {
                 [manager applyCustomBackgroundWithReason:@"launch-early"];
             }
+            CodaLaunchCrumb(@"installIfNeeded begin");
             [manager installIfNeeded];
-            // Test (autoplay mode): launch entry auto-play
-            // for 首次进入 / 每次打开, once per launch.
-            [manager scheduleAutoPlayForEntry:@"launch"];
-            // Poll for the Settings page so its nav bar gets the
-            // "x插件" entry button (v3) — backup to the swizzle.
-            [manager startSettingsEntryTimer];
+            CodaLaunchCrumb(@"installIfNeeded end");
+            // v3.0 test9: non-essential launch work deferred
+            // past first frame — trace symbol scan, 1s heartbeat
+            // (full-tree maintain sweeps) and the launch autoplay
+            // attempt none of these need to run inside the
+            // scene-create window.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                CodaLaunchCrumb(@"deferred-work begin");
+                if (manager.diagLogEnabled) { [manager traceStart]; }
+                [manager scheduleAutoPlayForEntry:@"launch"];
+                [manager startSettingsEntryTimer];
+                CodaLaunchCrumb(@"deferred-work end");
+            });
+            CodaLaunchCrumb(@"main-queue end");
         });
+        CodaLaunchCrumb(@"constructor end");
     }
 }
