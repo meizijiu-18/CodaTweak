@@ -2766,6 +2766,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
 @property (nonatomic, weak) UIView *miniContent;
 @property (nonatomic, weak) UIView *miniTexts;
+@property (nonatomic, strong) NSLayoutConstraint *miniTextsTrailingConstraint;
 @property (nonatomic, weak) UIImageView *coverView;
 @property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
@@ -10760,9 +10761,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         ? contentW - play - 6.0 - self.miniCoverLeadingConstraint.constant - cover
         : self.miniTexts.bounds.size.width;
     if (textW < 0) textW = 0;
+    // test11: scaled-down text (small) used to end ~14% short
+    // of the play button (owner screenshot: right side cut a
+    // section early, big empty gap). Widen the layout frame
+    // by 1/scale so the VISUAL right edge lands at the normal
+    // gap before the play button; marquee/truncation range
+    // follows the widened frame, scaled back to textW.
+    CGFloat frameW = textScale > 0 ? textW / textScale : textW;
+    self.miniTextsTrailingConstraint.constant =
+        2.0 + (frameW - textW);
     self.miniTexts.transform = CGAffineTransformConcat(
         CGAffineTransformMakeScale(textScale, textScale),
-        CGAffineTransformMakeTranslation(-(1.0 - textScale) * textW / 2.0, 0));
+        CGAffineTransformMakeTranslation(-(1.0 - textScale) * frameW / 2.0, 0));
     // Play glyph likewise: minimal keeps the 18pt glyph and
     // scales the button, no point-size jump mid-transition.
     CGFloat playScale = minimal ? (big ? 1.0 : (14.5 / 18.0)) : 1.0;
@@ -11083,7 +11093,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (self.miniCoverHeightConstraint = [cover.heightAnchor constraintEqualToConstant:kCoverSize]),
 
         [texts.leadingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:8],
-        [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:2],
+        (self.miniTextsTrailingConstraint = [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:2]),
         [texts.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
 
         [playPause.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
