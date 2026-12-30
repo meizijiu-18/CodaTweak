@@ -959,6 +959,7 @@ static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
 static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabled";
 static NSString * const kMinimalCircularCoverDefaultsKey = @"CodaTweakMinimalCircularCover";
 static NSString * const kMinimalSmallDefaultsKey = @"CodaTweakMinimalSmall";
+static NSString * const kMinimalShrinkDefaultsKey = @"CodaTweakMinimalShrinkOnScroll";
 // Test (autoplay mode): 自动播放 selection, default 关闭.
 // 0=关闭, 1=首次进入自动播放 (once per process launch),
 // 2=每次打开自动播放 (launch + every foreground return).
@@ -2574,6 +2575,12 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) BOOL barLyricsEnabled;
 @property (nonatomic, assign) BOOL minimalCircularCoverEnabled;
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
+@property (nonatomic, assign) BOOL minimalShrinkEnabled;
+@property (nonatomic, assign) BOOL minimalShrunk;
+@property (nonatomic, strong) CADisplayLink *minimalShrinkLink;
+@property (nonatomic, weak) UIScrollView *minimalShrinkScrollView;
+@property (nonatomic, assign) CGFloat minimalShrinkAnchorOffset;
+@property (nonatomic, assign) BOOL minimalShrinkAnchorValid;
 @property (nonatomic, assign) BOOL barProgressEnabled;
 @property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1旭日 2星河
 @property (nonatomic, strong) CADisplayLink *barProgressLink;
@@ -5168,7 +5175,7 @@ static void CodaInstallEqualizerHooks(void) {
     [manager setStyle:author ? kStyleScrollCollapse : kStyleOriginal];
     [manager setAutoPlayMode:author ? 2 : 0];
     [manager setBarLyricsEnabled:NO];
-    if (!author) { [manager setMinimalCircularCoverEnabled:NO]; [manager setMinimalSmallEnabled:NO]; }
+    if (!author) { [manager setMinimalCircularCoverEnabled:NO]; [manager setMinimalSmallEnabled:NO]; [manager setMinimalShrinkEnabled:NO]; }
     [manager setExploreTopSearchEnabled:author];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setObject:@[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0] forKey:kEQGainsDefaultsKey];
@@ -5323,7 +5330,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // log switch, clear, copy to clipboard.
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
-    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 3 : 1;
+    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 4 : 1;
     if (section == 1) return [[CodaTweakManager sharedManager] barProgressEnabled] ? 7 : 6; // + 底栏进度 (+简洁/星河)
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
@@ -5763,11 +5770,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (indexPath.section == 0 && indexPath.row >= 1) {
         BOOL smallRow = indexPath.row == 2;
+        BOOL shrinkRow = indexPath.row == 3;
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaCircularCoverCell"];
         if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                                   reuseIdentifier:@"CodaCircularCoverCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = smallRow ? @"小号" : @"圆形封面";
+        cell.textLabel.text = shrinkRow ? @"下滑缩小" : (smallRow ? @"小号" : @"圆形封面");
         cell.accessoryType = UITableViewCellAccessoryNone;
         UISwitch *sw = (UISwitch *)cell.accessoryView;
         if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
@@ -5775,10 +5783,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = sw;
         }
         [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
-        [sw addTarget:self action:(smallRow ? @selector(minimalSmallSwitchChanged:)
-                                            : @selector(minimalCircularCoverSwitchChanged:))
+        [sw addTarget:self action:(shrinkRow ? @selector(minimalShrinkSwitchChanged:)
+                                   : smallRow ? @selector(minimalSmallSwitchChanged:)
+                                              : @selector(minimalCircularCoverSwitchChanged:))
      forControlEvents:UIControlEventValueChanged];
-        sw.on = smallRow ? [[CodaTweakManager sharedManager] minimalSmallEnabled]
+        sw.on = shrinkRow ? [[CodaTweakManager sharedManager] minimalShrinkEnabled]
+              : smallRow ? [[CodaTweakManager sharedManager] minimalSmallEnabled]
                          : [[CodaTweakManager sharedManager] minimalCircularCoverEnabled];
         return cell;
     }
@@ -6276,6 +6286,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)minimalSmallSwitchChanged:(UISwitch *)sender {
     [[CodaTweakManager sharedManager] setMinimalSmallEnabled:sender.isOn];
 }
+- (void)minimalShrinkSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setMinimalShrinkEnabled:sender.isOn];
+}
 
 #pragma mark - Style change
 
@@ -6342,6 +6355,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         manager.minimalCircularCoverEnabled = circCover ? [circCover boolValue] : NO;
         id minSmall = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalSmallDefaultsKey];
         manager.minimalSmallEnabled = minSmall ? [minSmall boolValue] : NO;
+        id minShrink = [[NSUserDefaults standardUserDefaults] objectForKey:kMinimalShrinkDefaultsKey];
+        manager.minimalShrinkEnabled = minShrink ? [minShrink boolValue] : NO;
         // v2.9 test2: 底栏进度 default OFF, style default 简洁.
         // Migrate test1 choice: old 0 (简洁 effect) -> 旭日 (1),
         // old 1 (星河) -> 星河 (2); never chosen -> 简洁 (0).
@@ -6945,6 +6960,47 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self diagLog:@"FG minimal small %@", enabled ? @"on" : @"off"];
     [self applyBarRowStyleLayout];
+}
+- (void)setMinimalShrinkEnabled:(BOOL)enabled {
+    _minimalShrinkEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kMinimalShrinkDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self diagLog:@"FG minimal shrink-on-scroll %@", enabled ? @"on" : @"off"];
+    if (!enabled) self.minimalShrunk = NO;
+    self.minimalShrinkAnchorValid = NO;
+    [self applyBarRowStyleLayout];
+}
+/// 下滑缩小: page scrolling down (offset grows) shrinks the
+/// minimal player to small size; scrolling up grows it back.
+/// 小号 on = always small; both off = always big.
+- (void)minimalShrinkTick:(CADisplayLink *)link {
+    if (![self isLongPlayerStyle] || !self.minimalShrinkEnabled ||
+        ![self isPortraitInterface] ||
+        self.tabBarController.presentedViewController) return;
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    if (!scroll) { self.minimalShrinkAnchorValid = NO; return; }
+    CGFloat offset = scroll.contentOffset.y;
+    if (scroll != self.minimalShrinkScrollView || !self.minimalShrinkAnchorValid) {
+        self.minimalShrinkScrollView = scroll;
+        self.minimalShrinkAnchorOffset = offset;
+        self.minimalShrinkAnchorValid = YES;
+        return;
+    }
+    CGFloat delta = offset - self.minimalShrinkAnchorOffset;
+    BOOL target = self.minimalShrunk;
+    if (delta > 24.0) target = YES;
+    else if (delta < -24.0) target = NO;
+    else return;
+    self.minimalShrinkAnchorOffset = offset;
+    if (target == self.minimalShrunk) return;
+    self.minimalShrunk = target;
+    [self diagLog:@"FG minimal shrink %@ offY=%.0f", target ? @"small" : @"big", offset];
+    [UIView animateWithDuration:0.38 delay:0
+        usingSpringWithDamping:0.86 initialSpringVelocity:0.2
+        options:UIViewAnimationOptionAllowUserInteraction |
+                UIViewAnimationOptionBeginFromCurrentState
+        animations:^{ [self applyBarRowStyleLayout]; }
+        completion:nil];
 }
 
 
@@ -10520,7 +10576,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.middleTrailingNormal.active = !minimal;
     self.middleLeadingMinimal.active = minimal;
     self.middleTrailingMinimal.active = minimal;
-    BOOL big = minimal && !self.minimalSmallEnabled;
+    BOOL big = minimal && !self.minimalSmallEnabled && !self.minimalShrunk;
     CGFloat h = big ? 60.0 : kBarHeight;
     self.barRowHeightConstraint.constant = h;
     self.middleHeightConstraint.constant = h;
@@ -10547,6 +10603,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self applyPlayButtonState];
     [self.barRow setNeedsLayout];
     [self.barRow layoutIfNeeded];
+    BOOL wantShrinkLink = minimal && self.minimalShrinkEnabled;
+    if (wantShrinkLink && !self.minimalShrinkLink) {
+        self.minimalShrinkLink = [CADisplayLink displayLinkWithTarget:self
+            selector:@selector(minimalShrinkTick:)];
+        [self.minimalShrinkLink addToRunLoop:[NSRunLoop mainRunLoop]
+                                     forMode:NSRunLoopCommonModes];
+    } else if (!wantShrinkLink && self.minimalShrinkLink) {
+        [self.minimalShrinkLink invalidate];
+        self.minimalShrinkLink = nil;
+        self.minimalShrinkAnchorValid = NO;
+    }
     if (minimal) {
         [self diagLog:@"FG long-player surfaces apply homeHidden=%d libraryHidden=%d capsuleHidden=%d capsuleAlpha=%.2f nativeHidden=%d nativeAlpha=%.2f",
             (int)self.homeContainer.hidden,
@@ -12587,7 +12654,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             // stays exactly as before.
             UIImageSymbolConfiguration *config =
                 [UIImageSymbolConfiguration
-                    configurationWithPointSize:(drawn ? 15.5 : (([self isLongPlayerStyle] && !self.minimalSmallEnabled) ? 18.0 : 14.5))
+                    configurationWithPointSize:(drawn ? 15.5 : (([self isLongPlayerStyle] && !self.minimalSmallEnabled && !self.minimalShrunk) ? 18.0 : 14.5))
                                         weight:UIImageSymbolWeightRegular];
             image = [image imageByApplyingSymbolConfiguration:config];
             [button setImage:image forState:UIControlStateNormal];
