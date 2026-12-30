@@ -2670,6 +2670,8 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) CGFloat customBgLuminanceBlur;
 @property (nonatomic, assign) CFAbsoluteTime customBgLastApplyTime;
 @property (nonatomic, assign) CFAbsoluteTime customBgLastDropLogTime;
+@property (nonatomic, copy) NSString *customBgLastCheckSignature;
+@property (nonatomic, assign) CFAbsoluteTime customBgLastCheckTime;
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
 @property (nonatomic, assign) BOOL customBgPendingRerender;
 @property (nonatomic, assign) CFAbsoluteTime customBgLaunchT0;
@@ -3300,6 +3302,8 @@ static void collectAccessibleElementsInView(UIView *view,
 - (UIImage *)customBgStoredImage;
 - (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy;
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
+- (void)customBgDisplayCheckWithReason:(NSString *)reason;
+- (void)customBgScheduleDelayedDisplayCheck:(NSString *)reason;
 - (void)prepareCustomBgForLaunch;
 - (void)prepareCustomBgForLaunchDeferred:(NSNotification *)note;
 - (void)customBgEarlyApply:(NSNotification *)note;
@@ -5140,7 +5144,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版16";
+    self.title = @"CodaTweak v3.0 测试版17";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -5417,7 +5421,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // User 2026-12-17: 插件仓库 / 检查更新 below 小组件, above 诊断日志.
     if (section == 3) return 2; // 插件仓库 + 检查更新
     if (section == 4)
-        return [[CodaTweakManager sharedManager] diagLogEnabled] ? 4 : 3;
+        return [[CodaTweakManager sharedManager] diagLogEnabled] ? 5 : 4; // + 导出 (test17)
     // Bottom card (owner 2026-12-27): 立即刷新 + 共享组 above
     // 小组件日志开关 / 清空小组件日志 / 复制小组件日志.
     return 5;
@@ -5592,6 +5596,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.textLabel.textColor = [UIColor systemBlueColor];
             cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
+            return cell;
+        }
+        if (diagRow == 4) {
+            // v3.0 test17 (owner): export the full diagnostic
+            // log as a .txt file via the system share sheet.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = @"导出";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.accessoryView = nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
@@ -6082,6 +6098,44 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             strongSelf.copyFeedbackShown = NO;
             [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
         });
+    }
+    if (indexPath.section == 4 && diagRow == 4) {
+        // v3.0 test17 (owner): write the full diagnostic log
+        // to a UTF-8 .txt in tmp and share/save it directly.
+        // Empty log exports the placeholder line, never a
+        // silent no-op; write errors go to the diagnostic log.
+        CodaTweakManager *manager = [CodaTweakManager sharedManager];
+        NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+        fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        fmt.dateFormat = @"yyyyMMdd-HHmm";
+        NSString *fileName = [NSString stringWithFormat:
+            @"CodaTweak-诊断日志-%@.txt",
+            [fmt stringFromDate:[NSDate date]]];
+        [manager diagLog:@"FG diag-export file=%@ lines=%lu",
+            fileName, (unsigned long)manager.diagLogLines.count];
+        NSString *text = [manager diagLogFullText];
+        NSString *path = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:fileName];
+        NSError *writeError = nil;
+        if (![text writeToFile:path atomically:YES
+                      encoding:NSUTF8StringEncoding
+                         error:&writeError]) {
+            [manager diagLog:@"FG diag-export error=%@",
+                writeError.localizedDescription ?: @"unknown"];
+            return;
+        }
+        UIActivityViewController *share =
+            [[UIActivityViewController alloc]
+                initWithActivityItems:@[[NSURL fileURLWithPath:path]]
+                applicationActivities:nil];
+        // iPad popover anchor (crashes without one there).
+        UITableViewCell *cell =
+            [tableView cellForRowAtIndexPath:indexPath];
+        share.popoverPresentationController.sourceView =
+            cell ?: tableView;
+        share.popoverPresentationController.sourceRect =
+            cell ? cell.bounds : tableView.bounds;
+        [self presentViewController:share animated:YES completion:nil];
     }
 }
 
@@ -7425,7 +7479,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         CGAffineTransformMakeScale(playScale, playScale);
     [self.barRow.superview layoutIfNeeded];
     self.minimalMorphFrame++;
-    if (self.minimalMorphFrame % 4 == 0 || done)
+    // test17 log trim: start + final line only, no per-frame spam.
+    if (done)
         [self diagLog:@"FG minimal morph f=%ld p=%.3f h=%.2f radius=%.2f cover=%.2f coverR=%.2f inset=%.2f",
             (long)self.minimalMorphFrame, p, h,
             self.middleCapsule.layer.cornerRadius, cover,
@@ -8708,6 +8763,193 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         window.bounds.size.width, window.bounds.size.height];
 }
 
+
+/// v3.0 test17 diagnostic (owner: custom bg sometimes not
+/// displayed until a tab switch, but the test16 log could not
+/// prove it — every apply line said ready=1). Records the
+/// ACTUAL display state at panel-dismiss return, page appear,
+/// just before / at tab switch, and ~0.5s after panel dismiss:
+/// image view in window / hidden / alpha / frame, presented
+/// opaque flag, what +systemBackgroundColor currently returns
+/// (clear vs real), and the topmost page-sized opaque neutral
+/// base (or SwiftUI drawing layer) covering the page centre
+/// above the image. One line per check moment; verdict=
+/// ANOMALY(...) when the image is ready but apparently
+/// covered / not in window / alpha off / opaque flag stuck.
+/// Diagnostic only — apply/rerender/opaque logic untouched,
+/// no backing view.
+- (void)customBgDisplayCheckWithReason:(NSString *)reason {
+    if (!self.customBgEnabled || ![self customBgHasImage]) return;
+    if (![self isPortraitInterface]) return;
+    if (!self.customBgFirstApplyLogged) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL keyMoment = [reason containsString:@"panel-dismiss"] ||
+        [reason isEqualToString:@"tab-switch-before"];
+    // Page-appear checks are frequent; at most one per 1.5s.
+    if (!keyMoment &&
+        [reason containsString:@"page-appear"] &&
+        now - self.customBgLastCheckTime < 1.5) return;
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    if (!window || !window.rootViewController) {
+        [self diagLog:@"FG custom-bg check reason=%@ verdict=ANOMALY(no-window)",
+            reason ?: @"-"];
+        return;
+    }
+    UIImageView *img = self.customBgImageView;
+    UIViewController *presented =
+        window.rootViewController.presentedViewController;
+    UIViewController *top = window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    NSMutableArray<UIView *> *presentedRoots = [NSMutableArray array];
+    for (UIViewController *vc = presented; vc;
+         vc = vc.presentedViewController) {
+        if (vc.view) [presentedRoots addObject:vc.view];
+    }
+    // Page under a presented panel is not what the owner
+    // sees; only the panel-dismiss return checks that state.
+    if (presented && !keyMoment) return;
+    BOOL imgInWin = img && img.superview == window &&
+        img.window == window;
+    BOOL hasImg = img && img.image != nil;
+    CGFloat sysAlpha = -1;
+    UIColor *sysBg = [[UIColor systemBackgroundColor]
+        resolvedColorWithTraitCollection:window.traitCollection];
+    if (sysBg) [sysBg getRed:NULL green:NULL blue:NULL alpha:&sysAlpha];
+    // Topmost covering candidate: front-to-back walk above the
+    // image, page-sized, covering the window centre, opaque
+    // neutral base colour or a SwiftUI drawing/graphics layer.
+    NSString *coverDesc = @"none";
+    NSString *coverKind = @"-";
+    CGRect coverFrame = CGRectZero;
+    CGFloat coverBgAlpha = -1, coverLayerAlpha = -1;
+    CGPoint centre = CGPointMake(window.bounds.size.width / 2.0,
+                                 window.bounds.size.height / 2.0);
+    NSMutableArray<UIView *> *stack = [NSMutableArray array];
+    for (UIView *sub in window.subviews) {
+        if (sub == img || sub == self.customBgBlurPreviewView ||
+            sub == self.customBgPanel) continue;
+        if ([presentedRoots containsObject:sub]) continue;
+        [stack addObject:sub];
+    }
+    NSInteger visited = 0;
+    while (stack.count > 0 && visited < 2500) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        visited++;
+        if (view.hidden || view.alpha < 0.02) continue;
+        NSString *cls = NSStringFromClass([view class]);
+        if (view == self.barHost || view == self.drawnHost ||
+            view == self.customBgPanel ||
+            [view isKindOfClass:[UITableViewCell class]] ||
+            [view isKindOfClass:[UICollectionViewCell class]] ||
+            [view isKindOfClass:[UIControl class]] ||
+            [view isKindOfClass:[UILabel class]] ||
+            [view isKindOfClass:[UINavigationBar class]] ||
+            [view isKindOfClass:[UITabBar class]] ||
+            [view isKindOfClass:[UIToolbar class]] ||
+            [cls hasPrefix:@"CodaPassthrough"] ||
+            [cls hasPrefix:@"CodaMarquee"] ||
+            [cls hasPrefix:@"CodaBarHost"] ||
+            [cls containsString:@"Alert"]) {
+            continue;
+        }
+        CGRect frameInWin = [view convertRect:view.bounds
+                                       toView:window];
+        BOOL pageSized =
+            frameInWin.size.width >= window.bounds.size.width * 0.85 &&
+            frameInWin.size.height >= window.bounds.size.height * 0.5 &&
+            CGRectContainsPoint(frameInWin, centre);
+        if (pageSized) {
+            UIColor *bg = view.backgroundColor;
+            UIColor *layerBg = view.layer.backgroundColor
+                ? [UIColor colorWithCGColor:view.layer.backgroundColor]
+                : nil;
+            BOOL base = [self customBgColorIsSystemBase:bg
+                                                  trait:window.traitCollection] ||
+                        [self customBgColorIsSystemBase:layerBg
+                                                  trait:window.traitCollection];
+            BOOL drawing = [cls containsString:@"Drawing"] ||
+                           [cls containsString:@"Graphics"];
+            if (base || drawing) {
+                coverDesc = CodaShortClassName([view class]);
+                coverKind = base ? @"base" : @"drawing";
+                coverFrame = frameInWin;
+                coverBgAlpha = -1; coverLayerAlpha = -1;
+                if (bg) [[bg resolvedColorWithTraitCollection:
+                            window.traitCollection]
+                    getRed:NULL green:NULL blue:NULL alpha:&coverBgAlpha];
+                if (layerBg) [[layerBg resolvedColorWithTraitCollection:
+                            window.traitCollection]
+                    getRed:NULL green:NULL blue:NULL alpha:&coverLayerAlpha];
+                break;
+            }
+        }
+        // Front subviews first: push back-to-front.
+        for (UIView *sub in view.subviews) {
+            if (sub == img || sub == self.customBgBlurPreviewView) continue;
+            if ([presentedRoots containsObject:sub]) continue;
+            [stack addObject:sub];
+        }
+    }
+    NSMutableArray<NSString *> *bad = [NSMutableArray array];
+    if (!imgInWin) [bad addObject:@"img-not-in-window"];
+    if (img && img.hidden) [bad addObject:@"img-hidden"];
+    if (!hasImg) [bad addObject:@"no-image"];
+    if (img && fabs(img.alpha - self.customBgOpacity) > 0.01)
+        [bad addObject:@"alpha"];
+    if (!CodaCustomBgClearSystemBase) [bad addObject:@"clear-flag-off"];
+    if (CodaCustomBgPresentedOpaque && !presented)
+        [bad addObject:@"opaque-stuck"];
+    if (![coverKind isEqualToString:@"-"])
+        [bad addObject:[NSString stringWithFormat:@"cover-%@", coverKind]];
+    NSString *verdict = bad.count
+        ? [NSString stringWithFormat:@"ANOMALY(%@)",
+              [bad componentsJoinedByString:@","]]
+        : @"ok";
+    NSInteger tab = self.tabBarController
+        ? self.tabBarController.selectedIndex : -1;
+    NSString *signature = [NSString stringWithFormat:
+        @"%@|%ld|%@|%d|%d", verdict, (long)tab, coverDesc,
+        (int)CodaCustomBgPresentedOpaque, (int)imgInWin];
+    // Dedupe identical non-key checks within 3s; key moments
+    // (panel-dismiss return, just before tab switch) always log
+    // so the first log proves the path ran.
+    if (!keyMoment &&
+        [signature isEqualToString:self.customBgLastCheckSignature] &&
+        now - self.customBgLastCheckTime < 3.0) return;
+    self.customBgLastCheckSignature = signature;
+    self.customBgLastCheckTime = now;
+    [self diagLog:@"FG custom-bg check reason=%@ verdict=%@ tab=%ld page=%@ presented=%@ imgInWin=%d hidden=%d hasImg=%d alpha=%.2f want=%.2f frame=%.0f,%.0f %.0fx%.0f opaque=%d clearFlag=%d sysBgAlpha=%.2f cover=%@ coverKind=%@ coverFrame=%.0f,%.0f %.0fx%.0f coverBgAlpha=%.2f coverLayerAlpha=%.2f",
+        reason ?: @"-", verdict, (long)tab,
+        CodaShortClassName([top class]),
+        presented ? CodaShortClassName([presented class]) : @"nil",
+        (int)imgInWin, (int)(img ? img.hidden : NO), (int)hasImg,
+        img ? img.alpha : -1, self.customBgOpacity,
+        img ? img.frame.origin.x : 0, img ? img.frame.origin.y : 0,
+        img ? img.frame.size.width : 0,
+        img ? img.frame.size.height : 0,
+        (int)CodaCustomBgPresentedOpaque,
+        (int)CodaCustomBgClearSystemBase, sysAlpha,
+        coverDesc, coverKind,
+        coverFrame.origin.x, coverFrame.origin.y,
+        coverFrame.size.width, coverFrame.size.height,
+        coverBgAlpha, coverLayerAlpha];
+}
+
+/// Delayed recheck ~0.5s after a panel dismiss return, when
+/// the dismissal animation is done and the page the owner
+/// actually sees is settled.
+- (void)customBgScheduleDelayedDisplayCheck:(NSString *)reason {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf customBgDisplayCheckWithReason:reason];
+    });
+}
+
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -8717,6 +8959,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (!self.customBgEnabled) return;
     [self customBgCheckDroppedWithReason:reason];
+    // test17 check log: actual display state BEFORE this
+    // apply re-clears anything (evidence, not intent).
+    if ([reason isEqualToString:@"panel-dismiss"] ||
+        [reason isEqualToString:@"tab-switch"] ||
+        [reason isEqualToString:@"page-appear"] ||
+        [reason isEqualToString:@"image-changed"] ||
+        [reason isEqualToString:@"transform"] ||
+        [reason isEqualToString:@"switch-on"]) {
+        [self customBgDisplayCheckWithReason:
+            [@"pre-" stringByAppendingString:reason]];
+    }
     // Portrait only (user 2026-12-25): landscape is fully stock.
     if (![self isPortraitInterface]) {
         [self restoreCustomBackgroundWithReason:@"landscape"];
@@ -9049,6 +9302,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // the ordinary-page bar verdict; re-resolve now so a bar
     // left dark/light by the old luminance sample flips back
     // to Coda's setting at once instead of on the next heartbeat.
+    // test17 check log: state AFTER apply for the moments
+    // that matter; panel-dismiss also rechecks ~0.5s later.
+    if ([reason isEqualToString:@"panel-dismiss"] ||
+        [reason isEqualToString:@"tab-switch"] ||
+        [reason isEqualToString:@"image-changed"] ||
+        [reason isEqualToString:@"transform"] ||
+        [reason isEqualToString:@"switch-on"]) {
+        [self customBgDisplayCheckWithReason:
+            [@"post-" stringByAppendingString:reason]];
+    }
+    if ([reason isEqualToString:@"panel-dismiss"]) {
+        [self customBgScheduleDelayedDisplayCheck:
+            @"panel-dismiss-delayed"];
+    }
     [self updateSharedBarAppearance];
     [self maintainOriginalTabAccent];
 }
@@ -9557,11 +9824,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                (![title isEqualToString:self.cachedSongTitle ?: @""] ||
                 ![(artist ?: @"") isEqualToString:self.cachedSongArtist ?: @""])) {
         // Same song (duration+album unchanged), text moved: a
-        // lyric line. Logged once per line; the bar resolver
-        // keeps showing the cached song while the toggle is OFF.
-        [self diagLog:@"FG lyrics-suppressed toggle=%@ rawTitle=%@ rawArtist=%@ keep=%@ elapsed=%.1f",
-            self.barLyricsEnabled ? @"on" : @"off",
-            title, artist ?: @"", self.cachedSongTitle ?: @"", elapsed];
+        // lyric line. test17 log trim: first line per song /
+        // toggle state only, not once per lyric line. The bar
+        // resolver keeps showing the cached song while OFF.
+        static NSString *lastSuppressedKeep = nil;
+        static BOOL lastSuppressedToggle = NO;
+        static BOOL suppressedLogged = NO;
+        if (!suppressedLogged ||
+            ![lastSuppressedKeep isEqualToString:self.cachedSongTitle ?: @""] ||
+            lastSuppressedToggle != self.barLyricsEnabled) {
+            suppressedLogged = YES;
+            lastSuppressedKeep = [self.cachedSongTitle copy];
+            lastSuppressedToggle = self.barLyricsEnabled;
+            [self diagLog:@"FG lyrics-suppressed toggle=%@ rawTitle=%@ rawArtist=%@ keep=%@ elapsed=%.1f",
+                self.barLyricsEnabled ? @"on" : @"off",
+                title, artist ?: @"", self.cachedSongTitle ?: @"", elapsed];
+        }
     }
     // Cold-start guard evidence (see seenRealPlaybackWrite):
     // anchor on the first rate>0 write past 0, prove playback
@@ -12685,7 +12963,20 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!insideCapsule) return nil;
     UIWindow *window = capsule.window;
     UIView *target = [self passthroughTargetViewInWindow:window];
-    if (target) {
+    // test17 log trim: hitTest repeats for one tap; log once.
+    static CFAbsoluteTime lastPassthroughLogTime = 0;
+    static CGPoint lastPassthroughLogPoint = {0, 0};
+    CFAbsoluteTime tapNow = CFAbsoluteTimeGetCurrent();
+    BOOL tapLogDup = tapNow - lastPassthroughLogTime < 0.6 &&
+        fabs(point.x - lastPassthroughLogPoint.x) < 2.0 &&
+        fabs(point.y - lastPassthroughLogPoint.y) < 2.0;
+    if (!tapLogDup) {
+        lastPassthroughLogTime = tapNow;
+        lastPassthroughLogPoint = point;
+    }
+    if (tapLogDup) {
+        // same tap, already logged
+    } else if (target) {
         [self diagLog:@"TAP passthrough %@ (%.0fx%.0f @y=%.0f) for capsule tap at (%.0f,%.0f)",
             NSStringFromClass([target class]), target.bounds.size.width, target.bounds.size.height,
             [target convertPoint:CGPointZero toView:window].y, point.x, point.y];
@@ -20962,6 +21253,18 @@ static BOOL CodaLensIsIntType(char t) {
         [[CodaTweakManager sharedManager]
             appearancePageChangeRefresh:@"will-appear"];
     }
+    // v3.0 test17 check log: panel-dismiss return moment —
+    // underlying page will-appears with a transition while
+    // the presented-opaque flag is still set. Log the actual
+    // display state before the flag flips, plus ~0.5s later.
+    if (self.presentingViewController == nil &&
+        self.transitionCoordinator != nil &&
+        CodaCustomBgPresentedOpaque) {
+        [[CodaTweakManager sharedManager]
+            customBgDisplayCheckWithReason:@"panel-dismiss-willappear"];
+        [[CodaTweakManager sharedManager]
+            customBgScheduleDelayedDisplayCheck:@"panel-dismiss-delayed"];
+    }
     // v2.6 test3: presented pages (settings) keep stock text
     // colour; the page underneath gets the luminance verdict
     // back as the sheet dismisses. Flag flip only, no scan.
@@ -21020,6 +21323,12 @@ static BOOL CodaLensIsIntType(char t) {
 
 - (void)codaTweak_setSelectedIndex:(NSInteger)selectedIndex {
     NSInteger old = self.selectedIndex;
+    // v3.0 test17 check log: state of the page being left,
+    // before the switch re-applies anything.
+    if (old != selectedIndex) {
+        [[CodaTweakManager sharedManager]
+            customBgDisplayCheckWithReason:@"tab-switch-before"];
+    }
     // After the exchange, this selector holds the ORIGINAL implementation.
     [self codaTweak_setSelectedIndex:selectedIndex];
     if (old != selectedIndex) {
