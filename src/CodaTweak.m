@@ -2569,7 +2569,7 @@ static void collectAccessibleElementsInView(UIView *view,
 // view that was already invisible.
 @property (nonatomic, strong) NSMutableArray<UIView *> *hiddenBottomViews;
 // v1.26 (eighth pass, DIAGNOSTIC ONLY): ring log for the settings
-// page viewer. diagLogLines caps at 120 lines; diagStartTime is
+// page viewer. diagLogLines caps at 1000 lines; diagStartTime is
 // the install time (timestamps are seconds since install).
 // lastForegroundReturnTime is when the app last came to the
 // foreground (CFAbsoluteTime); the heartbeat logs every tick for
@@ -7045,7 +7045,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 /// Ring log: one line per event, timestamped in seconds since
-/// install, capped at 120 lines (the settings viewer shows the
+/// install, capped at 1000 lines (the settings viewer shows the
 /// last 40). Main thread only; off-thread calls are dropped, never
 /// dispatched, so logging can never change scheduling.
 - (void)diagLog:(NSString *)format, ... {
@@ -7061,7 +7061,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
     NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
     [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
-    while (self.diagLogLines.count > 120) [self.diagLogLines removeObjectAtIndex:0];
+    while (self.diagLogLines.count > 1000) [self.diagLogLines removeObjectAtIndex:0];
 }
 
 /// Last 40 log lines for the settings-page viewer.
@@ -7095,7 +7095,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
     NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
     [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
-    while (self.diagLogLines.count > 120) [self.diagLogLines removeObjectAtIndex:0];
+    while (self.diagLogLines.count > 1000) [self.diagLogLines removeObjectAtIndex:0];
 }
 
 /// Persist what the next direct PlayerService call is about to act
@@ -19862,7 +19862,7 @@ static BOOL CodaLensIsIntType(char t) {
         return;
     }
     // Own-method inventory (filtered, chunked: the diag log
-    // is a 120-line ring, so never one line per method).
+    // is a 1000-line ring, so never one line per method).
     unsigned count = 0;
     Method *methods = class_copyMethodList(cls, &count);
     NSMutableArray<NSString *> *interesting =
