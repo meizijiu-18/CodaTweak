@@ -2103,9 +2103,9 @@ static NSString *CodaShortClassName(Class cls) {
     UIColor *c0, *c1;
     if (galaxy) {
         // 星河: deep blue-purple nebula, no 旭日 pink base.
-        // test6: lighter than 旭日 (owner: galaxy still too opaque).
-        c0 = [UIColor colorWithRed:0.22 green:0.24 blue:0.55 alpha:self.darkAppearance ? 0.26 : 0.20];
-        c1 = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:self.darkAppearance ? 0.28 : 0.22];
+        // test6: lighter than 旭日. test7: dark alpha lowered, light unchanged.
+        c0 = [UIColor colorWithRed:0.22 green:0.24 blue:0.55 alpha:self.darkAppearance ? 0.18 : 0.20];
+        c1 = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:self.darkAppearance ? 0.22 : 0.22];
     } else {
         // 旭日: pale warm gradient pink -> orange -> light yellow.
         // test7: dark alpha lowered only; light unchanged (owner).
