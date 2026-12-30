@@ -18102,8 +18102,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     [gen prepare]; [gen impactOccurred];
     // Owner: player bounces in place (elastic scale), position
     // does not move up.
-    self.middleCapsule.transform = CGAffineTransformMakeScale(1.04, 1.08);
-    [UIView animateWithDuration:0.45 delay:0
+    self.middleCapsule.transform = CGAffineTransformMakeScale(1.02, 1.05);
+    [UIView animateWithDuration:0.55 delay:0
         usingSpringWithDamping:0.45 initialSpringVelocity:0.8
         options:UIViewAnimationOptionAllowUserInteraction
         animations:^{
