@@ -971,7 +971,9 @@ static NSString * const kAutoPlayModeDefaultsKey = @"CodaTweakAutoPlayMode";
 static NSString * const kAutoPlayOnLaunchDefaultsKey = @"CodaTweakAutoPlayOnLaunchEnabled";
 // v1.35 test: 探索页已在顶部时点底部探索弹出搜索输入, default OFF.
 static NSString * const kExploreTopSearchDefaultsKey = @"CodaTweakExploreTopSearchEnabled";
-// v2.9 test2: 底栏进度 (default OFF; style 0=简洁 1=旭日 2=星河).
+// v2.9 test2: 底栏进度 (default OFF; style 0=简洁 1=旭日 2=星河
+// 3=自动 v3.0 test14, first-time default: light bar -> 星河,
+// dark bar -> 旭日; saved choice preserved).
 // test1 saved 0=简洁(now 旭日) 1=星河 under the old key; migrated
 // once into the v2 key so the effect they picked does not change.
 static NSString * const kBarProgressEnabledDefaultsKey = @"CodaTweakBarProgressEnabled";
@@ -2601,7 +2603,8 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) CFAbsoluteTime minimalMorphLast;
 @property (nonatomic, assign) NSInteger minimalMorphFrame;
 @property (nonatomic, assign) BOOL barProgressEnabled;
-@property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1旭日 2星河
+@property (nonatomic, assign) NSInteger barProgressStyle; // 0简洁 1旭日 2星河 3自动
+@property (nonatomic, assign) UIUserInterfaceStyle barProgressAutoLastVerdict;
 @property (nonatomic, strong) CADisplayLink *barProgressLink;
 @property (nonatomic, assign) double barProgressAnchorElapsed;
 @property (nonatomic, assign) double barProgressAnchorRate;
@@ -5111,7 +5114,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版13";
+    self.title = @"CodaTweak v3.0 测试版14";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -5207,7 +5210,7 @@ static void CodaInstallEqualizerHooks(void) {
     [d setBool:author forKey:kEQEnabledDefaultsKey];
     [d synchronize];
     CodaEQApplyAll(author ? @"author-config" : @"clear-config");
-    [manager setBarProgressStyle:author ? 2 : 0];
+    [manager setBarProgressStyle:author ? 2 : 3];
     [manager setBarProgressEnabled:author];
     NSUserDefaults *w = CodaWidgetDefaults();
     [w setInteger:3 forKey:@"widgetBackgroundMode"];
@@ -5706,7 +5709,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = nil;
             UISegmentedControl *seg = (UISegmentedControl *)[cell.contentView viewWithTag:9101];
             if (!seg) {
-                seg = [[UISegmentedControl alloc] initWithItems:@[@"简洁", @"旭日", @"星河"]];
+                seg = [[UISegmentedControl alloc] initWithItems:@[@"简洁", @"旭日", @"星河", @"自动"]];
                 seg.tag = 9101;
                 seg.translatesAutoresizingMaskIntoConstraints = NO;
                 [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor labelColor]}
@@ -6438,19 +6441,23 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         }
         manager.minimalSmallEnabled = manager.minimalSizeMode == 1;
         manager.minimalShrinkEnabled = manager.minimalSizeMode == 2;
-        // v2.9 test2: 底栏进度 default OFF, style default 简洁.
-        // Migrate test1 choice: old 0 (简洁 effect) -> 旭日 (1),
-        // old 1 (星河) -> 星河 (2); never chosen -> 简洁 (0).
+        // v2.9 test2: 底栏进度 default OFF. v3.0 test14 (owner):
+        // first time the progress is shown the style defaults
+        // to 自动 (3). Migrate test1 choice: old 0 -> 旭日 (1),
+        // old 1 (星河) -> 星河 (2). A saved V2 value (explicit
+        // pick, author config, or restore-defaults all write
+        // the key, including an explicit 简洁 0) is preserved
+        // exactly; only a missing key = never chosen -> 自动.
         id bpEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressEnabledDefaultsKey];
         manager.barProgressLastRate = -1;
         manager.barProgressLastNPElapsed = -1;
         manager.barProgressEnabled = bpEnabled ? [bpEnabled boolValue] : NO;
         id bpStyleV2 = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressStyleV2DefaultsKey];
         if (bpStyleV2) {
-            manager.barProgressStyle = MIN(MAX([bpStyleV2 integerValue], 0), 2);
+            manager.barProgressStyle = MIN(MAX([bpStyleV2 integerValue], 0), 3);
         } else {
             id bpStyleOld = [[NSUserDefaults standardUserDefaults] objectForKey:kBarProgressStyleDefaultsKey];
-            manager.barProgressStyle = bpStyleOld ? ([bpStyleOld integerValue] == 1 ? 2 : 1) : 0;
+            manager.barProgressStyle = bpStyleOld ? ([bpStyleOld integerValue] == 1 ? 2 : 1) : 3;
             if (bpStyleOld) {
                 [[NSUserDefaults standardUserDefaults] setInteger:manager.barProgressStyle
                                                            forKey:kBarProgressStyleV2DefaultsKey];
@@ -7256,14 +7263,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBarProgressEnabledDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self diagLog:@"FG bar-progress %@ style=%@", enabled ? @"on" : @"off",
-        self.barProgressStyle == 2 ? @"星河" : (self.barProgressStyle == 1 ? @"旭日" : @"简洁")];
+        self.barProgressStyle == 3 ? @"自动" : (self.barProgressStyle == 2 ? @"星河" : (self.barProgressStyle == 1 ? @"旭日" : @"简洁"))];
     [self barProgressRefresh];
 }
 - (void)setBarProgressStyle:(NSInteger)style {
-    _barProgressStyle = MIN(MAX(style, 0), 2);
+    _barProgressStyle = MIN(MAX(style, 0), 3);
+    self.barProgressAutoLastVerdict = UIUserInterfaceStyleUnspecified;
     [[NSUserDefaults standardUserDefaults] setInteger:_barProgressStyle forKey:kBarProgressStyleV2DefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    [self diagLog:@"FG bar-progress style=%@", _barProgressStyle == 2 ? @"星河" : (_barProgressStyle == 1 ? @"旭日" : @"简洁")];
+    [self diagLog:@"FG bar-progress style=%@", _barProgressStyle == 3 ? @"自动" : (_barProgressStyle == 2 ? @"星河" : (_barProgressStyle == 1 ? @"旭日" : @"简洁"))];
     [self barProgressRefresh];
 }
 - (BOOL)isLongPlayerStyle {
@@ -7279,6 +7287,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *st = [self readStyle];
     return [st isEqualToString:kStyleSafari] ||
            [st isEqualToString:kStyleLongPlayer];
+}
+/// v3.0 test14: 自动 reads the SAME shared verdict that
+/// decides the player text colour (applySafari/Drawn
+/// AppearanceStyle: dark verdict = white text, light =
+/// black text; custom-bg ordinary pages follow Coda's
+/// own light/dark setting inside that resolver, scroll
+/// freeze / page-tab re-judge / modal-exit freeze all
+/// included). Light bar (black text) -> 星河 (2);
+/// dark bar (white text) -> 旭日 (1). Never system trait.
+- (UIUserInterfaceStyle)barProgressVerdictStyle {
+    if (self.sharedAppearanceStyle != UIUserInterfaceStyleUnspecified)
+        return self.sharedAppearanceStyle;
+    if (self.safariAppearanceStyle != UIUserInterfaceStyleUnspecified)
+        return self.safariAppearanceStyle;
+    return self.drawnAppearanceStyle;
+}
+- (NSInteger)barProgressEffectiveStyle {
+    if (self.barProgressStyle != 3) return self.barProgressStyle;
+    return [self barProgressVerdictStyle] == UIUserInterfaceStyleDark ? 1 : 2;
 }
 - (NSArray<UIView *> *)barProgressCapsules {
     NSMutableArray *out = [NSMutableArray array];
@@ -7421,6 +7448,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     } else if (self.barProgressDuration > 0 && self.barProgressDisplayValid) {
         fraction = MIN(MAX(self.barProgressDisplayElapsed / self.barProgressDuration, 0), 1);
     }
+    NSInteger effectiveStyle = [self barProgressEffectiveStyle];
+    BOOL verdictDark = ([self barProgressVerdictStyle] == UIUserInterfaceStyleDark);
+    if (self.barProgressStyle == 3) {
+        UIUserInterfaceStyle verdict = [self barProgressVerdictStyle];
+        if (verdict != self.barProgressAutoLastVerdict) {
+            self.barProgressAutoLastVerdict = verdict;
+            [self diagLog:@"FG progress auto verdict=%@ style=%@",
+                verdictDark ? @"dark" : @"light",
+                verdictDark ? @"旭日" : @"星河"];
+        }
+    } else {
+        self.barProgressAutoLastVerdict = UIUserInterfaceStyleUnspecified;
+    }
     for (UIView *capsule in [self barProgressCapsules]) {
         CodaBarProgressView *pv = [self barProgressViewInCapsule:capsule create:YES];
         // test13: keep the progress fill visible through the
@@ -7430,8 +7470,15 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // radius is refreshed below every tick, so the fill
         // follows the morph smoothly.
         pv.hidden = NO;
-        pv.progressStyle = self.barProgressStyle;
-        pv.darkAppearance = (capsule.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+        // 自动: fill alpha follows the bar verdict too; other
+        // styles keep the capsule trait exactly as before.
+        BOOL darkAp = self.barProgressStyle == 3 ? verdictDark
+            : (capsule.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+        if (pv.progressStyle != effectiveStyle || pv.darkAppearance != darkAp) {
+            pv.progressStyle = effectiveStyle;
+            pv.darkAppearance = darkAp;
+            [pv setNeedsDisplay]; // verdict flip redraws at once, even paused
+        }
         pv.scrubbing = self.barProgressScrubbing;
         // test11: during the minimal size morph the radius is
         // spring-animated in lockstep with height; snapping it
@@ -7440,7 +7487,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             pv.layer.cornerRadius = CGRectGetHeight(capsule.bounds) / 2.0;
         if (self.barProgressDuration <= 0 && !self.barProgressScrubbing) pv.fraction = 0;
         else pv.fraction = fraction;
-        if (self.barProgressStyle == 2) [pv setNeedsDisplay]; // star twinkle
+        if (effectiveStyle == 2) [pv setNeedsDisplay]; // star twinkle (incl. 自动->星河)
         [pv.superview sendSubviewToBack:pv];
     }
 }
