@@ -2103,19 +2103,25 @@ static NSString *CodaShortClassName(Class cls) {
     UIColor *c0, *c1;
     if (galaxy) {
         // 星河: deep blue-purple nebula, no 旭日 pink base.
-        c0 = [UIColor colorWithRed:0.10 green:0.12 blue:0.42 alpha:self.darkAppearance ? 0.72 : 0.62];
-        c1 = [UIColor colorWithRed:0.38 green:0.22 blue:0.72 alpha:self.darkAppearance ? 0.78 : 0.68];
+        c0 = [UIColor colorWithRed:0.22 green:0.24 blue:0.55 alpha:self.darkAppearance ? 0.34 : 0.28];
+        c1 = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:self.darkAppearance ? 0.36 : 0.30];
     } else {
         c0 = self.darkAppearance ? [UIColor colorWithWhite:1.0 alpha:0.06]
                                  : [UIColor colorWithWhite:0.0 alpha:0.05];
         c1 = [UIColor colorWithRed:0.93 green:0.28 blue:0.28 alpha:self.darkAppearance ? 0.30 : 0.24];
     }
     if (galaxy) {
-        NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor];
-        CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, NULL);
+        // 星河 test3: translucent nebula (owner: previous fill too
+        // opaque), fading out past the progress point, no hard edge.
+        CGFloat fade = MIN(44.0, MAX(w - headX, 0.0));
+        CGFloat total = headX + fade;
+        UIColor *cClear = [UIColor colorWithRed:0.16 green:0.55 blue:0.55 alpha:0];
+        NSArray *colors = @[(id)c0.CGColor, (id)c1.CGColor, (id)cClear.CGColor];
+        CGFloat locs[3] = {0.0, total > 0 ? headX / total : 1.0, 1.0};
+        CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, locs);
         CGContextSaveGState(ctx);
-        CGContextClipToRect(ctx, CGRectMake(0, 0, headX, h));
-        CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(fmax(headX, 1), 0), 0);
+        CGContextClipToRect(ctx, CGRectMake(0, 0, total, h));
+        CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(fmax(total, 1), 0), 0);
         CGContextRestoreGState(ctx);
         CGGradientRelease(grad);
     } else {
@@ -2150,7 +2156,7 @@ static NSString *CodaShortClassName(Class cls) {
             BOOL violet = (i % 2 == 0);
             NSArray *nc = @[(id)[UIColor colorWithRed:violet ? 0.55 : 0.20
                                                 green:violet ? 0.30 : 0.45
-                                                 blue:1.0 alpha:0.20].CGColor,
+                                                 blue:1.0 alpha:0.08].CGColor,
                             (id)[UIColor colorWithRed:0.2 green:0.2 blue:0.8 alpha:0].CGColor];
             CGGradientRef ng = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)nc, NULL);
             CGContextDrawRadialGradient(ctx, ng, CGPointMake(nx, ny), 0, CGPointMake(nx, ny), nr, 0);
@@ -2167,44 +2173,82 @@ static NSString *CodaShortClassName(Class cls) {
             seed = seed * 1664525 + 1013904223;
             CGFloat r = 0.6 + (seed % 100) / 100.0 * 1.1;
             CGFloat tw = 0.35 + 0.65 * fabs(sin((sx + sy) * 0.35 + CACurrentMediaTime() * 2.0));
-            [[UIColor colorWithWhite:1.0 alpha:0.75 * tw] setFill];
+            [[UIColor colorWithWhite:1.0 alpha:0.55 * tw] setFill];
             CGContextFillEllipseInRect(ctx, CGRectMake(sx - r, sy - r, r * 2, r * 2));
         }
-        // Comet tail: fading streak behind the head.
-        CGFloat tail = MIN(64.0, headX);
-        if (tail > 4) {
-            NSArray *tc = @[(id)[UIColor colorWithRed:1 green:0.55 blue:0.2 alpha:0].CGColor,
-                            (id)[UIColor colorWithRed:1 green:0.6 blue:0.25 alpha:0.55].CGColor];
-            CGGradientRef tg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)tc, NULL);
-            CGContextSaveGState(ctx);
-            CGContextClipToRect(ctx, CGRectMake(headX - tail, h * 0.30, tail, h * 0.40));
-            CGContextDrawLinearGradient(ctx, tg, CGPointMake(headX - tail, 0), CGPointMake(headX, 0), 0);
-            CGContextRestoreGState(ctx);
-            CGGradientRelease(tg);
+        // Elongated orange comet/worm at the front (reference video
+        // 2026-12-30): horizontal teardrop, tapered tail to the left,
+        // round smiling face at the right end. Not a round sun.
+        CGFloat bodyH = h * 0.58;
+        CGFloat bodyW = MIN(h * 1.9, MAX(headX, h * 0.8));
+        CGFloat faceR = bodyH / 2.0;
+        CGFloat faceX = fmin(headX, w - faceR - 2);
+        CGFloat tailX = faceX - bodyW;
+        CGFloat midY = h / 2.0;
+        // Soft glow around the body.
+        NSArray *glowC = @[(id)[UIColor colorWithRed:1 green:0.55 blue:0.2 alpha:0.35].CGColor,
+                           (id)[UIColor colorWithRed:1 green:0.45 blue:0.2 alpha:0].CGColor];
+        CGGradientRef glowG = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)glowC, NULL);
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, faceX - bodyW * 0.35, midY);
+        CGContextScaleCTM(ctx, 1.0, bodyH / MAX(bodyW, 1));
+        CGContextDrawRadialGradient(ctx, glowG, CGPointZero, 0, CGPointZero, bodyW * 0.75, 0);
+        CGContextRestoreGState(ctx);
+        CGGradientRelease(glowG);
+        // Teardrop body path.
+        CGMutablePathRef body = CGPathCreateMutable();
+        CGPathMoveToPoint(body, NULL, tailX, midY);
+        CGPathAddQuadCurveToPoint(body, NULL, faceX - faceR * 0.4, midY - faceR, faceX, midY - faceR);
+        CGPathAddArc(body, NULL, faceX, midY, faceR, -M_PI / 2, M_PI / 2, NO);
+        CGPathAddQuadCurveToPoint(body, NULL, faceX - faceR * 0.4, midY + faceR, tailX, midY);
+        CGPathCloseSubpath(body);
+        CGContextSaveGState(ctx);
+        CGContextAddPath(ctx, body);
+        CGContextClip(ctx);
+        NSArray *bodyC = @[(id)[UIColor colorWithRed:0.92 green:0.30 blue:0.12 alpha:0.95].CGColor,
+                           (id)[UIColor colorWithRed:1 green:0.55 blue:0.18 alpha:0.98].CGColor,
+                           (id)[UIColor colorWithRed:1 green:0.78 blue:0.38 alpha:1].CGColor];
+        CGFloat bloc[3] = {0.0, 0.62, 1.0};
+        CGGradientRef bodyG = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bodyC, bloc);
+        CGContextDrawLinearGradient(ctx, bodyG, CGPointMake(tailX, 0), CGPointMake(faceX + faceR, 0), 0);
+        CGGradientRelease(bodyG);
+        // Segment stripes on the tail half.
+        [[UIColor colorWithRed:0.75 green:0.2 blue:0.08 alpha:0.35] setStroke];
+        CGContextSetLineWidth(ctx, 1.0);
+        for (int i = 1; i <= 5; i++) {
+            CGFloat sx = tailX + bodyW * 0.13 * i;
+            CGFloat shrink = faceR * (0.25 + 0.13 * i);
+            CGContextMoveToPoint(ctx, sx, midY - shrink);
+            CGContextAddQuadCurveToPoint(ctx, sx + 3, midY, sx, midY + shrink);
+            CGContextStrokePath(ctx);
+        }
+        CGContextRestoreGState(ctx);
+        CGPathRelease(body);
+        // Smile on the face (right end).
+        if (faceR > 7) {
+            [[UIColor colorWithRed:0.45 green:0.22 blue:0.05 alpha:0.9] setFill];
+            CGFloat er = MAX(faceR * 0.08, 0.9);
+            CGContextFillEllipseInRect(ctx, CGRectMake(faceX - faceR * 0.34 - er, midY - faceR * 0.22 - er, er * 2, er * 2));
+            CGContextFillEllipseInRect(ctx, CGRectMake(faceX + faceR * 0.30 - er, midY - faceR * 0.22 - er, er * 2, er * 2));
+            [[UIColor colorWithRed:0.45 green:0.22 blue:0.05 alpha:0.9] setStroke];
+            CGContextSetLineWidth(ctx, MAX(faceR * 0.09, 1.0));
+            CGContextSetLineCap(ctx, kCGLineCapRound);
+            CGContextAddArc(ctx, faceX, midY + faceR * 0.02, faceR * 0.46, M_PI * 0.12, M_PI * 0.88, 0);
+            CGContextStrokePath(ctx);
         }
     }
-    // Glowing head.
-    CGFloat hr = galaxy ? h * 0.30 : h * 0.20;
-    if (self.scrubbing) hr *= 1.35;
-    CGPoint hc = CGPointMake(fmin(headX, w - 2), h / 2.0);
-    NSArray *hcColors = @[(id)[UIColor colorWithRed:1 green:0.75 blue:0.4 alpha:galaxy ? 0.95 : 0.8].CGColor,
-                          (id)[UIColor colorWithRed:1 green:0.45 blue:0.2 alpha:0].CGColor];
-    CGGradientRef hg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)hcColors, NULL);
-    CGContextDrawRadialGradient(ctx, hg, hc, 0, hc, hr * 2.2, 0);
-    CGGradientRelease(hg);
-    [[UIColor colorWithRed:1 green:0.85 blue:0.6 alpha:0.95] setFill];
-    CGContextFillEllipseInRect(ctx, CGRectMake(hc.x - hr * 0.45, hc.y - hr * 0.45, hr * 0.9, hr * 0.9));
-    if (galaxy && hr > 8) {
-        // Simple smile on the comet head, like the reference video.
-        [[UIColor colorWithRed:0.45 green:0.22 blue:0.05 alpha:0.85] setFill];
-        CGFloat er = MAX(hr * 0.07, 0.8);
-        CGContextFillEllipseInRect(ctx, CGRectMake(hc.x - hr * 0.20 - er, hc.y - hr * 0.14 - er, er * 2, er * 2));
-        CGContextFillEllipseInRect(ctx, CGRectMake(hc.x + hr * 0.20 - er, hc.y - hr * 0.14 - er, er * 2, er * 2));
-        [[UIColor colorWithRed:0.45 green:0.22 blue:0.05 alpha:0.85] setStroke];
-        CGContextSetLineWidth(ctx, MAX(hr * 0.07, 0.9));
-        CGContextSetLineCap(ctx, kCGLineCapRound);
-        CGContextAddArc(ctx, hc.x, hc.y + hr * 0.02, hr * 0.24, M_PI * 0.15, M_PI * 0.85, 0);
-        CGContextStrokePath(ctx);
+    if (!galaxy) {
+        // 旭日 glowing head at the progress point.
+        CGFloat hr = h * 0.20;
+        if (self.scrubbing) hr *= 1.35;
+        CGPoint hc = CGPointMake(fmin(headX, w - 2), h / 2.0);
+        NSArray *hcColors = @[(id)[UIColor colorWithRed:1 green:0.75 blue:0.4 alpha:0.8].CGColor,
+                              (id)[UIColor colorWithRed:1 green:0.45 blue:0.2 alpha:0].CGColor];
+        CGGradientRef hg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)hcColors, NULL);
+        CGContextDrawRadialGradient(ctx, hg, hc, 0, hc, hr * 2.2, 0);
+        CGGradientRelease(hg);
+        [[UIColor colorWithRed:1 green:0.85 blue:0.6 alpha:0.95] setFill];
+        CGContextFillEllipseInRect(ctx, CGRectMake(hc.x - hr * 0.45, hc.y - hr * 0.45, hr * 0.9, hr * 0.9));
     }
     CGColorSpaceRelease(cs);
 }
