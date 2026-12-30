@@ -2994,6 +2994,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, strong) NSMutableArray<UIView *> *longNavButtons;
 @property (nonatomic, assign) NSInteger longNavHighlighted;
 @property (nonatomic, assign) BOOL longNavShown;
+@property (nonatomic, assign) BOOL longNavScrubSuppressed;
 @property (nonatomic, strong) UIVisualEffectView *drawnExpandedPlayer;
 @property (nonatomic, weak) UIView *drawnExpandedContent;
 @property (nonatomic, weak) UIImageView *drawnExpandedCover;
@@ -5076,7 +5077,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版3";
+    self.title = @"CodaTweak v3.0 测试版4";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7083,6 +7084,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 - (void)barProgressLongPress:(UILongPressGestureRecognizer *)lp {
+    // v3.0 test4: same touch already swiped up into the minimal
+    // nav menu — long-press scrub must not start (or commit)
+    // for this touch. Finger back on the player + release is
+    // nav cancel, handled by the capsule pan.
+    if (self.longNavShown || self.longNavScrubSuppressed) {
+        if (lp.state == UIGestureRecognizerStateBegan)
+            [self diagLog:@"FG long-player nav scrub-suppressed state=%ld", (long)lp.state];
+        if (self.barProgressScrubbing) {
+            self.barProgressScrubbing = NO;
+            [self.barProgressTimeLabel removeFromSuperview];
+            [self diagLog:@"FG long-player nav scrub-cancelled"];
+            [self barProgressTick:nil];
+        }
+        return;
+    }
     if (!self.barProgressEnabled) return;
     if (self.barProgressDuration <= 0) return;
     UIView *capsule = nil;
@@ -11595,6 +11611,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // while a modal is up (the capsule is covered then; a drag on
     // the Now Playing sheet must never become a track change).
     if ([self.barProgressWindowLPs containsObject:(UILongPressGestureRecognizer *)gestureRecognizer]) {
+        // New touch: previous nav touch's scrub suppression ends.
+        if (!self.longNavShown) self.longNavScrubSuppressed = NO;
         if (!self.barProgressEnabled) return NO;
         if (![self isPortraitInterface]) return NO;
         UIViewController *presentedLP = self.tabBarController.presentedViewController;
@@ -11708,7 +11726,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// detects the tap so the 0.4s verify can fall back. The pan now
 /// lives on the window (same action, same thresholds).
 - (void)handleCapsulePan:(UIPanGestureRecognizer *)pan {
-    if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
+    // v3.0 test4: nav menu owns this touch — its Changed/Ended
+    // must run even if scrub state/suppression would otherwise
+    // early-return (that swallowed the release and left the
+    // nav buttons stuck on screen).
+    if (pan.state == UIGestureRecognizerStateBegan && !self.longNavShown)
+        self.longNavScrubSuppressed = NO;
+    if (!self.longNavShown &&
+        (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil)) return;
     UIView *capsule = self.middleCapsule;
     if (!capsule) return;
     CGPoint translation = [pan translationInView:capsule];
@@ -11732,6 +11757,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                     [self longNavUpdateHighlight:[pan locationInView:self.barHost]];
                 else self.longNavHighlighted = -1;
                 [self longNavFinish];
+                self.longNavScrubSuppressed = NO;
                 return;
             }
             // No menu shown: fall through to horizontal track change.
@@ -18118,6 +18144,12 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 - (void)longNavShow {
     if (self.longNavShown || !self.barHost || !self.middleCapsule) return;
     self.longNavShown = YES;
+    self.longNavScrubSuppressed = YES;
+    if (self.barProgressScrubbing) {
+        self.barProgressScrubbing = NO;
+        [self.barProgressTimeLabel removeFromSuperview];
+        [self diagLog:@"FG long-player nav scrub-cancelled on-show"];
+    }
     self.longNavHighlighted = -1;
     UIView *overlay = [[UIView alloc] initWithFrame:self.barHost.bounds];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
