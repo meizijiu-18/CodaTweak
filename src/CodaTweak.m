@@ -2584,6 +2584,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) CFAbsoluteTime barProgressLastTickTime;
 @property (nonatomic, assign) BOOL barProgressScrubbing;
 @property (nonatomic, assign) double barProgressScrubFraction;
+@property (nonatomic, assign) NSInteger barProgressScrubLastSecond;
 @property (nonatomic, assign) CFAbsoluteTime barProgressSuppressUntil;
 @property (nonatomic, strong) UILabel *barProgressTimeLabel;
 @property (nonatomic, strong) NSMutableSet<UILongPressGestureRecognizer *> *barProgressWindowLPs;
@@ -5050,7 +5051,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版13";
+    self.title = @"CodaTweak v2.9 测试版14";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7060,6 +7061,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             if (CGRectContainsPoint(f, p)) return;
         }
         self.barProgressScrubbing = YES;
+        self.barProgressScrubLastSecond = (NSInteger)(frac * self.barProgressDuration);
         self.barProgressSuppressUntil = CFAbsoluteTimeGetCurrent() + 10;
         UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc]
             initWithStyle:UIImpactFeedbackStyleMedium];
@@ -7069,6 +7071,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.barProgressScrubbing) return;
     self.barProgressScrubFraction = frac;
     double target = frac * self.barProgressDuration;
+    // v2.9 test14: light tick each time the scrub target crosses
+    // a whole second (long-press medium haptic unchanged).
+    if (lp.state == UIGestureRecognizerStateChanged) {
+        NSInteger sec = (NSInteger)target;
+        if (sec != self.barProgressScrubLastSecond) {
+            self.barProgressScrubLastSecond = sec;
+            UISelectionFeedbackGenerator *tick = [[UISelectionFeedbackGenerator alloc] init];
+            [tick prepare]; [tick selectionChanged];
+        }
+    }
     // Target time label above the capsule.
     if (!self.barProgressTimeLabel) {
         UILabel *lab = [[UILabel alloc] init];
