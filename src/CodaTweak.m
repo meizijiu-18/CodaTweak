@@ -5094,7 +5094,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版6";
+    self.title = @"CodaTweak v3.0 测试版7";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -10644,15 +10644,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // (Safari sizes restored exactly when leaving minimal).
     // v3.0 test6 circular cover: concentric with the bar's
     // rounded left end. Centre sits h/2 from the left edge,
-    // vertically centred, diameter = h - 10 (uniform 5pt
-    // inset): regular 60 -> 50, small 49 -> 39. Content view
-    // starts 8pt inside the capsule, so the leading constant
-    // is 5 - 8 = -3. Text follows cover.trailing + 8, so it
-    // shifts right automatically. Square cover unchanged.
+    // vertically centred. v3.0 test7: regular diameter 44
+    // (same as square cover, 8pt inset; leading constant
+    // 30 - 22 - 8 = 0); small unchanged diameter = h - 10
+    // (49 -> 39, 5pt inset, leading -3). Content view starts
+    // 8pt inside the capsule. Text follows cover.trailing
+    // + 8. Square cover unchanged.
     BOOL circular = minimal && self.minimalCircularCoverEnabled;
-    CGFloat cover = circular ? (h - 10.0)
+    CGFloat cover = circular ? (big ? 44.0 : (h - 10.0))
                              : (big ? 44.0 : kCoverSize);
-    self.miniCoverLeadingConstraint.constant = circular ? -3.0 : 4.0;
+    self.miniCoverLeadingConstraint.constant = circular ? (big ? 0.0 : -3.0) : 4.0;
     self.miniCoverWidthConstraint.constant = cover;
     self.miniCoverHeightConstraint.constant = cover;
     self.coverView.layer.cornerRadius = circular ? cover / 2.0 : (big ? 12.0 : 10.0);
