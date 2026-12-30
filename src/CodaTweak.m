@@ -2176,66 +2176,9 @@ static NSString *CodaShortClassName(Class cls) {
             [[UIColor colorWithWhite:1.0 alpha:0.55 * tw] setFill];
             CGContextFillEllipseInRect(ctx, CGRectMake(sx - r, sy - r, r * 2, r * 2));
         }
-        // Elongated orange comet/worm at the front (reference video
-        // 2026-12-30): horizontal teardrop, tapered tail to the left,
-        // round smiling face at the right end. Not a round sun.
-        CGFloat bodyH = h * 0.58;
-        CGFloat bodyW = MIN(h * 1.9, MAX(headX, h * 0.8));
-        CGFloat faceR = bodyH / 2.0;
-        CGFloat faceX = fmin(headX, w - faceR - 2);
-        CGFloat tailX = faceX - bodyW;
-        CGFloat midY = h / 2.0;
-        // Soft glow around the body.
-        NSArray *glowC = @[(id)[UIColor colorWithRed:1 green:0.55 blue:0.2 alpha:0.35].CGColor,
-                           (id)[UIColor colorWithRed:1 green:0.45 blue:0.2 alpha:0].CGColor];
-        CGGradientRef glowG = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)glowC, NULL);
-        CGContextSaveGState(ctx);
-        CGContextTranslateCTM(ctx, faceX - bodyW * 0.35, midY);
-        CGContextScaleCTM(ctx, 1.0, bodyH / MAX(bodyW, 1));
-        CGContextDrawRadialGradient(ctx, glowG, CGPointZero, 0, CGPointZero, bodyW * 0.75, 0);
-        CGContextRestoreGState(ctx);
-        CGGradientRelease(glowG);
-        // Teardrop body path.
-        CGMutablePathRef body = CGPathCreateMutable();
-        CGPathMoveToPoint(body, NULL, tailX, midY);
-        CGPathAddQuadCurveToPoint(body, NULL, faceX - faceR * 0.4, midY - faceR, faceX, midY - faceR);
-        CGPathAddArc(body, NULL, faceX, midY, faceR, -M_PI / 2, M_PI / 2, NO);
-        CGPathAddQuadCurveToPoint(body, NULL, faceX - faceR * 0.4, midY + faceR, tailX, midY);
-        CGPathCloseSubpath(body);
-        CGContextSaveGState(ctx);
-        CGContextAddPath(ctx, body);
-        CGContextClip(ctx);
-        NSArray *bodyC = @[(id)[UIColor colorWithRed:0.92 green:0.30 blue:0.12 alpha:0.95].CGColor,
-                           (id)[UIColor colorWithRed:1 green:0.55 blue:0.18 alpha:0.98].CGColor,
-                           (id)[UIColor colorWithRed:1 green:0.78 blue:0.38 alpha:1].CGColor];
-        CGFloat bloc[3] = {0.0, 0.62, 1.0};
-        CGGradientRef bodyG = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bodyC, bloc);
-        CGContextDrawLinearGradient(ctx, bodyG, CGPointMake(tailX, 0), CGPointMake(faceX + faceR, 0), 0);
-        CGGradientRelease(bodyG);
-        // Segment stripes on the tail half.
-        [[UIColor colorWithRed:0.75 green:0.2 blue:0.08 alpha:0.35] setStroke];
-        CGContextSetLineWidth(ctx, 1.0);
-        for (int i = 1; i <= 5; i++) {
-            CGFloat sx = tailX + bodyW * 0.13 * i;
-            CGFloat shrink = faceR * (0.25 + 0.13 * i);
-            CGContextMoveToPoint(ctx, sx, midY - shrink);
-            CGContextAddQuadCurveToPoint(ctx, sx + 3, midY, sx, midY + shrink);
-            CGContextStrokePath(ctx);
-        }
-        CGContextRestoreGState(ctx);
-        CGPathRelease(body);
-        // Smile on the face (right end).
-        if (faceR > 7) {
-            [[UIColor colorWithRed:0.45 green:0.22 blue:0.05 alpha:0.9] setFill];
-            CGFloat er = MAX(faceR * 0.08, 0.9);
-            CGContextFillEllipseInRect(ctx, CGRectMake(faceX - faceR * 0.34 - er, midY - faceR * 0.22 - er, er * 2, er * 2));
-            CGContextFillEllipseInRect(ctx, CGRectMake(faceX + faceR * 0.30 - er, midY - faceR * 0.22 - er, er * 2, er * 2));
-            [[UIColor colorWithRed:0.45 green:0.22 blue:0.05 alpha:0.9] setStroke];
-            CGContextSetLineWidth(ctx, MAX(faceR * 0.09, 1.0));
-            CGContextSetLineCap(ctx, kCGLineCapRound);
-            CGContextAddArc(ctx, faceX, midY + faceR * 0.02, faceR * 0.46, M_PI * 0.12, M_PI * 0.88, 0);
-            CGContextStrokePath(ctx);
-        }
+        // 星河 test3: no comet/sun/head (the orange bar in the
+        // reference video was the owner's screen-recording pointer).
+        // Only translucent nebula + star specks, soft fading front.
     }
     if (!galaxy) {
         // 旭日 glowing head at the progress point.
