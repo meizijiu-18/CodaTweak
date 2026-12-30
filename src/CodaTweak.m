@@ -2292,6 +2292,10 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 }
 
 - (void)setFont:(UIFont *)font {
+    // v3.0 test8: same-size font re-apply must not restart the
+    // marquee (that read as a text refresh during size changes).
+    if (_font && font && fabs(_font.pointSize - font.pointSize) < 0.01 &&
+        [_font.fontName isEqualToString:font.fontName]) return;
     _font = font;
     _label.font = font;
     _label2.font = font;
@@ -2757,6 +2761,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, weak) UIButton *libraryButton;
 @property (nonatomic, weak) UIVisualEffectView *middleCapsule;
 @property (nonatomic, weak) UIView *miniContent;
+@property (nonatomic, weak) UIView *miniTexts;
 @property (nonatomic, weak) UIImageView *coverView;
 @property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
@@ -10658,11 +10663,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.miniCoverWidthConstraint.constant = cover;
     self.miniCoverHeightConstraint.constant = cover;
     self.coverView.layer.cornerRadius = circular ? cover / 2.0 : (big ? 12.0 : 10.0);
-    self.miniTitleHeightConstraint.constant = big ? 22.0 : 19.0;
-    self.miniSubtitleHeightConstraint.constant = big ? 17.0 : 14.0;
-    self.titleMarquee.font = [UIFont systemFontOfSize:(big ? 17.0 : 15.0) weight:UIFontWeightSemibold];
-    self.subtitleMarquee.font = [UIFont systemFontOfSize:(big ? 13.0 : 11.0) weight:UIFontWeightRegular];
+    // v3.0 test8: in minimal, font size never swaps during a
+    // size change (that restarted the marquee = refresh feel).
+    // Text keeps the big font/heights and the whole texts view
+    // scales smoothly (transform animates with the spring);
+    // effective small size ~14.6/11.2, close to the old 15/11.
+    self.miniTitleHeightConstraint.constant = minimal ? 22.0 : 19.0;
+    self.miniSubtitleHeightConstraint.constant = minimal ? 17.0 : 14.0;
+    self.titleMarquee.font = [UIFont systemFontOfSize:(minimal ? 17.0 : 15.0) weight:UIFontWeightSemibold];
+    self.subtitleMarquee.font = [UIFont systemFontOfSize:(minimal ? 13.0 : 11.0) weight:UIFontWeightRegular];
+    CGFloat textScale = minimal ? (big ? 1.0 : 0.86) : 1.0;
+    self.miniTexts.transform = CGAffineTransformMakeScale(textScale, textScale);
     CGFloat play = big ? 44.0 : 36.0;
+    // Play glyph likewise: minimal keeps the 18pt glyph and
+    // scales the button, no point-size jump mid-transition.
+    CGFloat playScale = minimal ? (big ? 1.0 : (14.5 / 18.0)) : 1.0;
+    self.playPauseButton.transform = CGAffineTransformMakeScale(playScale, playScale);
     self.miniPlayWidthConstraint.constant = play;
     self.miniPlayHeightConstraint.constant = play;
     [self applyPlayButtonState];
@@ -10935,6 +10951,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
     UIView *texts = [[UIView alloc] init];
     texts.translatesAutoresizingMaskIntoConstraints = NO;
+    // v3.0 test8: scale about the left edge so minimal size
+    // changes scale text smoothly instead of swapping font size.
+    texts.layer.anchorPoint = CGPointMake(0.0, 0.5);
+    self.miniTexts = texts;
     [texts addSubview:title];
     [texts addSubview:subtitle];
     [NSLayoutConstraint activateConstraints:@[
@@ -12719,7 +12739,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             // stays exactly as before.
             UIImageSymbolConfiguration *config =
                 [UIImageSymbolConfiguration
-                    configurationWithPointSize:(drawn ? 15.5 : (([self isLongPlayerStyle] && !self.minimalSmallEnabled && !self.minimalShrunk) ? 18.0 : 14.5))
+                    configurationWithPointSize:(drawn ? 15.5 : ([self isLongPlayerStyle] ? 18.0 : 14.5))
                                         weight:UIImageSymbolWeightRegular];
             image = [image imageByApplyingSymbolConfiguration:config];
             [button setImage:image forState:UIControlStateNormal];
