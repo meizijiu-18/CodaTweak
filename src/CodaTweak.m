@@ -2794,6 +2794,10 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
 @property (nonatomic, weak) UIButton *playPauseButton;
 @property (nonatomic, weak) UIButton *favButton;
+// v3.0 test16: where the current capsule/drawn pan started
+// (star/play/other), for the one-line trigger log.
+@property (nonatomic, copy) NSString *capsulePanStartRegion;
+@property (nonatomic, copy) NSString *drawnPanStartRegion;
 @property (nonatomic, strong) NSLayoutConstraint *miniFavWidthConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *miniFavHeightConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *miniTextsTrailingFavConstraint;
@@ -3192,6 +3196,7 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)applyBarRowStyleLayout;
 - (void)refreshFavButtonState;
 - (void)favButtonTapped:(id)sender;
+- (void)cancelTransportButtonTracking;
 - (void)openNowPlayingAtPoint:(CGPoint)pointInWindow;
 - (UIWindow *)hostWindow;
 - (UIWindow *)keyWindow;
@@ -5135,7 +5140,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版15";
+    self.title = @"CodaTweak v3.0 测试版16";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7128,6 +7133,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                     forState:UIControlStateNormal];
     [self diagLog:@"FG fav state likeActive=%d title=%@", (int)active, self.lastTrackTitle ?: @""];
 }
+/// test16: a recognised pan/long-press that started on a
+/// transport button must not let the button fire on release.
+/// The window pans cancel touches in view by default; this is
+/// the explicit belt for the long-press (cancelsTouchesInView
+/// =NO) and any path where tracking survived.
+- (void)cancelTransportButtonTracking {
+    for (UIButton *b in @[self.playPauseButton ?: [NSNull null],
+                          self.favButton ?: [NSNull null],
+                          self.drawnPrevButton ?: [NSNull null],
+                          self.drawnNextButton ?: [NSNull null],
+                          self.drawnExpandedPlayButton ?: [NSNull null],
+                          self.drawnPillPlayButton ?: [NSNull null]]) {
+        if (![b isKindOfClass:[UIButton class]]) continue;
+        if (b.tracking) [b cancelTrackingWithEvent:nil];
+    }
+}
 - (void)favButtonTapped:(id)sender {
     UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
     CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
@@ -7686,17 +7707,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CGPoint p = [lp locationInView:capsule];
     CGFloat frac = MIN(MAX(p.x / MAX(CGRectGetWidth(capsule.bounds), 1), 0), 1);
     if (lp.state == UIGestureRecognizerStateBegan) {
-        // Not on transport buttons.
-        for (UIButton *b in @[self.playPauseButton ?: [NSNull null],
-                              self.favButton ?: [NSNull null],
-                              self.drawnPrevButton ?: [NSNull null],
-                              self.drawnNextButton ?: [NSNull null],
-                              self.drawnExpandedPlayButton ?: [NSNull null],
-                              self.drawnPillPlayButton ?: [NSNull null]]) {
-            if (![b isKindOfClass:[UIButton class]] || b.hidden) continue;
-            CGRect f = [b convertRect:b.bounds toView:capsule];
-            if (CGRectContainsPoint(f, p)) return;
-        }
+        // test16: scrub may start on the star/play buttons too,
+        // same as anywhere else. The LP keeps
+        // cancelsTouchesInView=NO, so cancel any button tracking
+        // explicitly — releasing after a scrub must not also
+        // fire the button underneath.
+        [self cancelTransportButtonTracking];
         self.barProgressScrubbing = YES;
         self.barProgressScrubLastSecond = (NSInteger)(frac * self.barProgressDuration);
         self.barProgressSuppressUntil = CFAbsoluteTimeGetCurrent() + 10;
@@ -12353,13 +12369,37 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // towards the two fingers).
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
-    if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
-    if (self.favButton && !self.favButton.hidden &&
-        [touch.view isDescendantOfView:self.favButton]) return NO;
-    if ([touch.view isDescendantOfView:self.drawnPrevButton] ||
-        [touch.view isDescendantOfView:self.drawnNextButton] ||
-        [touch.view isDescendantOfView:self.drawnExpandedPlayButton] ||
-        [touch.view isDescendantOfView:self.drawnPillPlayButton]) return NO;
+    // v3.0 test16 (owner report): the star/play buttons only
+    // own the TAP. A pan or long-press starting on them must
+    // behave exactly like one starting anywhere else on the
+    // player (swipe up = nav, sideways = track change, long
+    // press = scrub), so the button exclusion applies to the
+    // window TAP recognizers only. The pans keep the default
+    // cancelsTouchesInView=YES, so once a swipe is recognised
+    // the button's own touch is cancelled and releasing cannot
+    // also fire the button.
+    BOOL isWindowTap = [self.capsuleWindowTaps containsObject:gestureRecognizer] ||
+                       [self.drawnWindowTaps containsObject:gestureRecognizer];
+    if (isWindowTap) {
+        if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
+        if (self.favButton && !self.favButton.hidden &&
+            [touch.view isDescendantOfView:self.favButton]) return NO;
+        if ([touch.view isDescendantOfView:self.drawnPrevButton] ||
+            [touch.view isDescendantOfView:self.drawnNextButton] ||
+            [touch.view isDescendantOfView:self.drawnExpandedPlayButton] ||
+            [touch.view isDescendantOfView:self.drawnPillPlayButton]) return NO;
+    }
+    if ([self.capsuleWindowPans containsObject:gestureRecognizer]) {
+        self.capsulePanStartRegion =
+            (self.favButton && !self.favButton.hidden &&
+             [touch.view isDescendantOfView:self.favButton]) ? @"star" :
+            [touch.view isDescendantOfView:self.playPauseButton] ? @"play" : @"other";
+    }
+    if ([self.drawnWindowPans containsObject:gestureRecognizer]) {
+        self.drawnPanStartRegion =
+            ([touch.view isDescendantOfView:self.drawnExpandedPlayButton] ||
+             [touch.view isDescendantOfView:self.drawnPillPlayButton]) ? @"play" : @"other";
+    }
     // v1.27 fix #16 (passthrough): the capsule's pan + tap now live
     // on the window, so they see EVERY touch in the window. Only
     // accept touches that begin inside the capsule's frame (by
@@ -12438,10 +12478,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             if (CGRectContainsPoint(f, p)) { inside = YES; break; }
         }
         if (!inside) return NO;
-        for (UIButton *button in @[self.drawnPrevButton ?: [NSNull null],
+        // test16: transport-button frame exclusion is tap-only;
+        // a pan starting on a drawn transport button swipes
+        // like anywhere else on the player.
+        NSArray *drawnButtons = isWindowTap ? @[self.drawnPrevButton ?: [NSNull null],
                                    self.drawnNextButton ?: [NSNull null],
                                    self.drawnExpandedPlayButton ?: [NSNull null],
-                                   self.drawnPillPlayButton ?: [NSNull null]]) {
+                                   self.drawnPillPlayButton ?: [NSNull null]] : @[];
+        for (UIButton *button in drawnButtons) {
             if (![button isKindOfClass:[UIButton class]]) continue;
             if (button.hidden || button.alpha < 0.01) continue;
             CGRect f = [button convertRect:button.bounds toView:window];
@@ -12490,6 +12534,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // nav buttons stuck on screen).
     if (pan.state == UIGestureRecognizerStateBegan && !self.longNavShown)
         self.longNavScrubSuppressed = NO;
+    if (pan.state == UIGestureRecognizerStateBegan)
+        [self cancelTransportButtonTracking];
     if (!self.longNavShown &&
         (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil)) return;
     UIView *capsule = self.middleCapsule;
@@ -12501,6 +12547,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (pan.state == UIGestureRecognizerStateChanged) {
             if (!self.longNavShown && translation.y < -28.0 &&
                 fabs(translation.y) > fabs(translation.x)) {
+                [self diagLog:@"FG pan start=%@ trigger=nav",
+                    self.capsulePanStartRegion ?: @"other"];
                 [self longNavShow];
             }
             if (self.longNavShown)
@@ -12570,10 +12618,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             // Mostly-horizontal swipe: change track.
             if (fabs(horizontal) > fabs(vertical)) {
                 if (horizontal < -kSwipeCommitDistance || predictedX < -kSwipePredictedDistance) {
+                    [self diagLog:@"FG pan start=%@ trigger=track-left",
+                        self.capsulePanStartRegion ?: @"other"];
                     [self swipeTrackLeft:YES];
                     return;
                 }
                 if (horizontal > kSwipeCommitDistance || predictedX > kSwipePredictedDistance) {
+                    [self diagLog:@"FG pan start=%@ trigger=track-right",
+                        self.capsulePanStartRegion ?: @"other"];
                     [self swipeTrackLeft:NO];
                     return;
                 }
@@ -12586,6 +12638,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                 // the finger lifts; sliding back cancels the entry.
                 if (![self isLongPlayerStyle] &&
                     (vertical < -kSwipeCommitDistance || predictedY < -kSwipePredictedDistance)) {
+                    [self diagLog:@"FG pan start=%@ trigger=nav",
+                        self.capsulePanStartRegion ?: @"other"];
                     [self swipeUpToExplore];
                     return;
                 }
@@ -19075,6 +19129,8 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
 /// thresholds and slide as the Safari capsule. Vertical drags
 /// do nothing (no swipe-up in this style).
 - (void)drawnPlayerPan:(UIPanGestureRecognizer *)pan {
+    if (pan.state == UIGestureRecognizerStateBegan)
+        [self cancelTransportButtonTracking];
     if (self.barProgressScrubbing || CFAbsoluteTimeGetCurrent() < self.barProgressSuppressUntil) return;
     if (![self drawnActionsAllowed]) return;
     if (pan.state != UIGestureRecognizerStateEnded) {
@@ -19098,7 +19154,9 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     } else {
         return;
     }
-    [self diagLog:@"FG DRAWN swipe %@", left ? @"left(next)" : @"right(prev)"];
+    [self diagLog:@"FG pan start=%@ trigger=%@",
+        self.drawnPanStartRegion ?: @"other",
+        left ? @"track-left" : @"track-right"];
     [self swipeTrackLeft:left];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
