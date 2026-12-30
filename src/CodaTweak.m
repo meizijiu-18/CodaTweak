@@ -5048,7 +5048,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v2.9 测试版10";
+    self.title = @"CodaTweak v2.9 测试版11";
     return self;
 }
 
@@ -5318,6 +5318,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (section != 0) return nil;
     UITableViewHeaderFooterView *header =
         [tableView dequeueReusableHeaderFooterViewWithIdentifier:@"CodaStyleHeader"];
+    header.textLabel.text = nil;
     UILabel *label = [header.contentView viewWithTag:2901];
     if (!label) {
         label = [[UILabel alloc] init];
@@ -5336,7 +5337,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"底栏样式";
+    // v2.9 test11: section 0 title is the custom header above;
+    // returning it here too drew both labels overlapped on device.
     if (section == 2) return @"小组件";
     if (section == 4) return @"诊断日志";
     return nil;
