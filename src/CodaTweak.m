@@ -5094,7 +5094,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版7";
+    self.title = @"CodaTweak v3.0 测试版8";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -10630,10 +10630,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.middleLeadingMinimal.active = minimal;
     self.middleTrailingMinimal.active = minimal;
     BOOL big = minimal && !self.minimalSmallEnabled && !self.minimalShrunk;
-    // v3.0 test6: minimal small also narrows — 16pt in from
-    // each side, centred, not full row width. Shrink mode
-    // animates through here, so width follows height.
-    CGFloat sideInset = (minimal && !big) ? 16.0 : 0.0;
+    // v3.0 test8: minimal regular narrows slightly (6pt in
+    // from each side); minimal small lengthens back a little
+    // (10pt in from each side, was 16). Shrink mode animates
+    // through here, so width follows height.
+    CGFloat sideInset = minimal ? (big ? 6.0 : 10.0) : 0.0;
     self.middleLeadingMinimal.constant = sideInset;
     self.middleTrailingMinimal.constant = -sideInset;
     CGFloat h = big ? 60.0 : kBarHeight;
