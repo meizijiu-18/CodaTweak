@@ -1002,6 +1002,7 @@ static BOOL CodaCustomBgClearSystemBase = NO;
 /// Set at present time (before the panel renders), cleared
 /// when the page underneath will-appears (dismissal).
 static BOOL CodaCustomBgPresentedOpaque = NO;
+static CFAbsoluteTime CodaCustomBgPresentedOpaqueSince = 0;
 /// v2.6 test3: page text colour follows background luminance
 /// (user 2026-12-26). Active only while custom bg is on,
 /// portrait, image present and no presented page (settings
@@ -7885,6 +7886,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             player = CodaPlayerShowNowPlaying(npAddr, svc);
     }
     CodaCustomBgPresentedOpaque = !player;
+    CodaCustomBgPresentedOpaqueSince = CFAbsoluteTimeGetCurrent();
     [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=swizzle-%@",
         CodaShortClassName([vc class]),
         player ? @"player" : @"panel",
@@ -8202,7 +8204,30 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self applyCustomBackgroundWithReason:reason];
 }
 
+/// Owner log 2026-12-30: DROP? presentedOpaque=1 presented=nil
+/// — the flag stayed set after the panel was gone (underlying
+/// SwiftUI page will-appear never cleared it), so
+/// +systemBackgroundColor kept returning the real colour and
+/// the opaque page base covered the custom image until a tab
+/// switch. Self-heal: flag set >1s with no presented VC in
+/// the whole chain = stale, clear it. A presenting/dismissing
+/// panel keeps presentedViewController non-nil, so the login
+/// panel path is untouched.
+- (void)customBgClearStalePresentedOpaqueWithReason:(NSString *)reason {
+    if (!CodaCustomBgPresentedOpaque) return;
+    if (CFAbsoluteTimeGetCurrent() - CodaCustomBgPresentedOpaqueSince < 1.0) return;
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    UIViewController *vc = window.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if (vc != window.rootViewController) return; // panel still up
+    if (self.tabBarController.presentedViewController) return;
+    CodaCustomBgPresentedOpaque = NO;
+    [self diagLog:@"FG custom-bg presented-opaque cleared-stale reason=%@ age=%.1fs",
+        reason ?: @"-",
+        CFAbsoluteTimeGetCurrent() - CodaCustomBgPresentedOpaqueSince];
+}
 - (void)applyCustomBackgroundWithReason:(NSString *)reason {
+    [self customBgClearStalePresentedOpaqueWithReason:reason];
     self.customBgLastApplyTime = CFAbsoluteTimeGetCurrent();
     if (![self isPortraitInterface]) {
         [self restoreCustomBackgroundWithReason:@"landscape"];
