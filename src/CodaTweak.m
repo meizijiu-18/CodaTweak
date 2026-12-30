@@ -2624,6 +2624,7 @@ static const NSTimeInterval kScrollStartPause = 1.8;
 @property (nonatomic, assign) CFAbsoluteTime customBgLuminanceMtime;
 @property (nonatomic, assign) CGFloat customBgLuminanceBlur;
 @property (nonatomic, assign) CFAbsoluteTime customBgLastApplyTime;
+@property (nonatomic, assign) CFAbsoluteTime customBgLastDropLogTime;
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
 @property (nonatomic, assign) CFAbsoluteTime customBgLaunchT0;
 @property (nonatomic, assign) BOOL customBgFirstApplyLogged;
@@ -8057,6 +8058,47 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// page appear, tab switch, trait change, foreground return,
 /// rotation back to portrait. Never called from scrolling or
 /// from defaults notifications (the v2.2 stutter lesson).
+/// v3.0 test3 diagnostic (owner: custom bg sometimes drops,
+/// tab switch brings it back; cause unproven, log only, no
+/// blind fix): before each apply, if the applied state looks
+/// dropped, log exactly which piece is missing so the next
+/// log separates image-removed / alpha / clear-flag /
+/// presented-opaque-stuck / covered-by-opaque-base.
+- (void)customBgCheckDroppedWithReason:(NSString *)reason {
+    if (!self.customBgEnabled || ![self customBgHasImage]) return;
+    if (![self isPortraitInterface]) return;
+    if (!self.customBgFirstApplyLogged) return;
+    UIView *img = self.customBgImageView;
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    UIViewController *presented =
+        window.rootViewController.presentedViewController;
+    BOOL abnormal = !img || !img.superview ||
+        img.superview != window || img.hidden ||
+        fabs(img.alpha - self.customBgOpacity) > 0.01 ||
+        !((UIImageView *)img).image ||
+        !CodaCustomBgClearSystemBase ||
+        (CodaCustomBgPresentedOpaque && !presented);
+    if (!abnormal) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - self.customBgLastDropLogTime < 5.0) return;
+    self.customBgLastDropLogTime = now;
+    NSUInteger idx = img.superview
+        ? [img.superview.subviews indexOfObject:img] : NSNotFound;
+    [self diagLog:@"FG custom-bg DROP? reason=%@ img=%p super=%@ idx=%lu alpha=%.2f want=%.2f hidden=%d hasImg=%d clearFlag=%d presentedOpaque=%d presented=%@ tab=%ld lastApplyAgo=%.1fs frame=%.0f,%.0f %.0fx%.0f win=%.0fx%.0f",
+        reason ?: @"-", img,
+        img.superview ? NSStringFromClass([img.superview class]) : @"nil",
+        (unsigned long)idx, img.alpha, self.customBgOpacity,
+        (int)img.hidden, (int)(((UIImageView *)img).image != nil),
+        (int)CodaCustomBgClearSystemBase,
+        (int)CodaCustomBgPresentedOpaque,
+        presented ? CodaShortClassName([presented class]) : @"nil",
+        (long)(self.tabBarController ? self.tabBarController.selectedIndex : -1),
+        now - self.customBgLastApplyTime,
+        img.frame.origin.x, img.frame.origin.y,
+        img.frame.size.width, img.frame.size.height,
+        window.bounds.size.width, window.bounds.size.height];
+}
+
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -8065,6 +8107,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     if (!self.customBgEnabled) return;
+    [self customBgCheckDroppedWithReason:reason];
     // Portrait only (user 2026-12-25): landscape is fully stock.
     if (![self isPortraitInterface]) {
         [self restoreCustomBackgroundWithReason:@"landscape"];
