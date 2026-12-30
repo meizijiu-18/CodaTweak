@@ -797,27 +797,10 @@ BOOL CWBResetWidgetGroupToDefault(void){
 @end
 
 static void blog(NSString *msg){ if(![[[NSUserDefaults alloc] initWithSuiteName:WG()] boolForKey:@"widgetLogEnabled"]) return; @try{ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()]; if(!dir)return; NSString *line=[NSString stringWithFormat:@"%.3f %@\n",[NSDate date].timeIntervalSince1970,msg]; NSURL *u=[dir URLByAppendingPathComponent:@"bridge-log.txt"]; if(![[NSFileManager defaultManager] fileExistsAtPath:u.path]){ [line writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; } NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:u.path]; if(!h)return; [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile]; } @catch(id e){} }
-// test21: guard rejections bypass the widget-log switch (recorded
-// even when off), deduped once per guard per launch - a false
-// rejection is deterministic and must never be silent.
-static void blogGuard(const char *guard,NSString *msg){
- static NSMutableSet *seen=nil;
- if(!seen) seen=[NSMutableSet set];
- NSString *key=[NSString stringWithUTF8String:guard];
- if([seen containsObject:key]) return;
- [seen addObject:key];
- @try{ NSURL *dir=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:WG()]; if(!dir)return;
-  NSString *line=[NSString stringWithFormat:@"%.3f guard-reject %s %@\n",[NSDate date].timeIntervalSince1970,guard,msg];
-  NSURL *u=[dir URLByAppendingPathComponent:@"bridge-log.txt"];
-  if(![[NSFileManager defaultManager] fileExistsAtPath:u.path]){ [line writeToURL:u atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; }
-  NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:u.path]; if(!h)return;
-  [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile];
- } @catch(id e){}
-}
 static uint32_t codaImageIndex(void){ uint32_t n=_dyld_image_count(); for(uint32_t i=0;i<n;i++){const char *name=_dyld_get_image_name(i); if(!name)continue; const char *b=strrchr(name,'/'); b=b?b+1:name; if(strcmp(b,"CodaIOS")==0||strstr(name,"CodaIOS.app"))return i;} return 0; }
-static const void *fileOffPtr(const struct mach_header_64 *h,uint32_t off,uintptr_t slide){ uintptr_t cur=(uintptr_t)(h+1); uintptr_t end=cur+h->sizeofcmds; for(uint32_t i=0;i<h->ncmds;i++){ if(cur+sizeof(struct load_command)>end)return NULL; struct load_command *lc=(struct load_command*)cur; if(lc->cmdsize<sizeof(struct load_command)||cur+lc->cmdsize>end)return NULL; if(lc->cmd==LC_SEGMENT_64){ if(lc->cmdsize<sizeof(struct segment_command_64))return NULL; struct segment_command_64 *seg=(struct segment_command_64*)lc; if(off>=seg->fileoff&&off<seg->fileoff+seg->filesize)return (const void*)(seg->vmaddr+(off-seg->fileoff)+slide);} cur+=lc->cmdsize;} return NULL; }
-static uintptr_t lookupSym(const char *name){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h||h->magic!=MH_MAGIC_64)return 0; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); struct symtab_command *st=NULL; uintptr_t cmdsEnd=cur+h->sizeofcmds; for(uint32_t i=0;i<h->ncmds;i++){ if(cur+sizeof(struct load_command)>cmdsEnd)break; struct load_command *lc=(struct load_command*)cur; if(lc->cmdsize<sizeof(struct load_command)||cur+lc->cmdsize>cmdsEnd)break; if(lc->cmd==LC_SYMTAB&&lc->cmdsize>=sizeof(struct symtab_command)){st=(struct symtab_command*)lc;break;} cur+=lc->cmdsize;} if(!st)return 0; const struct nlist_64 *syms=fileOffPtr(h,st->symoff,slide); const char *strs=fileOffPtr(h,st->stroff,slide); if(!syms||!strs)return 0; size_t len=strlen(name); for(uint32_t i=0;i<st->nsyms;i++){const struct nlist_64 *nl=&syms[i]; if(!nl->n_un.n_strx||nl->n_un.n_strx>=st->strsize||!memchr(strs+nl->n_un.n_strx,'\0',st->strsize-nl->n_un.n_strx)||!nl->n_value||!nl->n_sect)continue; const char *sn=strs+nl->n_un.n_strx; if(strncmp(sn,name,len)==0&&sn[len]=='\0')return (uintptr_t)nl->n_value+slide;} return 0; }
-static BOOL inSeg(uintptr_t a,const char *segName){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h||h->magic!=MH_MAGIC_64)return NO; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); uintptr_t end=cur+h->sizeofcmds; for(uint32_t i=0;i<h->ncmds;i++){ if(cur+sizeof(struct load_command)>end)return NO; struct load_command *lc=(struct load_command*)cur; if(lc->cmdsize<sizeof(struct load_command)||cur+lc->cmdsize>end)return NO; if(lc->cmd==LC_SEGMENT_64){ if(lc->cmdsize<sizeof(struct segment_command_64))return NO; struct segment_command_64 *seg=(struct segment_command_64*)lc; if(strncmp(seg->segname,segName,sizeof(seg->segname))==0){uintptr_t s=seg->vmaddr+slide; return a>=s&&a<s+seg->vmsize;}} cur+=lc->cmdsize;} return NO; }
+static const void *fileOffPtr(const struct mach_header_64 *h,uint32_t off,uintptr_t slide){ uintptr_t cur=(uintptr_t)(h+1); for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SEGMENT_64){struct segment_command_64 *seg=(struct segment_command_64*)lc; if(off>=seg->fileoff&&off<seg->fileoff+seg->filesize)return (const void*)(seg->vmaddr+(off-seg->fileoff)+slide);} cur+=lc->cmdsize;} return NULL; }
+static uintptr_t lookupSym(const char *name){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h||h->magic!=MH_MAGIC_64)return 0; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); struct symtab_command *st=NULL; for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SYMTAB){st=(struct symtab_command*)lc;break;} cur+=lc->cmdsize;} if(!st)return 0; const struct nlist_64 *syms=fileOffPtr(h,st->symoff,slide); const char *strs=fileOffPtr(h,st->stroff,slide); if(!syms||!strs)return 0; size_t len=strlen(name); for(uint32_t i=0;i<st->nsyms;i++){const struct nlist_64 *nl=&syms[i]; if(!nl->n_un.n_strx||nl->n_un.n_strx>=st->strsize||!nl->n_value||!nl->n_sect)continue; const char *sn=strs+nl->n_un.n_strx; if(strncmp(sn,name,len)==0&&sn[len]=='\0')return (uintptr_t)nl->n_value+slide;} return 0; }
+static BOOL inSeg(uintptr_t a,const char *segName){ uint32_t idx=codaImageIndex(); const struct mach_header_64 *h=(const struct mach_header_64*)_dyld_get_image_header(idx); if(!h)return NO; uintptr_t slide=(uintptr_t)_dyld_get_image_vmaddr_slide(idx); uintptr_t cur=(uintptr_t)(h+1); for(uint32_t i=0;i<h->ncmds;i++){struct load_command *lc=(struct load_command*)cur; if(lc->cmd==LC_SEGMENT_64){struct segment_command_64 *seg=(struct segment_command_64*)lc; if(strncmp(seg->segname,segName,sizeof(seg->segname))==0){uintptr_t s=seg->vmaddr+slide; return a>=s&&a<s+seg->vmsize;}} cur+=lc->cmdsize;} return NO; }
 __asm__(".text\n.globl _CWBSwiftCallVoid\n.private_extern _CWBSwiftCallVoid\n_CWBSwiftCallVoid:\n stp x20,x30,[sp,#-16]!\n mov x16,x0\n mov x20,x1\n mov x0,#0\n blr x16\n ldp x20,x30,[sp],#16\n ret\n");
 extern void CWBSwiftCallVoid(uintptr_t fn,id self);
 // Same self-in-x20 convention, returns x0/x1 (Array buffer in x0,
@@ -1082,14 +1065,6 @@ static NSString *qActualFieldNames(const unsigned char *desc,uint32_t numFields)
  }
  return out;
 }
-// test21 A2: name pointer must land in host __TEXT and match
-// exactly within the expected length before any strcmp reads it.
-static BOOL qNameEqualsSeg(const char *ptr,const char *expect){
- if(!ptr||!expect) return NO;
- size_t len=strlen(expect);
- if(!inSeg((uintptr_t)ptr,"__TEXT")||!inSeg((uintptr_t)ptr+len,"__TEXT")) return NO;
- return memcmp(ptr,expect,len+1)==0;
-}
 static BOOL qValidateMeta(uintptr_t accessor,const char *expectName,const char *const *expectFields,uint32_t expectCount,
                           uint32_t *offsetsOut,uint64_t *sizeOut,uint64_t *strideOut){
  // Struct metadata: [kind=0x200][descriptor][field offsets uint32...].
@@ -1100,19 +1075,16 @@ static BOOL qValidateMeta(uintptr_t accessor,const char *expectName,const char *
  if(!meta||((uintptr_t)meta&7)){ blog([NSString stringWithFormat:@"queue-meta %s fail meta=%p",expectName,meta]); return NO; }
  uintptr_t kind=*(uintptr_t*)meta;
  const unsigned char *desc=*(const unsigned char**)((const unsigned char*)meta+8);
- if(kind!=0x200||!desc||((uintptr_t)desc&3)||(uintptr_t)desc<0x100000000ULL||
-    !inSeg((uintptr_t)desc,"__TEXT")||!inSeg((uintptr_t)desc+27,"__TEXT")){
-  blogGuard("A2-desc-seg",[NSString stringWithFormat:@"queue-meta %s fail kind=0x%lx desc=%p",expectName,(unsigned long)kind,desc]); return NO; }
+ if(kind!=0x200||!desc||((uintptr_t)desc&3)||(uintptr_t)desc<0x100000000ULL){
+  blog([NSString stringWithFormat:@"queue-meta %s fail kind=0x%lx desc=%p",expectName,(unsigned long)kind,desc]); return NO; }
  int32_t nameRel=*(const int32_t*)(desc+8);
  const char *name=(const char*)(desc+8+nameRel);
  uint32_t numFields=*(const uint32_t*)(desc+20);
  uint32_t fovOff=*(const uint32_t*)(desc+24);
- if(!qNameEqualsSeg(name,expectName)||numFields!=expectCount||fovOff<1||fovOff>16){
-  blogGuard("A2-name-seg",[NSString stringWithFormat:@"queue-meta %s fail name-seg-or-mismatch numFields=%u expectFields=%u fovOff=%u fields=[%@]",expectName,numFields,expectCount,fovOff,qActualFieldNames(desc,numFields)]); return NO; }
+ if(strcmp(name,expectName)!=0||numFields!=expectCount||fovOff<1||fovOff>16){
+  blog([NSString stringWithFormat:@"queue-meta %s fail name=%s numFields=%u expectFields=%u fovOff=%u fields=[%@]",expectName,name,numFields,expectCount,fovOff,qActualFieldNames(desc,numFields)]); return NO; }
  int32_t fieldsRel=*(const int32_t*)(desc+16);
  const unsigned char *fd=desc+16+fieldsRel;
- if(!inSeg((uintptr_t)fd,"__TEXT")||!inSeg((uintptr_t)fd+15,"__TEXT")){
-  blogGuard("A2-fd-seg",[NSString stringWithFormat:@"queue-meta %s fail fd=%p seg",expectName,fd]); return NO; }
  uint16_t fdKind=*(const uint16_t*)(fd+8);
  uint16_t recSize=*(const uint16_t*)(fd+10);
  uint32_t fdNum=*(const uint32_t*)(fd+12);
@@ -1122,9 +1094,8 @@ static BOOL qValidateMeta(uintptr_t accessor,const char *expectName,const char *
   const unsigned char *rec=fd+16+i*recSize;
   int32_t fnRel=*(const int32_t*)(rec+8);
   const char *fn=(const char*)(rec+8+fnRel);
-  if(!inSeg((uintptr_t)rec,"__TEXT")||!inSeg((uintptr_t)rec+11,"__TEXT")||
-     !qNameEqualsSeg(fn,expectFields[i])){
-   blogGuard("A2-field-seg",[NSString stringWithFormat:@"queue-meta %s fail field[%u] seg-or-mismatch expect=%s",expectName,i,expectFields[i]]); return NO; }
+  if(strcmp(fn,expectFields[i])!=0){
+   blog([NSString stringWithFormat:@"queue-meta %s fail field[%u]=%s expect=%s",expectName,i,fn,expectFields[i]]); return NO; }
  }
  const void *vwt=*(const void**)((const unsigned char*)meta-8);
  if(!vwt||((uintptr_t)vwt&7)){ blog([NSString stringWithFormat:@"queue-meta %s fail vwt=%p",expectName,vwt]); return NO; }
@@ -1176,13 +1147,6 @@ static NSDictionary *qTrackAt(uintptr_t getter,void *svc,NSString *src,long long
   blog([NSString stringWithFormat:@"queue-read src=%@ count=%lld unreasonable",src,count]);
   qReleaseWord(buf); return nil; }
  if(count==0||index<0||index>=count){ qReleaseWord(buf); return nil; }
- // test21 A4: album substructure + string fields must fit inside
- // the validated element sizes before any offset read.
- if(qTrackOff[4]+qAlbumSize>qTrackSize||qAlbumOff[1]+16>qAlbumSize||
-    qAlbumOff[2]+16>qAlbumSize||qTrackOff[1]+16>qTrackSize||
-    qTrackOff[5]+8>qTrackSize){
-  blogGuard("A4-album-fit",[NSString stringWithFormat:@"queue-read src=%@ album-fit fail trackSize=%llu albumSize=%llu",src,qTrackSize,qAlbumSize]);
-  qReleaseWord(buf); return nil; }
  const unsigned char *elem=(const unsigned char*)(buf+32+index*(long long)qTrackStride);
  int64_t tid=*(const int64_t*)(elem+qTrackOff[0]);
  uintptr_t nameW0=*(const uintptr_t*)(elem+qTrackOff[1]);
@@ -1496,8 +1460,8 @@ static void lRefresh(NSString *reason,int attempt){
    const void *vwt=(meta&&qPtrLike((uintptr_t)meta))?*(const void**)((const unsigned char*)meta-8):NULL;
    void *destroyFn=(vwt&&qPtrLike((uintptr_t)vwt))?*(void**)((const unsigned char*)vwt+8):NULL;
    blog([NSString stringWithFormat:@"lyric-schedule destroy meta=%p vwt=%p fn=%p linesBuf=%p",meta,vwt,destroyFn,(void*)linesBuf]);
-   if(destroyFn&&qPtrLike((uintptr_t)destroyFn)&&inSeg((uintptr_t)destroyFn,"__TEXT")) ((void(*)(void*,void*))destroyFn)(buf,meta);
-   else blogGuard("A3-destroy-seg",@"lyric-schedule destroy SKIPPED bad-pointer (leak one copy, no crash)");
+   if(destroyFn&&qPtrLike((uintptr_t)destroyFn)) ((void(*)(void*,void*))destroyFn)(buf,meta);
+   else blog(@"lyric-schedule destroy SKIPPED bad-pointer (leak one copy, no crash)");
   }
   free(buf);
   if(![forTitle isEqualToString:trueTitle?:@""]){ blog([NSString stringWithFormat:@"lyric-schedule stale for=%@ cur=%@",forTitle,trueTitle]); return; }

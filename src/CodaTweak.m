@@ -1369,25 +1369,6 @@ static BOOL gPlayerShowNowPlayingResolved = NO;
 // stale rate and a restored title looks "changed", so the old
 // guard passed on cold start.)
 
-/// test21: A-class guard rejections are deterministic, never
-/// occasional - if a guard ever rejects legitimate host data the
-/// feature stays off every launch. Record the first rejection so
-/// it surfaces in the exported diagnostic log (flushed by the
-/// first diagLog call) instead of failing silently.
-static char gGuardReject[8][192];
-static int gGuardRejectCount = 0;
-static void CodaGuardReject(const char *guard, unsigned long long a,
-                            unsigned long long b) {
-    for (int i = 0; i < gGuardRejectCount; i++)
-        if (strstr(gGuardReject[i], guard)) return;
-    if (gGuardRejectCount >= 8) return;
-    snprintf(gGuardReject[gGuardRejectCount],
-             sizeof(gGuardReject[0]),
-             "FG guard-reject %s a=%llu b=%llu", guard, a, b);
-    NSLog(@"CodaTweak %s", gGuardReject[gGuardRejectCount]);
-    gGuardRejectCount++;
-}
-
 /// Convert a Mach-O file offset to a pointer into the mapped image:
 /// find the segment whose file range contains the offset and translate
 /// through its vmaddr (+ slide). The symbol/string tables live in
@@ -1396,24 +1377,10 @@ static const void *CodaMachOFileOffsetToPointer(const struct mach_header_64 *hea
                                                 uint32_t fileoff,
                                                 uintptr_t slide) {
     uintptr_t cursor = (uintptr_t)(header + 1);
-    uintptr_t cmdsEnd = cursor + header->sizeofcmds;
     for (uint32_t i = 0; i < header->ncmds; i++) {
-        if (cursor + sizeof(struct load_command) > cmdsEnd) {
-            CodaGuardReject("A5-fileoff-cmdsEnd", i, header->sizeofcmds);
-            return NULL;
-        }
         struct load_command *lc = (struct load_command *)cursor;
-        if (lc->cmdsize < sizeof(struct load_command) ||
-            cursor + lc->cmdsize > cmdsEnd) {
-            CodaGuardReject("A5-fileoff-cmdsize", lc->cmd, lc->cmdsize);
-            return NULL;
-        }
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (lc->cmdsize < sizeof(struct segment_command_64)) {
-                CodaGuardReject("A5-fileoff-short", lc->cmd, lc->cmdsize);
-                return NULL;
-            }
             if (fileoff >= seg->fileoff && fileoff < seg->fileoff + seg->filesize) {
                 return (const void *)(seg->vmaddr + (fileoff - seg->fileoff) + slide);
             }
@@ -1479,21 +1446,10 @@ static BOOL CodaMainBinarySymtab(const struct nlist_64 **outSymbols,
     if (!header || header->magic != MH_MAGIC_64) return NO;
     uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
     uintptr_t cursor = (uintptr_t)(header + 1);
-    uintptr_t cmdsEnd = cursor + header->sizeofcmds;
     struct symtab_command *symtab = NULL;
     for (uint32_t i = 0; i < header->ncmds; i++) {
-        if (cursor + sizeof(struct load_command) > cmdsEnd) {
-            CodaGuardReject("A5-symtab-cmdsEnd", i, header->sizeofcmds); break;
-        }
         struct load_command *lc = (struct load_command *)cursor;
-        if (lc->cmdsize < sizeof(struct load_command) ||
-            cursor + lc->cmdsize > cmdsEnd) {
-            CodaGuardReject("A5-symtab-cmdsize", lc->cmd, lc->cmdsize); break;
-        }
-        if (lc->cmd == LC_SYMTAB &&
-            lc->cmdsize >= sizeof(struct symtab_command)) {
-            symtab = (struct symtab_command *)lc; break;
-        }
+        if (lc->cmd == LC_SYMTAB) { symtab = (struct symtab_command *)lc; break; }
         cursor += lc->cmdsize;
     }
     if (!symtab || symtab->nsyms == 0) return NO;
@@ -1517,24 +1473,10 @@ static BOOL CodaMainImageSegmentRange(const char *segName,
     if (!header || header->magic != MH_MAGIC_64) return NO;
     uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
     uintptr_t cursor = (uintptr_t)(header + 1);
-    uintptr_t cmdsEnd = cursor + header->sizeofcmds;
     for (uint32_t i = 0; i < header->ncmds; i++) {
-        if (cursor + sizeof(struct load_command) > cmdsEnd) {
-            CodaGuardReject("A5-segment-cmdsEnd", i, header->sizeofcmds);
-            return NO;
-        }
         struct load_command *lc = (struct load_command *)cursor;
-        if (lc->cmdsize < sizeof(struct load_command) ||
-            cursor + lc->cmdsize > cmdsEnd) {
-            CodaGuardReject("A5-segment-cmdsize", lc->cmd, lc->cmdsize);
-            return NO;
-        }
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (lc->cmdsize < sizeof(struct segment_command_64)) {
-                CodaGuardReject("A5-segment-short", lc->cmd, lc->cmdsize);
-                return NO;
-            }
             if (strncmp(seg->segname, segName, sizeof(seg->segname)) == 0) {
                 *outStart = (uintptr_t)seg->vmaddr + slide;
                 *outEnd = (uintptr_t)(seg->vmaddr + seg->vmsize) + slide;
@@ -1568,18 +1510,6 @@ static BOOL CodaAddressIsInDataSegment(uintptr_t addr) {
     return NO;
 }
 
-/// test21 A5: symbol name must NUL-terminate inside the string
-/// table before any strcmp/strstr/strlen reads past its end.
-static BOOL CodaSymNameTerminated(const char *strings, uint32_t strx,
-                                  uint32_t strsize) {
-    if (!strings || strx == 0 || strx >= strsize) return NO;
-    if (!memchr(strings + strx, '\0', strsize - strx)) {
-        CodaGuardReject("A5-symname-unterminated", strx, strsize);
-        return NO;
-    }
-    return YES;
-}
-
 static BOOL CodaStringEndsWith(const char *str, const char *suffix) {
     size_t strLen = strlen(str);
     size_t suffixLen = strlen(suffix);
@@ -1601,7 +1531,7 @@ static uintptr_t CodaLookupSymbolInMainBinary(const char *name) {
     size_t nameLen = strlen(name);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue; // undefined / absolute
         const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, name, nameLen) == 0 && symName[nameLen] == '\0') {
@@ -1624,7 +1554,7 @@ static uintptr_t CodaLookupAdvanceToNextInMainBinary(void) {
     size_t prefixLen = strlen(kPlayerServiceNextPrefix);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
         const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, kPlayerServiceNextPrefix, prefixLen) != 0) continue;
@@ -1872,7 +1802,7 @@ static uintptr_t CodaResolveSeekAddress(void) {
     size_t prefixLen = strlen(prefix);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
         const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, prefix, prefixLen) != 0) continue;
@@ -2013,7 +1943,7 @@ static uintptr_t CodaResolveMiniPlayerSetClosureAddress(void) {
     size_t prefixLen = strlen(kMiniPlayerSetClosurePrefix);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
         const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, kMiniPlayerSetClosurePrefix, prefixLen) != 0) continue;
@@ -3584,7 +3514,6 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     UITableViewCell *cell=[t dequeueReusableCellWithIdentifier:@"CodaWidgetSpinOptionCell" forIndexPath:ip];
     cell.accessoryView=nil;
     NSInteger optRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row;
-    if (optRow<0||optRow>2) { CodaGuardReject("A6-spin-row",(unsigned long long)optRow,(unsigned long long)ip.section); optRow=MIN(MAX(optRow,0),2); }
     cell.textLabel.text=@[@"关闭",@"常规",@"稍快"][(NSUInteger)optRow];
     cell.detailTextLabel.text=(optRow==2)?@"小组件帧率限制，可能看起来有掉帧感":nil;
     cell.detailTextLabel.font=[UIFont systemFontOfSize:13];
@@ -3598,7 +3527,6 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     [t deselectRowAtIndexPath:ip animated:YES];
     if (ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row==1) return;
     NSInteger optRow=(ip.section==1 && CodaWidgetMediumSpinMode()==0 && ip.row>1) ? ip.row-1 : ip.row;
-    if (optRow<0||optRow>2) { CodaGuardReject("A6-spin-row",(unsigned long long)optRow,(unsigned long long)ip.section); optRow=MIN(MAX(optRow,0),2); }
     if (ip.section==0) CodaWidgetMaterializeMediumSpinMode(); // 改小号前先冻结中号旧值,兜底
     NSUserDefaults *d=CodaWidgetDefaults();
     [d setInteger:(NSInteger[]){0,2,1}[optRow] forKey:(ip.section==0?@"widgetSpinMode":ip.section==1?@"widgetMediumSpinMode":@"widgetLargeSpinMode")];
@@ -3688,13 +3616,6 @@ static BOOL CodaWidgetMediumSquareCover(void){ id v=[CodaWidgetDefaults() object
     cell.textLabel.numberOfLines=0;
     cell.textLabel.font=[UIFont systemFontOfSize:15];
     if(!groups.count){
-        cell.textLabel.text=@"没有授权的共享组";
-        cell.selectionStyle=UITableViewCellSelectionStyleNone;
-        cell.accessoryType=UITableViewCellAccessoryNone;
-        return cell;
-    }
-    if (ip.row<0 || ip.row>=(NSInteger)groups.count) {
-        CodaGuardReject("A6-group-row",(unsigned long long)ip.row,(unsigned long long)groups.count);
         cell.textLabel.text=@"没有授权的共享组";
         cell.selectionStyle=UITableViewCellSelectionStyleNone;
         cell.accessoryType=UITableViewCellAccessoryNone;
@@ -7102,18 +7023,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// dispatched, so logging can never change scheduling.
 - (void)diagLog:(NSString *)format, ... {
     if (![NSThread isMainThread]) return;
-    // Guard rejections bypass the diagnostic switch (breadcrumb
-    // style): recorded even when the switch is off, once per guard
-    // per launch, so a false rejection is never silent.
-    if (gGuardRejectCount > 0) {
-        if (!self.diagLogLines) self.diagLogLines = [NSMutableArray array];
-        for (int i = 0; i < gGuardRejectCount; i++)
-            [self.diagLogLines addObject:
-                [NSString stringWithUTF8String:gGuardReject[i]]];
-        gGuardRejectCount = 0;
-        while (self.diagLogLines.count > 1000)
-            [self.diagLogLines removeObjectAtIndex:0];
-    }
     // v1.26 (thirteenth pass): the settings-page switch. Off means
     // no new lines; existing lines stay until the user clears them.
     if (!self.diagLogEnabled) return;
@@ -12443,7 +12352,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSMutableArray<NSString *> *presentShowOpen = [NSMutableArray array];
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (!CodaSymNameTerminated(strings, nl->n_un.n_strx, strsize)) continue;
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
         const char *symName = strings + nl->n_un.n_strx;
         NSString *name = [NSString stringWithUTF8String:symName];
@@ -19633,9 +19542,7 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         return;
     }
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
-    [self diagLog:@"FG long-player nav go=%ld %@",
-        (long)target,
-        (target>=0 && target<(NSInteger)names.count) ? names[(NSUInteger)target] : @"?"];
+    [self diagLog:@"FG long-player nav go=%ld %@", (long)target, names[(NSUInteger)target]];
     if (target == 1 && self.tabBarController.selectedIndex == 1) {
         [self swipeUpToExplore];
     } else {
@@ -21140,14 +21047,8 @@ static BOOL CodaLensIsIntType(char t) {
             // reselect-to-top); settling flag stops the tap
             // handler settling twice. Then spring home.
             self.drawnTabDragSettling = YES;
-            if (nearest>=0 &&
-                nearest<(NSInteger)self.drawnTabButtons.count)
-                [self drawnTabButtonTapped:
-                    self.drawnTabButtons[(NSUInteger)nearest]];
-            else
-                CodaGuardReject("A6-tab-nearest",
-                    (unsigned long long)nearest,
-                    (unsigned long long)self.drawnTabButtons.count);
+            [self drawnTabButtonTapped:
+                self.drawnTabButtons[(NSUInteger)nearest]];
             [self drawnTabDragSettleToIndex:nearest];
             break;
         }
