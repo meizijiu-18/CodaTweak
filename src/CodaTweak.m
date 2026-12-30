@@ -2671,6 +2671,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) CFAbsoluteTime customBgLastApplyTime;
 @property (nonatomic, assign) CFAbsoluteTime customBgLastDropLogTime;
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
+@property (nonatomic, assign) BOOL customBgPendingRerender;
 @property (nonatomic, assign) CFAbsoluteTime customBgLaunchT0;
 @property (nonatomic, assign) BOOL customBgFirstApplyLogged;
 @property (nonatomic, strong) UIVisualEffectView *customBgPanel;
@@ -8819,6 +8820,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
          vc; vc = vc.presentedViewController) {
         if (vc.view) [presentedRoots addObject:vc.view];
     }
+    if (presentedRoots.count == 0 && CodaCustomBgPresentedOpaque) {
+        CodaCustomBgPresentedOpaque = NO;
+        [self diagLog:@"FG custom-bg presented-opaque cleared-no-presented reason=%@",
+            reason ?: @"-"];
+    }
     [self updateCustomBgTextColorWithImage:image window:window
                                  presented:presentedRoots.count > 0];
     // test18: re-assert presented-panel root/top opacity on
@@ -8848,6 +8854,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         }
     }
     NSMutableArray<NSString *> *suspectDetail = [NSMutableArray array];
+    NSMutableArray<UIView *> *suspectViews = [NSMutableArray array];
     // Iterative walk with a hard cap; page-sized layers only.
     NSMutableArray<UIView *> *stack =
         [NSMutableArray arrayWithArray:window.subviews];
@@ -8916,6 +8923,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 // UIKit; counted so the log shows which page
                 // likely still covers the image.
                 suspect++;
+                [suspectViews addObject:view];
                 if (suspectDetail.count < 5) {
                     [suspectDetail addObject:[NSString stringWithFormat:
                         @"%@ %.0fx%.0f@%.0f,%.0f", cls,
@@ -8928,12 +8936,53 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [stack addObject:sub];
         }
     }
+    BOOL justSet = [reason isEqualToString:@"panel"] ||
+         [reason isEqualToString:@"panel-dismiss"] ||
+         [reason isEqualToString:@"image-changed"] ||
+         [reason isEqualToString:@"transform"] ||
+         [reason isEqualToString:@"switch-on"] ||
+         [reason isEqualToString:@"switch-on-settled"];
+    // Image changed under a presented settings sheet: the
+    // re-render must wait until the sheet is gone (opaque flag
+    // still set under it), so remember it for the first
+    // no-presented apply (manual settings close -> page-appear).
+    if (justSet && presentedRoots.count > 0)
+        self.customBgPendingRerender = YES;
+    BOOL rerender = NO;
+    if (presentedRoots.count == 0 &&
+        (self.customBgPendingRerender ||
+         [reason isEqualToString:@"panel"] ||
+         [reason isEqualToString:@"panel-dismiss"] ||
+         [reason isEqualToString:@"image-changed"] ||
+         [reason isEqualToString:@"transform"] ||
+         [reason isEqualToString:@"switch-on"] ||
+         [reason isEqualToString:@"switch-on-settled"])) {
+        rerender = YES;
+        self.customBgPendingRerender = NO;
+        for (UIView *v in suspectViews) {
+            [v setNeedsDisplay];
+            [v.layer setNeedsDisplay];
+        }
+        UIView *rootView = window.rootViewController.view;
+        if (rootView) {
+            UIUserInterfaceStyle saved = rootView.overrideUserInterfaceStyle;
+            UIUserInterfaceStyle effective =
+                window.traitCollection.userInterfaceStyle;
+            rootView.overrideUserInterfaceStyle =
+                effective == UIUserInterfaceStyleDark
+                    ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
+            [window layoutIfNeeded];
+            rootView.overrideUserInterfaceStyle = saved;
+            [window layoutIfNeeded];
+        }
+    }
     NSInteger tab = self.tabBarController
         ? self.tabBarController.selectedIndex : -1;
     UIViewController *top = window.rootViewController;
     while (top.presentedViewController) top = top.presentedViewController;
-    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
+    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld opaque=%d ready=1 rerender=%d style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
         reason ?: @"-", CodaShortClassName([top class]), (long)tab,
+        (int)CodaCustomBgPresentedOpaque, (int)rerender,
         trait.userInterfaceStyle == UIUserInterfaceStyleDark ? @"dark" : @"light",
         (long)cleared, (long)visited, (long)suspect,
         image.size.width, image.size.height,
@@ -9025,7 +9074,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         UIWindow *window = [strongSelf hostWindow] ?: [strongSelf keyWindow];
         UIViewController *root = window.rootViewController;
         if (root.presentedViewController) {
-            [root dismissViewControllerAnimated:NO completion:nil];
+            [root dismissViewControllerAnimated:NO completion:^{
+                [strongSelf scheduleCustomBackgroundApply:@"panel-dismiss" force:YES];
+            }];
         }
         UITabBarController *tabs = strongSelf.tabBarController;
         if (tabs) {
