@@ -10704,7 +10704,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.titleMarquee.font = [UIFont systemFontOfSize:(minimal ? 17.0 : 15.0) weight:UIFontWeightSemibold];
     self.subtitleMarquee.font = [UIFont systemFontOfSize:(minimal ? 13.0 : 11.0) weight:UIFontWeightRegular];
     CGFloat textScale = minimal ? (big ? 1.0 : 0.86) : 1.0;
-    self.miniTexts.transform = CGAffineTransformMakeScale(textScale, textScale);
+    // v3.0 test9: scale about the left edge via translation
+    // compensation (centre anchor): left edge stays at
+    // cover.trailing + 8, scaled width pulls the right edge
+    // away from the play button. Width read after forcing
+    // layout so the compensation uses the final bounds; the
+    // transform still animates inside the caller's spring.
+    [self.barRow setNeedsLayout];
+    [self.barRow layoutIfNeeded];
+    CGFloat textW = self.miniTexts.bounds.size.width;
+    self.miniTexts.transform = CGAffineTransformConcat(
+        CGAffineTransformMakeScale(textScale, textScale),
+        CGAffineTransformMakeTranslation(-(1.0 - textScale) * textW / 2.0, 0));
     CGFloat play = big ? 44.0 : 36.0;
     // Play glyph likewise: minimal keeps the 18pt glyph and
     // scales the button, no point-size jump mid-transition.
@@ -10981,9 +10992,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
     UIView *texts = [[UIView alloc] init];
     texts.translatesAutoresizingMaskIntoConstraints = NO;
-    // v3.0 test8: scale about the left edge so minimal size
-    // changes scale text smoothly instead of swapping font size.
-    texts.layer.anchorPoint = CGPointMake(0.0, 0.5);
+    // v3.0 test9: keep the default centre anchorPoint. test8
+    // set anchorPoint (0, 0.5) without compensating position,
+    // which shifted the whole texts view right by half its
+    // width (title overlapped the play button). The scale in
+    // applyBarRowStyleLayout compensates with a translation
+    // instead, pinning the left edge next to the cover.
     self.miniTexts = texts;
     [texts addSubview:title];
     [texts addSubview:subtitle];
