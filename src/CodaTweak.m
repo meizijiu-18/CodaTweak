@@ -2003,6 +2003,7 @@ static uintptr_t gFavBodyMetaAddr = 0;
 static uintptr_t gFavStateMetaAddr = 0;
 static uintptr_t gOptionalTrackMetadataAddr = 0;
 static uintptr_t gFavStateGetterAddr = 0;
+static const char *gFavStateGetterName = "-"; // dollar | underscore | -
 static CodaSwiftRetainFn gSwiftRetainFn = NULL;
 static CodaSwiftRetainFn gSwiftReleaseFn = NULL;
 static BOOL gFavRouteResolved = NO;
@@ -2071,6 +2072,17 @@ static BOOL CodaStructFacts(uintptr_t metaAddr, NSInteger *outFields,
     return YES;
 }
 
+/// The State.wrappedValue getter lives in the SwiftUI framework,
+/// not the host __TEXT, so the main-binary segment check that
+/// guards host symbols must not apply to it (test27: it would
+/// have failed 'segment' even once dlsym resolved). Validate by
+/// owning image instead.
+static BOOL CodaStateGetterIsSwiftUI(uintptr_t addr) {
+    Dl_info info;
+    if (!dladdr((void *)addr, &info) || !info.dli_fname) return NO;
+    return strstr(info.dli_fname, "SwiftUI") != NULL;
+}
+
 static BOOL CodaResolveFavRoute(void) {
     if (gFavRouteResolved) return gFavRouteFail == nil;
     gFavRouteResolved = YES;
@@ -2093,8 +2105,20 @@ static BOOL CodaResolveFavRoute(void) {
         "_$s7SwiftUI5StateVy8CodaCore5TrackVSgGMa");
     gOptionalTrackMetadataAddr = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore5TrackVSgMa");
+    // Darwin dlsym names omit the leading underscore the symtab
+    // spelling carries (test26 passed "_$s..." and got NULL on
+    // device: fail=no-state-getter, scan never ran). The symbol
+    // is imported from SwiftUI by the host, so it exists at
+    // runtime under the dollar spelling; underscore is fallback.
     gFavStateGetterAddr = (uintptr_t)dlsym(
-        RTLD_DEFAULT, "_$s7SwiftUI5StateV12wrappedValuexvg");
+        RTLD_DEFAULT, "$s7SwiftUI5StateV12wrappedValuexvg");
+    if (gFavStateGetterAddr) {
+        gFavStateGetterName = "dollar";
+    } else {
+        gFavStateGetterAddr = (uintptr_t)dlsym(
+            RTLD_DEFAULT, "_$s7SwiftUI5StateV12wrappedValuexvg");
+        if (gFavStateGetterAddr) gFavStateGetterName = "underscore";
+    }
     gSwiftRetainFn = (CodaSwiftRetainFn)dlsym(RTLD_DEFAULT, "swift_retain");
     gSwiftReleaseFn = (CodaSwiftRetainFn)dlsym(RTLD_DEFAULT, "swift_release");
     if (!gFavClosureAddr) gFavRouteFail = @"no-fav-closure";
@@ -2111,9 +2135,10 @@ static BOOL CodaResolveFavRoute(void) {
              !CodaAddressIsInTextSegment(gFavNowPlayingMetaAddr) ||
              !CodaAddressIsInTextSegment(gFavRowMetaAddr) ||
              !CodaAddressIsInTextSegment(gFavBodyMetaAddr) ||
-             !CodaAddressIsInTextSegment(gFavStateMetaAddr) ||
-             !CodaAddressIsInTextSegment(gFavStateGetterAddr))
+             !CodaAddressIsInTextSegment(gFavStateMetaAddr))
         gFavRouteFail = @"segment";
+    else if (!CodaStateGetterIsSwiftUI(gFavStateGetterAddr))
+        gFavRouteFail = @"state-getter-not-swiftui";
     if (gFavRouteFail) return NO;
     NSInteger npFields = 0, rowFields = 0, bodyFields = 0;
     NSInteger npOffsets[128], rowOffsets[128], bodyOffsets[128];
@@ -2590,6 +2615,23 @@ static NSString *CodaShortClassName(Class cls) {
     NSString *name = NSStringFromClass(cls);
     if (name.length > 22) return [[name substringToIndex:19] stringByAppendingString:@"..."];
     return name;
+}
+
+/// test27 log-only: window-subview index of the direct window
+/// child containing `view`. The root view sits inside a
+/// transition container, not directly in the window, so
+/// indexOfObject: on the root view itself returned NSNotFound
+/// (printed as 9223372036854775807 in test26 layer/check logs).
+/// Walk up to the direct window child first, same as the
+/// presented-container walk. -1 when genuinely not in window.
+static NSInteger CodaWindowChildIndex(UIWindow *window, UIView *view) {
+    if (!window || !view) return -1;
+    UIView *child = view;
+    while (child.superview && child.superview != window)
+        child = child.superview;
+    if (child.superview != window) return -1;
+    NSUInteger idx = [window.subviews indexOfObject:child];
+    return idx == NSNotFound ? -1 : (NSInteger)idx;
 }
 
 #pragma mark - Passthrough container
@@ -5700,7 +5742,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版26";
+    self.title = @"CodaTweak v3.0 测试版27";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7856,12 +7898,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         BOOL resolved = CodaResolveFavRoute();
         uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(
             CodaCodaImageIndex());
-        [self diagLog:@"FG fav probe resolved=%d fail=%@ favClosure=0x%llx buttonClosure=0x%llx toggle=0x%llx stateGetter=%d playerOff=%ld playlistOff=%ld npSize=%ld rowOnAddOff=%ld rowSize=%ld bodyOnOpenOff=%ld bodySize=%ld",
+        [self diagLog:@"FG fav probe resolved=%d fail=%@ favClosure=0x%llx buttonClosure=0x%llx toggle=0x%llx stateGetter=%d getterName=%s playerOff=%ld playlistOff=%ld npSize=%ld rowOnAddOff=%ld rowSize=%ld bodyOnOpenOff=%ld bodySize=%ld",
             (int)resolved, gFavRouteFail ?: @"-",
             (unsigned long long)(gFavClosureAddr ? gFavClosureAddr - slide : 0),
             (unsigned long long)(gFavButtonClosureAddr ? gFavButtonClosureAddr - slide : 0),
             (unsigned long long)(gFavToggleAddr ? gFavToggleAddr - slide : 0),
-            (int)(gFavStateGetterAddr != 0),
+            (int)(gFavStateGetterAddr != 0), gFavStateGetterName,
             (long)gFavPlayerOffset, (long)gFavPlaylistOffset,
             (long)gFavNowPlayingSize, (long)gFavRowOnAddOffset,
             (long)gFavRowSize, (long)gFavBodyOnOpenOffset,
@@ -9191,27 +9233,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     UIView *container = vc.view;
     while (container.superview && container.superview != window)
         container = container.superview;
-    NSUInteger imgIdxBefore = [window.subviews indexOfObject:img];
-    NSUInteger rootIdx = window.rootViewController.view.superview == window
-        ? [window.subviews indexOfObject:window.rootViewController.view]
-        : NSNotFound;
+    NSInteger imgIdxBefore = CodaWindowChildIndex(window, img);
+    NSInteger rootIdx = CodaWindowChildIndex(
+        window, window.rootViewController.view);
     if (container.superview != window) {
         if (self.diagLogEnabled)
-            [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=raise-skip why=no-container imgIdx=%lu rootIdx=%lu opaque=%d",
+            [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=raise-skip why=no-container imgIdx=%ld rootIdx=%ld opaque=%d",
                 phase ?: @"-", CodaShortClassName([vc class]),
-                (unsigned long)imgIdxBefore, (unsigned long)rootIdx,
+                (long)imgIdxBefore, (long)rootIdx,
                 (int)CodaCustomBgPresentedOpaque];
         return;
     }
-    NSUInteger presentedIdx = [window.subviews indexOfObject:container];
+    NSInteger presentedIdx = CodaWindowChildIndex(window, container);
     BOOL changed = imgIdxBefore + 1 != presentedIdx;
     if (changed) [window insertSubview:img belowSubview:container];
     self.customBgRaisedForPresented = YES;
-    NSUInteger imgIdx = [window.subviews indexOfObject:img];
-    presentedIdx = [window.subviews indexOfObject:container];
-    rootIdx = window.rootViewController.view.superview == window
-        ? [window.subviews indexOfObject:window.rootViewController.view]
-        : NSNotFound;
+    NSInteger imgIdx = CodaWindowChildIndex(window, img);
+    presentedIdx = CodaWindowChildIndex(window, container);
+    rootIdx = CodaWindowChildIndex(
+        window, window.rootViewController.view);
     CGFloat presentedRootAlpha = -1;
     UIColor *presentedBg = vc.view.backgroundColor;
     if (presentedBg)
@@ -9221,11 +9261,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // re-assert only logs when z-order actually changed (no spam).
     if (self.diagLogEnabled &&
         (![phase isEqualToString:@"apply"] || changed)) {
-        [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=%@ imgIdx=%lu->%lu rootIdx=%lu presentedIdx=%lu imgHidden=%d imgAlpha=%.2f presentedRootAlpha=%.2f opaque=%d style=%ld",
+        [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=%@ imgIdx=%ld->%ld rootIdx=%ld presentedIdx=%ld imgHidden=%d imgAlpha=%.2f presentedRootAlpha=%.2f opaque=%d style=%ld",
             phase ?: @"-", CodaShortClassName([vc class]),
             changed ? @"raise" : @"raise-keep",
-            (unsigned long)imgIdxBefore, (unsigned long)imgIdx,
-            (unsigned long)rootIdx, (unsigned long)presentedIdx,
+            (long)imgIdxBefore, (long)imgIdx,
+            (long)rootIdx, (long)presentedIdx,
             (int)img.hidden, img.alpha, presentedRootAlpha,
             (int)CodaCustomBgPresentedOpaque,
             (long)vc.modalPresentationStyle];
@@ -9237,23 +9277,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     self.customBgRaisedForPresented = NO;
     UIImageView *img = self.customBgImageView;
     UIWindow *window = img.window ?: [self hostWindow] ?: [self keyWindow];
-    NSUInteger imgIdxBefore = (img && window && img.superview == window)
-        ? [window.subviews indexOfObject:img] : NSNotFound;
+    NSInteger imgIdxBefore = CodaWindowChildIndex(window, img);
     if (img && window && img.superview == window)
         [window sendSubviewToBack:img];
-    NSUInteger imgIdx = (img && window && img.superview == window)
-        ? [window.subviews indexOfObject:img] : NSNotFound;
-    NSUInteger rootIdx = (window &&
-        window.rootViewController.view.superview == window)
-        ? [window.subviews indexOfObject:window.rootViewController.view]
-        : NSNotFound;
+    NSInteger imgIdx = CodaWindowChildIndex(window, img);
+    NSInteger rootIdx = CodaWindowChildIndex(
+        window, window.rootViewController.view);
     UIViewController *presented =
         window.rootViewController.presentedViewController;
     if (self.diagLogEnabled) {
-        [self diagLog:@"FG custom-bg layer action=restore reason=%@ imgIdx=%lu->%lu rootIdx=%lu presented=%@ imgHidden=%d imgAlpha=%.2f opaque=%d",
+        [self diagLog:@"FG custom-bg layer action=restore reason=%@ imgIdx=%ld->%ld rootIdx=%ld presented=%@ imgHidden=%d imgAlpha=%.2f opaque=%d",
             reason ?: @"-",
-            (unsigned long)imgIdxBefore, (unsigned long)imgIdx,
-            (unsigned long)rootIdx,
+            (long)imgIdxBefore, (long)imgIdx,
+            (long)rootIdx,
             presented ? CodaShortClassName([presented class]) : @"nil",
             (int)(img ? img.hidden : NO), img ? img.alpha : -1,
             (int)CodaCustomBgPresentedOpaque];
@@ -9722,21 +9758,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // apply on the returned page (owner log 2026-12-31:
     // checks ok, image in window, page visually no bg).
     if (bad.count > 0) self.customBgPendingTabRerender = YES;
-    NSUInteger checkImgIdx = (img && img.superview == window)
-        ? [window.subviews indexOfObject:img] : NSNotFound;
-    NSUInteger checkRootIdx =
-        window.rootViewController.view.superview == window
-        ? [window.subviews indexOfObject:window.rootViewController.view]
-        : NSNotFound;
-    NSUInteger checkPresentedIdx = NSNotFound;
-    if (presented && presented.isViewLoaded) {
-        UIView *container = presented.view;
-        while (container.superview && container.superview != window)
-            container = container.superview;
-        if (container.superview == window)
-            checkPresentedIdx = [window.subviews indexOfObject:container];
-    }
-    [self diagLog:@"FG custom-bg check reason=%@ verdict=%@ tab=%ld page=%@ presented=%@ imgInWin=%d hidden=%d hasImg=%d alpha=%.2f want=%.2f frame=%.0f,%.0f %.0fx%.0f opaque=%d clearFlag=%d sysBgAlpha=%.2f cover=%@ coverKind=%@ coverFrame=%.0f,%.0f %.0fx%.0f coverBgAlpha=%.2f coverLayerAlpha=%.2f imgIdx=%lu rootIdx=%lu presentedIdx=%lu raised=%d",
+    NSInteger checkImgIdx = CodaWindowChildIndex(window, img);
+    NSInteger checkRootIdx = CodaWindowChildIndex(
+        window, window.rootViewController.view);
+    NSInteger checkPresentedIdx = (presented && presented.isViewLoaded)
+        ? CodaWindowChildIndex(window, presented.view) : -1;
+    [self diagLog:@"FG custom-bg check reason=%@ verdict=%@ tab=%ld page=%@ presented=%@ imgInWin=%d hidden=%d hasImg=%d alpha=%.2f want=%.2f frame=%.0f,%.0f %.0fx%.0f opaque=%d clearFlag=%d sysBgAlpha=%.2f cover=%@ coverKind=%@ coverFrame=%.0f,%.0f %.0fx%.0f coverBgAlpha=%.2f coverLayerAlpha=%.2f imgIdx=%ld rootIdx=%ld presentedIdx=%ld raised=%d",
         reason ?: @"-", verdict, (long)tab,
         CodaShortClassName([top class]),
         presented ? CodaShortClassName([presented class]) : @"nil",
@@ -9751,8 +9778,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         coverFrame.origin.x, coverFrame.origin.y,
         coverFrame.size.width, coverFrame.size.height,
         coverBgAlpha, coverLayerAlpha,
-        (unsigned long)checkImgIdx, (unsigned long)checkRootIdx,
-        (unsigned long)checkPresentedIdx,
+        (long)checkImgIdx, (long)checkRootIdx,
+        (long)checkPresentedIdx,
         (int)self.customBgRaisedForPresented];
 }
 
