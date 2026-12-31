@@ -5582,7 +5582,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版35";
+    self.title = @"CodaTweak v3.0 测试版36";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -9139,12 +9139,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (npAddr && svc && CodaIsValidPlayerService(svc))
             player = CodaPlayerShowNowPlaying(npAddr, svc);
     }
-    CodaCustomBgPresentedOpaque = !player;
+    // test36: first modal after launch flashed once (log
+    // cover-base cleared=6 at page-appear, later cleared=0).
+    // Setting presentedOpaque at present made SwiftUI bake
+    // opaque main-page base, cleared only after appear.
+    // Pre-clear main page before present and keepClear from
+    // start (test35 fg keepClear extended); panel root/top
+    // explicit opaque in makePresentedPanelOpaque, settings
+    // opaque, no style-flip, no image raise.
+    static NSInteger presentCount = 0;
+    presentCount++;
+    [self scheduleCustomBackgroundApply:@"pre-present" force:YES];
+    CodaCustomBgPresentedOpaque = NO;
     CodaCustomBgPresentedOpaqueSince = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=swizzle-%@",
-        CodaShortClassName([vc class]),
-        player ? @"player" : @"panel",
-        player ? @"clear" : @"real"];
+    [self diagLog:@"FG custom-bg first-present count=%ld class=%@ place=%@ keepClear=1 preClear=1 opaqueAfter=0",
+        (long)presentCount, CodaShortClassName([vc class]),
+        player ? @"player" : @"panel"];
 }
 
 /// v2.6 panel test (2026-12-26, user video + the other
