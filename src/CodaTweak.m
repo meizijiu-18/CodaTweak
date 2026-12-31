@@ -5376,7 +5376,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版30";
+    self.title = @"CodaTweak v3.0 测试版31";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7437,10 +7437,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 - (void)favButtonTapped:(id)sender {
-    // v3.0 test30: in-player panel by activating the player
-    // page star HostingUIButton itself (test29 census: 40x40,
-    // right side, lower half, no _menu; more-menu button has
-    // _menu=UIMenu upper right). No AX, no sheet, no scans.
+    // v3.0 test31: in-player panel by activating the player
+    // page star itself. Owner screenshots: star and the ...
+    // menu are the SAME row, star LEFT of menu. test30
+    // census buttons at xRatio 0.87 (y158 lyrics layout /
+    // y527 cover layout) are the menu buttons of the two
+    // layouts, not the star; the star is their left
+    // neighbour (xRatio ~0.72-0.78) and may not be a
+    // HostingUIButton. No AX, no sheet, no scans.
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
     [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+hosting-button",
@@ -7462,29 +7466,45 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return top;
 }
 
-/// Census HostingUIButton in player hierarchy; return star
-/// candidate per relative rules, log every button compactly.
-/// Star: ~40x40, x > 0.7*winW, centre y in lower half
-/// (closed panel) or upper area (panel open, y ratio < 0.35),
-/// no _menu ivar value. Exactly one required.
-- (UIControl *)favFindStarButton:(UIView *)root
-                      generation:(NSInteger)generation
-                       panelOpen:(BOOL *)outPanelOpen
-                           count:(NSInteger *)outCount {
+/// Census ALL controls in the player hierarchy (any
+/// UIControl subclass, HostingUIButton-like views, and
+/// views carrying a tap gesture), logging frame/class/
+/// menu/selected/effective-alpha for each. The star is the
+/// same-row LEFT neighbour of a right-edge menu button
+/// (HostingUIButton ~40x40, centre xRatio > 0.82): centre
+/// dy < 10pt, dx 48-72pt scaled by window width, star
+/// centre xRatio 0.68-0.82, size 20-56pt. Effective alpha
+/// (product up the superview chain, hidden chain) decides
+/// which of the cover/lyrics layouts is actually visible.
+/// Exactly one star required. Panel-open guess: star
+/// selected, or the pair row shifted up into the panel
+/// bands (device: cover row yRatio 0.60 -> 0.27, lyrics
+/// row 0.20 -> 0.15); caller must not activate then (would
+/// toggle the panel closed). Ratios window-relative.
+- (UIView *)favFindStarButton:(UIView *)root
+                   generation:(NSInteger)generation
+                    panelOpen:(BOOL *)outPanelOpen
+                        count:(NSInteger *)outCount
+                     rowRatio:(CGFloat *)outRowRatio {
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
     CGFloat winW = window ? CGRectGetWidth(window.bounds) : 420;
     CGFloat winH = window ? CGRectGetHeight(window.bounds) : 912;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
-    NSMutableArray *matches = [NSMutableArray array];
-    NSInteger views = 0, buttons = 0;
-    BOOL openMatch = NO;
-    while (queue.count && views < 400) {
+    NSMutableArray *pool = [NSMutableArray array];   // logged controls
+    NSMutableArray *menus = [NSMutableArray array];  // menu anchors
+    NSInteger views = 0, logged = 0;
+    while (queue.count && views < 800) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
         views++;
-        if ([NSStringFromClass([v class]) containsString:@"HostingUIButton"] &&
-            [v isKindOfClass:[UIControl class]]) {
-            buttons++;
+        BOOL hosting = [NSStringFromClass([v class])
+                           containsString:@"HostingUIButton"];
+        BOOL hasTap = NO;
+        for (UIGestureRecognizer *g in v.gestureRecognizers ?: @[])
+            if ([g isKindOfClass:[UITapGestureRecognizer class]])
+                hasTap = YES;
+        if ([v isKindOfClass:[UIControl class]] || hosting || hasTap) {
+            logged++;
             CGRect wf = [v convertRect:v.bounds toView:nil];
             BOOL hasMenu = NO;
             for (Class cls = [v class]; cls && cls != [NSObject class];
@@ -7492,32 +7512,77 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 Ivar iv = class_getInstanceVariable(cls, "_menu");
                 if (iv) { hasMenu = object_getIvar(v, iv) != nil; break; }
             }
+            CGFloat effAlpha = 1.0; BOOL hiddenChain = NO;
+            for (UIView *a = v; a; a = a.superview) {
+                effAlpha *= a.alpha;
+                if (a.hidden) hiddenChain = YES;
+            }
+            BOOL selected = [v isKindOfClass:[UIControl class]] &&
+                            ((UIControl *)v).selected;
             CGFloat cx = CGRectGetMidX(wf), cy = CGRectGetMidY(wf);
-            BOOL sizeOK = fabs(wf.size.width - 40) <= 6 &&
-                          fabs(wf.size.height - 40) <= 6;
-            BOOL rightOK = cx > winW * 0.7;
-            BOOL lowerOK = cy > winH * 0.45 && cy < winH * 0.75;
-            BOOL upperOK = cy < winH * 0.35;
-            BOOL isMatch = sizeOK && rightOK && !hasMenu &&
-                           (lowerOK || upperOK) && !v.hidden && v.alpha > 0.5;
-            [self diagLog:@"FG fav button idx=%ld winFrame=%.0f,%.0f,%.0fx%.0f xRatio=%.2f yRatio=%.2f menu=%d selected=%d match=%d gen=%ld",
-                (long)buttons, wf.origin.x, wf.origin.y,
-                wf.size.width, wf.size.height, cx / winW, cy / winH,
-                (int)hasMenu, (int)((UIControl *)v).selected,
-                (int)isMatch, (long)generation];
-            if (isMatch) {
-                [matches addObject:v];
-                if (upperOK) openMatch = YES;
+            BOOL visible = !hiddenChain && effAlpha > 0.5 &&
+                           v.window != nil &&
+                           CGRectIntersectsRect(wf, window.bounds);
+            [self diagLog:@"FG fav ctrl idx=%ld class=%@ winFrame=%.0f,%.0f,%.0fx%.0f xRatio=%.2f yRatio=%.2f menu=%d selected=%d effAlpha=%.2f hiddenChain=%d tap=%d visible=%d gen=%ld",
+                (long)logged, CodaShortClassName([v class]),
+                wf.origin.x, wf.origin.y, wf.size.width, wf.size.height,
+                cx / winW, cy / winH, (int)hasMenu, (int)selected,
+                effAlpha, (int)hiddenChain, (int)hasTap,
+                (int)visible, (long)generation];
+            if (visible) {
+                [pool addObject:v];
+                if (hosting && cx / winW > 0.82 &&
+                    fabs(wf.size.width - 40) <= 6 &&
+                    fabs(wf.size.height - 40) <= 6)
+                    [menus addObject:v];
             }
         }
         [queue addObjectsFromArray:v.subviews ?: @[]];
     }
-    if (outCount) *outCount = matches.count;
-    if (outPanelOpen) *outPanelOpen = openMatch && matches.count == 1;
-    [self diagLog:@"FG fav census views=%ld hostingButtons=%ld matches=%lu panelOpenGuess=%d gen=%ld",
-        (long)views, (long)buttons, (unsigned long)matches.count,
-        (int)(openMatch && matches.count == 1), (long)generation];
-    return matches.count == 1 ? matches.firstObject : nil;
+    CGFloat dxScale = winW / 420.0;
+    NSMutableArray *stars = [NSMutableArray array];
+    CGFloat starRowRatio = -1;
+    for (UIView *menu in menus) {
+        CGRect mf = [menu convertRect:menu.bounds toView:nil];
+        CGFloat mcx = CGRectGetMidX(mf), mcy = CGRectGetMidY(mf);
+        for (UIView *v in pool) {
+            if (v == menu) continue;
+            CGRect wf = [v convertRect:v.bounds toView:nil];
+            CGFloat cx = CGRectGetMidX(wf), cy = CGRectGetMidY(wf);
+            CGFloat dx = mcx - cx;
+            if (fabs(cy - mcy) < 10 &&
+                dx >= 48 * dxScale && dx <= 72 * dxScale &&
+                cx / winW >= 0.68 && cx / winW <= 0.82 &&
+                wf.size.width >= 20 && wf.size.width <= 56 &&
+                wf.size.height >= 20 && wf.size.height <= 56 &&
+                ![stars containsObject:v]) {
+                [stars addObject:v];
+                starRowRatio = cy / winH;
+                [self diagLog:@"FG fav pair menuFrame=%.0f,%.0f starClass=%@ starFrame=%.0f,%.0f,%.0fx%.0f dx=%.0f dy=%.0f rowRatio=%.2f gen=%ld",
+                    mf.origin.x, mf.origin.y,
+                    CodaShortClassName([v class]),
+                    wf.origin.x, wf.origin.y,
+                    wf.size.width, wf.size.height,
+                    dx, cy - mcy, starRowRatio, (long)generation];
+            }
+        }
+    }
+    UIView *star = stars.count == 1 ? stars.firstObject : nil;
+    BOOL panel = NO;
+    if (star) {
+        BOOL selected = [star isKindOfClass:[UIControl class]] &&
+                        ((UIControl *)star).selected;
+        panel = selected || starRowRatio <= 0.17 ||
+                (starRowRatio >= 0.23 && starRowRatio <= 0.30);
+    }
+    if (outCount) *outCount = stars.count;
+    if (outPanelOpen) *outPanelOpen = panel;
+    if (outRowRatio) *outRowRatio = star ? starRowRatio : -1;
+    [self diagLog:@"FG fav census views=%ld controls=%ld menus=%lu stars=%lu panelOpenGuess=%d rowRatio=%.2f gen=%ld",
+        (long)views, (long)logged, (unsigned long)menus.count,
+        (unsigned long)stars.count, (int)panel,
+        star ? starRowRatio : -1, (long)generation];
+    return star;
 }
 
 - (void)favButtonAttempt:(NSInteger)attempt
@@ -7552,10 +7617,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 (long)generation];
         return;
     }
-    BOOL panelOpen = NO; NSInteger count = 0;
-    UIControl *star = [self favFindStarButton:top.view
-                                   generation:generation
-                                    panelOpen:&panelOpen count:&count];
+    BOOL panelOpen = NO; NSInteger count = 0; CGFloat rowRatio = -1;
+    UIView *star = [self favFindStarButton:top.view
+                                generation:generation
+                                 panelOpen:&panelOpen count:&count
+                                  rowRatio:&rowRatio];
     if (!star) {
         if (attempt < 4)
             [self favButtonAttempt:attempt + 1 generation:generation tapTime:tapTime];
@@ -7569,24 +7635,28 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self diagLog:@"FG fav result=already-open gen=%ld", (long)generation];
         return;
     }
-    [self favActivateStar:star route:1 generation:generation tapTime:tapTime];
+    [self favActivateStar:star route:([star isKindOfClass:[UIControl class]] ? 1 : 2) generation:generation tapTime:tapTime rowRatio:rowRatio];
 }
 
 /// Activation routes in order, verify 0.35s after each:
 /// 1 sendActions TouchUpInside; 2 tap gesture _targets
 /// target/action invoke; 3 gesture setState Ended.
-- (void)favActivateStar:(UIControl *)star
+- (void)favActivateStar:(UIView *)star
                   route:(NSInteger)route
              generation:(NSInteger)generation
-                tapTime:(CFAbsoluteTime)tapTime {
+                tapTime:(CFAbsoluteTime)tapTime
+               rowRatio:(CGFloat)rowRatio {
     if (generation != self.favTapGeneration) return;
     CGRect wf = [star convertRect:star.bounds toView:nil];
     NSString *routeName = route == 1 ? @"sendActions" :
                           route == 2 ? @"gesture-targets" : @"gesture-state";
     NSInteger invoked = 0;
     if (route == 1) {
-        [star sendActionsForControlEvents:UIControlEventTouchUpInside];
-        invoked = 1;
+        if ([star isKindOfClass:[UIControl class]]) {
+            [(UIControl *)star
+                sendActionsForControlEvents:UIControlEventTouchUpInside];
+            invoked = 1;
+        }
     } else {
         for (UIGestureRecognizer *g in star.gestureRecognizers ?: @[]) {
             if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
@@ -7634,24 +7704,32 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf favVerifyRoute:route generation:generation tapTime:tapTime];
+        [weakSelf favVerifyRoute:route generation:generation tapTime:tapTime rowRatio:rowRatio];
     });
 }
 
 - (void)favVerifyRoute:(NSInteger)route
             generation:(NSInteger)generation
-               tapTime:(CFAbsoluteTime)tapTime {
+               tapTime:(CFAbsoluteTime)tapTime
+              rowRatio:(CGFloat)rowRatio {
     if (generation != self.favTapGeneration) return;
     UIViewController *top = [self favTopPresentedController];
-    BOOL panelOpen = NO; NSInteger count = 0;
-    UIControl *star = top ? [self favFindStarButton:top.view
-                                         generation:generation
-                                          panelOpen:&panelOpen count:&count]
-                          : nil;
+    BOOL panelOpen = NO; NSInteger count = 0; CGFloat newRowRatio = -1;
+    UIView *star = top ? [self favFindStarButton:top.view
+                                      generation:generation
+                                       panelOpen:&panelOpen count:&count
+                                        rowRatio:&newRowRatio]
+                       : nil;
+    // Panel opened = census panel guess, or the star/menu
+    // row shifted up from where it was before activation.
+    BOOL shifted = star && rowRatio > 0 && newRowRatio > 0 &&
+                   newRowRatio < rowRatio - 0.03;
+    if (shifted) panelOpen = YES;
     NSString *routeName = route == 1 ? @"sendActions" :
                           route == 2 ? @"gesture-targets" : @"gesture-state";
-    [self diagLog:@"FG fav verify route=%@ panel=%d matches=%ld elapsed=%.2f gen=%ld",
-        routeName, (int)panelOpen, (long)count,
+    [self diagLog:@"FG fav verify route=%@ panel=%d shifted=%d stars=%ld rowRatio=%.2f->%.2f elapsed=%.2f gen=%ld",
+        routeName, (int)panelOpen, (int)shifted, (long)count,
+        rowRatio, newRowRatio,
         CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
     if (panelOpen) {
         [self diagLog:@"FG fav result=panel-open route=%@ gen=%ld",
@@ -7660,7 +7738,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (route < 3 && star) {
         [self favActivateStar:star route:route + 1
-                   generation:generation tapTime:tapTime];
+                   generation:generation tapTime:tapTime
+                     rowRatio:newRowRatio];
         return;
     }
     [self diagLog:@"FG fav fallback manual-star reason=activation-failed gen=%ld",
