@@ -2054,7 +2054,7 @@ static uintptr_t gPresenterStorageAddr = 0;
 static uintptr_t gPresenterTrackGetterAddr = 0;
 static uintptr_t gPresenterMetadataAddr = 0;
 static uintptr_t gCurrentTrackGetterAddr = 0;
-// gOptionalTrackMetadataAddr defined in fav-route section below
+static uintptr_t gOptionalTrackMetadataAddr = 0;
 static uintptr_t gTrackKeyPathSetterAddr = 0;
 static BOOL gPresenterRouteResolved = NO;
 static NSString *gPresenterRouteFail = nil;
@@ -2236,7 +2236,6 @@ typedef void *(*CodaSwiftRetainFn)(void *);
 static uintptr_t gFavToggleAddr = 0;
 static uintptr_t gFavNowPlayingMetaAddr = 0;
 static uintptr_t gFavStateMetaAddr = 0;
-static uintptr_t gOptionalTrackMetadataAddr = 0;
 static uintptr_t gFavStateGetterAddr = 0;
 static const char *gFavStateGetterName = "-";
 static CodaSwiftRetainFn gSwiftRetainFn = NULL;
@@ -2355,45 +2354,6 @@ static BOOL CodaResolveFavRoute(void) {
         return NO;
     }
     return YES;
-}
-
-static void **CodaOptionalTrackVWT(size_t *outSize, void **outMeta,
-                                   NSString **outFail) {
-    if (gOptionalTrackMetadataAddr == 0) {
-        if (outFail) *outFail = @"no-optional-track-meta";
-        return NULL;
-    }
-    void *optMeta = ((CodaMetadataAccessorFn)
-        gOptionalTrackMetadataAddr)(0);
-    if (!optMeta) {
-        if (outFail) *outFail = @"optmeta-null";
-        return NULL;
-    }
-    void **vwt = ((void **)optMeta)[-1];
-    if (!vwt) {
-        if (outFail) *outFail = @"optmeta-no-vwt";
-        return NULL;
-    }
-    size_t size = ((size_t *)vwt)[8];
-    if (size == 0 || size > 8192) {
-        if (outFail) *outFail = [NSString stringWithFormat:
-            @"vwt-size-%lu", (unsigned long)size];
-        return NULL;
-    }
-    if (outSize) *outSize = size;
-    if (outMeta) *outMeta = optMeta;
-    return vwt;
-}
-
-static void CodaDestroyOptionalTrack(void *buffer) {
-    size_t size = 0;
-    void *optMeta = NULL;
-    void **vwt = CodaOptionalTrackVWT(&size, &optMeta, NULL);
-    if (vwt) {
-        typedef void (*CodaDestroyFn)(void *, void *);
-        ((CodaDestroyFn)vwt[1])(buffer, optMeta);
-    }
-    free(buffer);
 }
 
 /// Fresh playlistTrack tag via copied State wrapper: 0 some /
@@ -7934,8 +7894,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG fav fallback manual-star reason=no-sheet-presented gen=%ld",
         (long)generation];
 }
-- (void)setMinimalSizeMode:(NSInteger)mode {
-
 - (void)setMinimalSizeMode:(NSInteger)mode {
     mode = MIN(MAX(mode, 0), 2);
     _minimalSizeMode = mode;
