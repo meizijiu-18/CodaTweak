@@ -3037,6 +3037,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL minimalFavButtonEnabled;
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
+@property (nonatomic, assign) BOOL favSheetDirectPrePlayer; // test33: sheet direct, player not opened
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
 @property (nonatomic, assign) BOOL minimalShrinkEnabled;
 @property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
@@ -7651,6 +7652,61 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation];
+    // test33: empty AX tree (friend device) — detect BEFORE
+    // entering player, sheet direct, no 15 retries / 2.33s,
+    // no sheet hidden behind player. Two quick censuses
+    // ~0.1s apart guard a transient empty reading.
+    NSInteger elements = 0, labels = 0;
+    [self favAXCensusElements:&elements labels:&labels];
+    [self diagLog:@"FG fav census phase=pre-player check=1 elements=%ld labels=%ld elapsed=%.2f gen=%ld",
+        (long)elements, (long)labels,
+        CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
+    if (elements > 0 && labels > 0) {
+        [self favOpenPlayerPanelGeneration:generation tapTime:tapTime];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.favTapGeneration) return;
+        NSInteger e2 = 0, l2 = 0;
+        [strongSelf favAXCensusElements:&e2 labels:&l2];
+        NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
+        [strongSelf diagLog:@"FG fav census phase=pre-player check=2 elements=%ld labels=%ld elapsed=%.2f gen=%ld",
+            (long)e2, (long)l2, elapsed, (long)generation];
+        if (e2 == 0 || l2 == 0) {
+            [strongSelf diagLog:@"FG fav fallback route=presenter-sheet reason=empty-ax-tree emptyTree=1 prePlayer=1 elapsed=%.2f gen=%ld",
+                elapsed, (long)generation];
+            strongSelf.favSheetDirectPrePlayer = YES;
+            [strongSelf favSheetAttempt:1 generation:generation tapTime:tapTime];
+        } else {
+            [strongSelf favOpenPlayerPanelGeneration:generation tapTime:tapTime];
+        }
+    });
+}
+- (void)favAXCensusElements:(NSInteger *)outElements
+                     labels:(NSInteger *)outLabels {
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    NSInteger elements = 0, labels = 0;
+    if (window) {
+        NSMutableArray<id> *found = [NSMutableArray array];
+        NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+        NSUInteger remaining = 6000;
+        collectAccessibleElementsInView(window, found, visited, &remaining);
+        elements = (NSInteger)found.count;
+        for (id el in found) {
+            NSString *label = [el respondsToSelector:@selector(accessibilityLabel)]
+                ? [el accessibilityLabel] : nil;
+            if (label.length > 0) labels++;
+        }
+    }
+    if (outElements) *outElements = elements;
+    if (outLabels) *outLabels = labels;
+}
+- (void)favOpenPlayerPanelGeneration:(NSInteger)generation
+                             tapTime:(CFAbsoluteTime)tapTime {
+    self.favSheetDirectPrePlayer = NO;
     UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
     CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
                                          CGRectGetHeight(window.bounds) - 60.0)
@@ -7834,9 +7890,24 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // not shown is ambiguous -- no sheet, stay on player page
     // for manual star tap, log distinction.
     if (!everFound && activates == 0) {
-        [self diagLog:@"FG fav fallback route=presenter-sheet reason=ax-star-not-found gen=%ld",
-            (long)generation];
-        [self favSheetAttempt:1 generation:generation tapTime:tapTime];
+        [self diagLog:@"FG fav fallback route=presenter-sheet reason=ax-star-not-found emptyTree=1 prePlayer=0 elapsed=%.2f gen=%ld",
+            elapsed, (long)generation];
+        // Sheet presented behind player is invisible (friend
+        // video): dismiss player first, then sheet.
+        UIViewController *top = [self favTopPresentedController];
+        UIWindow *win = [self hostWindow] ?: [self keyWindow];
+        if (top && top != win.rootViewController) {
+            [self diagLog:@"FG fav sheet dismiss-player top=%@ elapsed=%.2f gen=%ld",
+                CodaShortClassName([top class]), elapsed, (long)generation];
+            __weak typeof(self) weakSelf = self;
+            [top dismissViewControllerAnimated:NO completion:^{
+                [weakSelf diagLog:@"FG fav sheet player-dismissed elapsed=%.2f gen=%ld",
+                    CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
+                [weakSelf favSheetAttempt:1 generation:generation tapTime:tapTime];
+            }];
+        } else {
+            [self favSheetAttempt:1 generation:generation tapTime:tapTime];
+        }
     } else {
         [self diagLog:@"FG fav fallback manual-star reason=star-found-panel-not-shown gen=%ld",
             (long)generation];
@@ -7871,6 +7942,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG fav fallback manual-star reason=sheet-%@ gen=%ld",
         result == -1 ? @"no-current-track" : (fail ?: @"route-unavailable"),
         (long)generation];
+    if (self.favSheetDirectPrePlayer) {
+        self.favSheetDirectPrePlayer = NO;
+        [self favOpenPlayerPanelGeneration:generation tapTime:tapTime];
+    }
 }
 - (void)favSheetVerify:(NSInteger)attempt
             generation:(NSInteger)generation
@@ -7884,8 +7959,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (long)attempt, (int)presented,
         top ? CodaShortClassName([top class]) : @"-", elapsed, (long)generation];
     if (presented) {
-        [self diagLog:@"FG fav result route=presenter-sheet panelShown=1 gen=%ld",
-            (long)generation];
+        [self diagLog:@"FG fav result route=presenter-sheet panelShown=1 topmost=1 top=%@ elapsed=%.2f gen=%ld",
+            CodaShortClassName([top class]), elapsed, (long)generation];
         return;
     }
     if (attempt < 2) {
@@ -7894,6 +7969,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     [self diagLog:@"FG fav fallback manual-star reason=no-sheet-presented gen=%ld",
         (long)generation];
+    if (self.favSheetDirectPrePlayer) {
+        self.favSheetDirectPrePlayer = NO;
+        [self favOpenPlayerPanelGeneration:generation tapTime:tapTime];
+    }
 }
 - (void)setMinimalSizeMode:(NSInteger)mode {
     mode = MIN(MAX(mode, 0), 2);
