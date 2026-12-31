@@ -2200,7 +2200,7 @@ static NSArray<NSString *> *CodaPresenterProbeLines(void) {
             CodaLookupSymbolInMainBinary(candidates[1]), presenter)
               : @"unavailable"]];
     if (valid) {
-        uintptr_t *words = (uintptr_t *)presenter;
+        uintptr_t *words = (uintptr_t *)(__bridge void *)presenter;
         NSMutableString *dump = [NSMutableString string];
         for (int i = 0; i < 16; i++)
             [dump appendFormat:@"%s%lx", i ? "," : "",
