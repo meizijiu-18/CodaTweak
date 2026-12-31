@@ -3037,6 +3037,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL barLyricsEnabled;
 @property (nonatomic, assign) BOOL minimalCircularCoverEnabled;
 @property (nonatomic, assign) BOOL minimalFavButtonEnabled;
+- (NSInteger)favEmptyTreeVerdict; // test42 settings route caption
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
 @property (nonatomic, assign) BOOL customBgResignedActive; // test34: resign without background (Control Center)
@@ -5645,7 +5646,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版41";
+    self.title = @"CodaTweak v3.0 测试版42";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -6421,6 +6422,23 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.text = @"收藏星标按钮";
         cell.accessoryType = UITableViewCellAccessoryNone;
+        // test42: cached route verdict at row right, caption
+        // font/colour like the footer description below.
+        UILabel *route = (UILabel *)[cell.contentView viewWithTag:9103];
+        if (!route) {
+            route = [[UILabel alloc] init];
+            route.tag = 9103;
+            route.font = [UIFont systemFontOfSize:13];
+            route.textColor = [UIColor secondaryLabelColor];
+            route.translatesAutoresizingMaskIntoConstraints = NO;
+            [cell.contentView addSubview:route];
+            [NSLayoutConstraint activateConstraints:@[
+                [route.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-12],
+                [route.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            ]];
+        }
+        NSInteger favVerdict = [[CodaTweakManager sharedManager] favEmptyTreeVerdict];
+        route.text = favVerdict == 2 ? @"page" : favVerdict == 1 ? @"sheet" : nil;
         UISwitch *sw = (UISwitch *)cell.accessoryView;
         if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
             sw = [[UISwitch alloc] init];
