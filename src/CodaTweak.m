@@ -4951,9 +4951,18 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
     // stereo, pass nil and let the system negotiate like
     // the official chain does.
     AVAudioFormat *sourceFormat = [source outputFormatForBus:0];
+    // test41: source outputFormat can be stale (44100) while the
+    // official passed format and mixer are already 48000/96000;
+    // connecting at the stale rate throws -10868. Passed format
+    // is the official actual link format, prefer it; fallback
+    // (passed=nil) uses source, then mixer.
     AVAudioFormat *linkFormat = nil;
-    if (sourceFormat.channelCount == 2) linkFormat = sourceFormat;
-    else if (format.channelCount == 2) linkFormat = format;
+    if (format.channelCount == 2) linkFormat = format;
+    else if (sourceFormat.channelCount == 2) linkFormat = sourceFormat;
+    else {
+        AVAudioFormat *mixerFormat = [engine.mainMixerNode outputFormatForBus:0];
+        if (mixerFormat.channelCount == 2) linkFormat = mixerFormat;
+    }
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ fmt connect passed=%@ link=%@ sourceOut=%@ mixerOut=%@ enabled=%d",
         CodaEQFormatDesc(format), CodaEQFormatDesc(linkFormat),
         CodaEQFormatDesc(sourceFormat),
@@ -4966,7 +4975,7 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
     AVAudioFormat *chainFormat = linkFormat;
     AVAudioMixerNode *converter = nil;
     if (needsConvert) {
-        double rate = sourceFormat.sampleRate > 0 ? MIN(sourceFormat.sampleRate, 48000.0) : 48000.0;
+        double rate = linkFormat.sampleRate > 0 ? MIN(linkFormat.sampleRate, 48000.0) : 48000.0;
         chainFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:2];
         static const void *kCodaEQConverterAssocKey = &kCodaEQConverterAssocKey;
         converter = objc_getAssociatedObject(engine, kCodaEQConverterAssocKey);
@@ -4976,7 +4985,7 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
             if (CodaEQOrigAttach) CodaEQOrigAttach(engine, @selector(attachNode:), converter);
         }
         [[CodaTweakManager sharedManager] diagLog:@"FG EQ format-convert from=%@ to=%@",
-            CodaEQFormatDesc(sourceFormat), CodaEQFormatDesc(chainFormat)];
+            CodaEQFormatDesc(linkFormat), CodaEQFormatDesc(chainFormat)];
     }
     @try {
         AVAudioNode *prev = source;
@@ -5636,7 +5645,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版40";
+    self.title = @"CodaTweak v3.0 测试版41";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
