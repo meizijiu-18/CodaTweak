@@ -1923,57 +1923,42 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
 }
 
 
-#pragma mark - In-player playlist panel bridge (v3.0 test26, non-AX)
+#pragma mark - In-player playlist panel bridge (v3.0 test28, non-AX)
 
-/// Owner verdict 2026-12-31 on test25: the AddToPlaylistPresenter
-/// sheet works but its form is worse than the in-player panel and
-/// it drops the custom background under the sheet. Sheet route
-/// removed. AX stays OFF entirely, synth-touch is dead.
+/// Owner direction 2026-12-31: still wants the in-player
+/// 收藏到歌单 panel, keep trying. Sheet form rejected (test25),
+/// AX route off (friend empty tree), heap-scan dead (test27:
+/// ~10s/100MB, zero candidates, UI freeze — deleted whole, never
+/// widened), synth-touch dead, bg-raise deleted whole (covered
+/// page content; test25 layering restored by basing on test25).
 ///
-/// Official 0.1.7 source: the in-player 收藏到歌单 panel is
-/// NowPlayingView's @State playlistTrack (last field); the star
-/// chain is PlayerFavoriteButtonBody Button action -> onOpen
-/// closure (NowPlayingTrackInfoRow.favoriteButton closure) ->
-/// onAddToPlaylist closure -> togglePlaylistPanel(), which reads
-/// State<Track?>.wrappedValue and writes currentTrack (or nil).
-/// No shared/observable state reaches playlistTrack from outside
-/// the view struct: playlistPanelSelected environment is a
-/// read-only Bool, PlayerService.activePanel has no playlist
-/// case. The live State location only exists inside copies of
-/// the view structs / closure contexts SwiftUI holds.
-///
-/// beta2 disassembly (0.1.8-beta2 CodaIOS in the test25 IPA):
-/// - togglePlaylistPanel yyF: self struct pointer in x20;
-///   _player field offset metadata+0x18 (field 2), _playlistTrack
-///   offset metadata+0x88 (field 30, last); reads/writes via
-///   SwiftUI State.wrappedValue getter/setter imports.
-/// - TrackInfoRow favoriteButton yycfU_ closure: context in x0,
-///   captures start at context+0; onAddToPlaylist fn/ctx at
-///   +0x78/+0x80 (last field), _showAddToPlaylist State at +0x30;
-///   if onAdd present it retains ctx and calls fn(ctx), else sets
-///   showAddToPlaylist = true (sheet fallback inside the row).
-/// - PlayerFavoriteButtonBody body yyScMYccfU0_ Button action:
-///   context in x0, onOpen fn/ctx at the field-5 offset; retains
-///   ctx and calls fn(ctx).
-/// So a live (favoriteButton-closure fn, row context) pair is
-/// callable exactly as the official Button calls it, IF the pair
-/// is validated as the current player's row: row _player word ==
-/// PlayerService.shared, onAdd ctx is a live NowPlayingView-sized
-/// allocation whose _player word == shared, its _playlistTrack
-/// State location word points into a live allocation, and the
-/// State getter reads a sane Optional tag. Field offsets/sizes
-/// come from the host's own type metadata at runtime (field
-/// count differs 0.1.7 vs beta2: playlistTrack is last in both),
-/// symbols resolve by shape (file hash in the mangled name may
-/// change), segment-checked; any miss fails logged, never a
-/// guessed call. Candidates are found by a bounded malloc-zone
-/// scan on star tap only. Exactly one distinct State location
-/// may be called; zero/ambiguous fails logged and the player
-/// page stays open for a manual star tap. Already-open (fresh
-/// State getter tag == some) never calls toggle (no close).
-/// Evidence level: closure ABI + validation proven by
-/// disassembly; live candidate existence is what the device log
-/// settles (attempt/result/verify logged separately).
+/// Local research (0.1.7 source + beta2 disassembly, this build):
+/// - Panel = NowPlayingView @State playlistTrack (last field);
+///   togglePlaylistPanel yyF self struct pointer in x20. Its
+///   disassembly reads ONLY two fields: _player (field 2, offset
+///   metadata+0x18; first word = resolved PlayerService instance,
+///   nil traps) for currentTrack, and _playlistTrack (last field,
+///   offset metadata+0x88) State wrappedValue read/write. So a
+///   synthetic self buffer carrying a live _player wrapper copy
+///   and a live _playlistTrack State wrapper copy is callable
+///   exactly as the official star calls it — IF those wrapper
+///   copies can be obtained from the presented hosting graph.
+/// - No shared observable/notification/command reaches
+///   playlistTrack (playlistPanelSelected env is read-only Bool).
+/// - Remaining unknowns are device-only: does the presented
+///   hosting VC (or its _UIHostingView / child VCs) expose the
+///   root NowPlayingView struct copy via an ivar/KVC, and does
+///   the player hierarchy contain UIControl/gesture targets for
+///   the star? test28 probes both, bounded (hierarchy <=400
+///   views, ivar walk only, ms-scale, no heap scan), logs every
+///   candidate, and calls toggle ONLY on a validated candidate:
+///   allocation >= NowPlayingView size, _player first word ==
+///   PlayerService.shared, State location word non-null aligned
+///   in a live allocation, fresh State tag 0/1. Exactly one
+///   distinct State location; already-open (tag some) never
+///   toggles closed; zero/ambiguous = manual star fallback.
+/// Evidence grade: toggle ABI + validation proven locally;
+/// candidate existence is what the device log settles.
 __asm__(
     ".text\n"
     ".globl _CodaSwiftStateGetterCall\n"
@@ -1987,23 +1972,29 @@ __asm__(
     "  blr x16\n"
     "  ldp x20, x30, [sp], #16\n"
     "  ret\n"
+    ".globl _CodaSwiftToggleCall\n"
+    ".private_extern _CodaSwiftToggleCall\n"
+    "_CodaSwiftToggleCall:\n" // x0=fn x1=selfStruct
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n"
+    "  mov x20, x1\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n"
+    "  ret\n"
 );
 extern void CodaSwiftStateGetterCall(uintptr_t fn, void *metadata,
                                      void *wrapper, void *dest);
+extern void CodaSwiftToggleCall(uintptr_t fn, void *selfStruct);
 
 typedef void *(*CodaMetadataAccessorFn)(long);
 typedef void *(*CodaSwiftRetainFn)(void *);
 
-static uintptr_t gFavClosureAddr = 0;
-static uintptr_t gFavButtonClosureAddr = 0;
 static uintptr_t gFavToggleAddr = 0;
 static uintptr_t gFavNowPlayingMetaAddr = 0;
-static uintptr_t gFavRowMetaAddr = 0;
-static uintptr_t gFavBodyMetaAddr = 0;
 static uintptr_t gFavStateMetaAddr = 0;
 static uintptr_t gOptionalTrackMetadataAddr = 0;
 static uintptr_t gFavStateGetterAddr = 0;
-static const char *gFavStateGetterName = "-"; // dollar | underscore | -
+static const char *gFavStateGetterName = "-";
 static CodaSwiftRetainFn gSwiftRetainFn = NULL;
 static CodaSwiftRetainFn gSwiftReleaseFn = NULL;
 static BOOL gFavRouteResolved = NO;
@@ -2011,16 +2002,8 @@ static NSString *gFavRouteFail = nil;
 static NSInteger gFavPlayerOffset = -1;
 static NSInteger gFavPlaylistOffset = -1;
 static NSInteger gFavNowPlayingSize = 0;
-static NSInteger gFavRowShowAddOffset = -1;
-static NSInteger gFavRowOnAddOffset = -1;
-static NSInteger gFavRowSize = 0;
-static NSInteger gFavBodyOnOpenOffset = -1;
-static NSInteger gFavBodySize = 0;
+static NSInteger gFavFields = 0;
 
-/// Shape-match a host symbol: prefix + optional contained text +
-/// suffix, in __TEXT. File-private hashes sit mid-name, so exact
-/// names would break across host builds (0.1.7 untested claim
-/// avoided: a miss fails logged on that build).
 static uintptr_t CodaLookupSymbolByShape(const char *prefix,
                                          const char *contains,
                                          const char *suffix) {
@@ -2046,8 +2029,6 @@ static uintptr_t CodaLookupSymbolByShape(const char *prefix,
     return 0;
 }
 
-/// Struct metadata facts: field count (nominal descriptor +20),
-/// field offsets (metadata +0x10 + index*4), size (VWT[8]).
 static BOOL CodaStructFacts(uintptr_t metaAddr, NSInteger *outFields,
                             NSInteger *outSize,
                             NSInteger *outOffsets, NSInteger maxOffsets) {
@@ -2072,11 +2053,6 @@ static BOOL CodaStructFacts(uintptr_t metaAddr, NSInteger *outFields,
     return YES;
 }
 
-/// The State.wrappedValue getter lives in the SwiftUI framework,
-/// not the host __TEXT, so the main-binary segment check that
-/// guards host symbols must not apply to it (test27: it would
-/// have failed 'segment' even once dlsym resolved). Validate by
-/// owning image instead.
 static BOOL CodaStateGetterIsSwiftUI(uintptr_t addr) {
     Dl_info info;
     if (!dladdr((void *)addr, &info) || !info.dli_fname) return NO;
@@ -2086,30 +2062,15 @@ static BOOL CodaStateGetterIsSwiftUI(uintptr_t addr) {
 static BOOL CodaResolveFavRoute(void) {
     if (gFavRouteResolved) return gFavRouteFail == nil;
     gFavRouteResolved = YES;
-    gFavClosureAddr = CodaLookupSymbolByShape(
-        "_$s8CodaCore22NowPlayingTrackInfoRow",
-        "14favoriteButton3for", "yycfU_");
-    gFavButtonClosureAddr = CodaLookupSymbolByShape(
-        "_$s8CodaCore24PlayerFavoriteButtonBody",
-        "4bodyQrvg", "yyScMYccfU0_");
     gFavToggleAddr = CodaLookupSymbolByShape(
         "_$s8CodaCore14NowPlayingViewV19togglePlaylistPanel",
         NULL, "yyF");
     gFavNowPlayingMetaAddr = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore14NowPlayingViewVMa");
-    gFavRowMetaAddr = CodaLookupSymbolByShape(
-        "_$s8CodaCore22NowPlayingTrackInfoRow", NULL, "LLVMa");
-    gFavBodyMetaAddr = CodaLookupSymbolByShape(
-        "_$s8CodaCore24PlayerFavoriteButtonBody", NULL, "LLVMa");
     gFavStateMetaAddr = CodaLookupSymbolInMainBinary(
         "_$s7SwiftUI5StateVy8CodaCore5TrackVSgGMa");
     gOptionalTrackMetadataAddr = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore5TrackVSgMa");
-    // Darwin dlsym names omit the leading underscore the symtab
-    // spelling carries (test26 passed "_$s..." and got NULL on
-    // device: fail=no-state-getter, scan never ran). The symbol
-    // is imported from SwiftUI by the host, so it exists at
-    // runtime under the dollar spelling; underscore is fallback.
     gFavStateGetterAddr = (uintptr_t)dlsym(
         RTLD_DEFAULT, "$s7SwiftUI5StateV12wrappedValuexvg");
     if (gFavStateGetterAddr) {
@@ -2121,61 +2082,37 @@ static BOOL CodaResolveFavRoute(void) {
     }
     gSwiftRetainFn = (CodaSwiftRetainFn)dlsym(RTLD_DEFAULT, "swift_retain");
     gSwiftReleaseFn = (CodaSwiftRetainFn)dlsym(RTLD_DEFAULT, "swift_release");
-    if (!gFavClosureAddr) gFavRouteFail = @"no-fav-closure";
-    else if (!gFavToggleAddr) gFavRouteFail = @"no-toggle";
+    if (!gFavToggleAddr) gFavRouteFail = @"no-toggle";
     else if (!gFavNowPlayingMetaAddr) gFavRouteFail = @"no-np-meta";
-    else if (!gFavRowMetaAddr) gFavRouteFail = @"no-row-meta";
-    else if (!gFavBodyMetaAddr) gFavRouteFail = @"no-favbody-meta";
     else if (!gFavStateMetaAddr) gFavRouteFail = @"no-state-meta";
     else if (!gOptionalTrackMetadataAddr) gFavRouteFail = @"no-optional-track-meta";
     else if (!gFavStateGetterAddr) gFavRouteFail = @"no-state-getter";
     else if (!gSwiftRetainFn || !gSwiftReleaseFn) gFavRouteFail = @"no-swift-retain";
-    else if (!CodaAddressIsInTextSegment(gFavClosureAddr) ||
-             !CodaAddressIsInTextSegment(gFavToggleAddr) ||
+    else if (!CodaAddressIsInTextSegment(gFavToggleAddr) ||
              !CodaAddressIsInTextSegment(gFavNowPlayingMetaAddr) ||
-             !CodaAddressIsInTextSegment(gFavRowMetaAddr) ||
-             !CodaAddressIsInTextSegment(gFavBodyMetaAddr) ||
              !CodaAddressIsInTextSegment(gFavStateMetaAddr))
         gFavRouteFail = @"segment";
     else if (!CodaStateGetterIsSwiftUI(gFavStateGetterAddr))
         gFavRouteFail = @"state-getter-not-swiftui";
     if (gFavRouteFail) return NO;
-    NSInteger npFields = 0, rowFields = 0, bodyFields = 0;
-    NSInteger npOffsets[128], rowOffsets[128], bodyOffsets[128];
-    if (!CodaStructFacts(gFavNowPlayingMetaAddr, &npFields,
-                         &gFavNowPlayingSize, npOffsets, 128) ||
-        !CodaStructFacts(gFavRowMetaAddr, &rowFields,
-                         &gFavRowSize, rowOffsets, 128) ||
-        !CodaStructFacts(gFavBodyMetaAddr, &bodyFields,
-                         &gFavBodySize, bodyOffsets, 128)) {
+    NSInteger npOffsets[128];
+    if (!CodaStructFacts(gFavNowPlayingMetaAddr, &gFavFields,
+                         &gFavNowPlayingSize, npOffsets, 128)) {
         gFavRouteFail = @"bad-struct-facts";
         return NO;
     }
-    // _player is field 2, _playlistTrack the last field in both
-    // 0.1.7 source and beta2 field descriptors; row _player/_account
-    // fields 0/1, _showAddToPlaylist field 3, onAddToPlaylist last;
-    // fav-body onOpen field 5.
     gFavPlayerOffset = npOffsets[2];
-    gFavPlaylistOffset = npOffsets[npFields - 1];
-    gFavRowShowAddOffset = rowOffsets[3];
-    gFavRowOnAddOffset = rowOffsets[rowFields - 1];
-    gFavBodyOnOpenOffset = bodyOffsets[5];
+    gFavPlaylistOffset = npOffsets[gFavFields - 1];
     NSInteger wrapperSize = gFavNowPlayingSize - gFavPlaylistOffset;
-    if (rowOffsets[0] != 0 || rowOffsets[1] != 16 ||
-        gFavPlayerOffset <= 0 ||
+    if (gFavPlayerOffset <= 0 ||
         gFavPlaylistOffset <= gFavPlayerOffset ||
-        wrapperSize < 16 || wrapperSize > 512 ||
-        gFavRowOnAddOffset + 16 > gFavRowSize ||
-        gFavBodyOnOpenOffset + 16 > gFavBodySize) {
+        wrapperSize < 16 || wrapperSize > 512) {
         gFavRouteFail = @"bad-offsets";
         return NO;
     }
     return YES;
 }
 
-/// Optional<Track> value witness table + size, or NULL with
-/// *outFail naming the exact step. Metadata comes from the
-/// host's own TrackVSgMa accessor; VWT pointer at metadata-8.
 static void **CodaOptionalTrackVWT(size_t *outSize, void **outMeta,
                                    NSString **outFail) {
     if (gOptionalTrackMetadataAddr == 0) {
@@ -2215,9 +2152,8 @@ static void CodaDestroyOptionalTrack(void *buffer) {
     free(buffer);
 }
 
-/// Read playlistTrack through a copied State wrapper (location
-/// retained by the caller). Returns tag 0 some / 1 none, or -1
-/// with *outFail. Fresh location read, never the stale _value.
+/// Fresh playlistTrack tag via copied State wrapper: 0 some /
+/// 1 none / -1 fail. Caller retains location across the call.
 static NSInteger CodaReadPlaylistTag(void *wrapperCopy,
                                      NSString **outFail) {
     size_t size = 0;
@@ -2243,282 +2179,6 @@ static NSInteger CodaReadPlaylistTag(void *wrapperCopy,
     return (NSInteger)tag;
 }
 
-typedef struct {
-    uintptr_t addr;
-    size_t size;
-} CodaHeapRange;
-typedef struct {
-    uintptr_t fn;
-    uintptr_t ctx;
-} CodaClosurePair;
-typedef struct {
-    CodaHeapRange *ranges;
-    size_t rangeCount, rangeCap;
-    CodaClosurePair *pairs;
-    size_t pairCount, pairCap;
-    uintptr_t favFn, buttonFn;
-    unsigned long long scannedBytes;
-    unsigned long totalRanges, skippedLarge;
-    BOOL truncated;
-} CodaHeapScan;
-
-static kern_return_t CodaHeapReader(task_t task, vm_address_t address,
-                                    vm_size_t size, void **local) {
-    (void)task; (void)size;
-    *local = (void *)address;
-    return KERN_SUCCESS;
-}
-
-static void CodaHeapRecorder(task_t task, void *context, unsigned type,
-                             vm_range_t *ranges, unsigned count) {
-    (void)task; (void)type;
-    CodaHeapScan *scan = (CodaHeapScan *)context;
-    for (unsigned i = 0; i < count; i++) {
-        uintptr_t addr = (uintptr_t)ranges[i].address;
-        size_t size = (size_t)ranges[i].size;
-        scan->totalRanges++;
-        // Closure contexts / view-struct copies are small; huge
-        // buffers cannot be the candidate and only cost time.
-        if (size > 4 * 1024 * 1024) { scan->skippedLarge++; continue; }
-        if (scan->rangeCount >= 3000000) { scan->truncated = YES; continue; }
-        if (scan->rangeCount == scan->rangeCap) {
-            scan->rangeCap = scan->rangeCap ? scan->rangeCap * 2 : 65536;
-            scan->ranges = realloc(scan->ranges,
-                scan->rangeCap * sizeof(CodaHeapRange));
-        }
-        scan->ranges[scan->rangeCount].addr = addr;
-        scan->ranges[scan->rangeCount].size = size;
-        scan->rangeCount++;
-        scan->scannedBytes += size;
-        if (size < 16) continue;
-        uintptr_t end = addr + size - 16;
-        for (uintptr_t p = addr; p <= end; p += 8) {
-            uintptr_t w = *(uintptr_t *)p;
-            if (w != scan->favFn && w != scan->buttonFn) continue;
-            uintptr_t ctx = *(uintptr_t *)(p + 8);
-            if (ctx < 0x100000000ULL || ctx >= 0x8000000000ULL ||
-                (ctx & 7) != 0) continue;
-            if (scan->pairCount >= 8192) { scan->truncated = YES; continue; }
-            if (scan->pairCount == scan->pairCap) {
-                scan->pairCap = scan->pairCap ? scan->pairCap * 2 : 256;
-                scan->pairs = realloc(scan->pairs,
-                    scan->pairCap * sizeof(CodaClosurePair));
-            }
-            scan->pairs[scan->pairCount].fn = w;
-            scan->pairs[scan->pairCount].ctx = ctx;
-            scan->pairCount++;
-        }
-    }
-}
-
-static int CodaRangeCompare(const void *a, const void *b) {
-    uintptr_t x = ((const CodaHeapRange *)a)->addr;
-    uintptr_t y = ((const CodaHeapRange *)b)->addr;
-    return x < y ? -1 : x > y ? 1 : 0;
-}
-
-static BOOL CodaRangeContains(CodaHeapScan *scan, uintptr_t addr,
-                              size_t len) {
-    size_t lo = 0, hi = scan->rangeCount;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (scan->ranges[mid].addr <= addr) lo = mid + 1;
-        else hi = mid;
-    }
-    if (lo == 0) return NO;
-    CodaHeapRange *r = &scan->ranges[lo - 1];
-    return addr >= r->addr && addr + len <= r->addr + r->size;
-}
-
-typedef struct {
-    NSInteger status; // 0 fail, 1 called, 2 already-open, 3 ambiguous, 4 no-candidate
-    NSString *fail;
-    unsigned long pairsFav, pairsButton, validated, distinct, crossCheck;
-    unsigned long badCtx, badPlayer, badAccount, badOnAdd, badLocation, badTag;
-    unsigned long totalRanges, skippedLarge;
-    unsigned long long scannedBytes;
-    double scanMs;
-    NSInteger tagBefore;
-    uintptr_t onAddFnVMAddr;
-    void *verifyWrapper;
-    void *verifyLocation;
-} CodaFavAttemptInfo;
-
-static void CodaFavReleaseVerify(CodaFavAttemptInfo *info) {
-    if (info->verifyLocation && gSwiftReleaseFn)
-        gSwiftReleaseFn(info->verifyLocation);
-    free(info->verifyWrapper);
-    info->verifyWrapper = NULL;
-    info->verifyLocation = NULL;
-}
-
-/// One bounded scan + validation + (only when exactly one
-/// distinct live State location validates and reads nil) call
-/// of the official row closure. Main thread only.
-static void CodaFavInPageAttempt(id svc, CodaFavAttemptInfo *info) {
-    memset(info, 0, sizeof(*info));
-    info->tagBefore = -1;
-    if (!CodaResolveFavRoute()) {
-        info->status = 0;
-        info->fail = gFavRouteFail ?: @"route-unavailable";
-        return;
-    }
-    CFAbsoluteTime scanStart = CFAbsoluteTimeGetCurrent();
-    CodaHeapScan scan;
-    memset(&scan, 0, sizeof(scan));
-    scan.favFn = gFavClosureAddr;
-    scan.buttonFn = gFavButtonClosureAddr;
-    vm_address_t *zones = NULL;
-    unsigned zoneCount = 0;
-    kern_return_t kr = malloc_get_all_zones(mach_task_self(),
-        CodaHeapReader, &zones, &zoneCount);
-    if (kr != KERN_SUCCESS || !zones) {
-        info->status = 0;
-        info->fail = @"no-malloc-zones";
-        return;
-    }
-    for (unsigned i = 0; i < zoneCount; i++) {
-        malloc_zone_t *zone = (malloc_zone_t *)zones[i];
-        if (!zone || !zone->introspect || !zone->introspect->enumerator)
-            continue;
-        zone->introspect->enumerator(mach_task_self(), &scan,
-            MALLOC_PTR_IN_USE_RANGE_TYPE, (vm_address_t)zone,
-            CodaHeapReader, CodaHeapRecorder);
-    }
-    info->scanMs = (CFAbsoluteTimeGetCurrent() - scanStart) * 1000.0;
-    info->totalRanges = scan.totalRanges;
-    info->skippedLarge = scan.skippedLarge;
-    info->scannedBytes = scan.scannedBytes;
-    qsort(scan.ranges, scan.rangeCount, sizeof(CodaHeapRange),
-          CodaRangeCompare);
-    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(
-        CodaCodaImageIndex());
-    NSInteger wrapperSize = gFavNowPlayingSize - gFavPlaylistOffset;
-    // Validated candidates, deduped by State location.
-    typedef struct {
-        uintptr_t rowCtx, onAddFn, onAddCtx, location;
-        NSInteger tag;
-    } Candidate;
-    Candidate candidates[64];
-    size_t candidateCount = 0;
-    for (size_t i = 0; i < scan.pairCount; i++) {
-        CodaClosurePair pair = scan.pairs[i];
-        if (pair.fn == gFavButtonClosureAddr) {
-            info->pairsButton++;
-            continue;
-        }
-        info->pairsFav++;
-        uintptr_t ctx = pair.ctx;
-        if (!CodaRangeContains(&scan, ctx, (size_t)gFavRowSize)) {
-            info->badCtx++; continue;
-        }
-        if (*(uintptr_t *)ctx != (uintptr_t)svc) {
-            info->badPlayer++; continue;
-        }
-        uintptr_t account = *(uintptr_t *)(ctx + 16);
-        if (!CodaRangeContains(&scan, account, 16)) {
-            info->badAccount++; continue;
-        }
-        uintptr_t onAddFn = *(uintptr_t *)(ctx + gFavRowOnAddOffset);
-        uintptr_t onAddCtx = *(uintptr_t *)(ctx + gFavRowOnAddOffset + 8);
-        if (!onAddFn || !CodaAddressIsInTextSegment(onAddFn) ||
-            !CodaRangeContains(&scan, onAddCtx,
-                               (size_t)gFavNowPlayingSize) ||
-            *(uintptr_t *)(onAddCtx + gFavPlayerOffset) != (uintptr_t)svc) {
-            info->badOnAdd++; continue;
-        }
-        uintptr_t location = *(uintptr_t *)(onAddCtx +
-            gFavPlaylistOffset + wrapperSize - 8);
-        if (!CodaRangeContains(&scan, location, 16)) {
-            info->badLocation++; continue;
-        }
-        BOOL duplicate = NO;
-        for (size_t j = 0; j < candidateCount; j++) {
-            if (candidates[j].location == location) {
-                duplicate = YES; break;
-            }
-        }
-        if (duplicate) { info->validated++; continue; }
-        if (candidateCount >= 64) { info->badCtx++; continue; }
-        // Fresh tag read through a copied wrapper (location
-        // retained for the read, released unless kept to verify).
-        void *wrapperCopy = malloc((size_t)wrapperSize);
-        memcpy(wrapperCopy,
-               (void *)(onAddCtx + gFavPlaylistOffset),
-               (size_t)wrapperSize);
-        gSwiftRetainFn((void *)location);
-        NSString *tagFail = nil;
-        NSInteger tag = CodaReadPlaylistTag(wrapperCopy, &tagFail);
-        if (tag < 0) {
-            info->badTag++;
-            gSwiftReleaseFn((void *)location);
-            free(wrapperCopy);
-            continue;
-        }
-        info->validated++;
-        candidates[candidateCount].rowCtx = ctx;
-        candidates[candidateCount].onAddFn = onAddFn;
-        candidates[candidateCount].onAddCtx = onAddCtx;
-        candidates[candidateCount].location = location;
-        candidates[candidateCount].tag = tag;
-        candidateCount++;
-        // Keep the first candidate's retained wrapper for verify;
-        // extra candidates release theirs (ambiguous: no call).
-        if (candidateCount == 1) {
-            info->verifyWrapper = wrapperCopy;
-            info->verifyLocation = (void *)location;
-            info->tagBefore = tag;
-            info->onAddFnVMAddr = onAddFn - slide;
-        } else {
-            gSwiftReleaseFn((void *)location);
-            free(wrapperCopy);
-        }
-    }
-    info->distinct = candidateCount;
-    // Cross-check: Button-action pairs whose onOpen points at a
-    // validated row context (evidence the chain is the live star).
-    for (size_t i = 0; i < scan.pairCount; i++) {
-        CodaClosurePair pair = scan.pairs[i];
-        if (pair.fn != gFavButtonClosureAddr) continue;
-        if (!CodaRangeContains(&scan, pair.ctx, (size_t)gFavBodySize))
-            continue;
-        uintptr_t onOpenFn = *(uintptr_t *)(pair.ctx + gFavBodyOnOpenOffset);
-        uintptr_t onOpenCtx = *(uintptr_t *)(pair.ctx + gFavBodyOnOpenOffset + 8);
-        if (onOpenFn != gFavClosureAddr) continue;
-        for (size_t j = 0; j < candidateCount; j++) {
-            if (candidates[j].rowCtx == onOpenCtx) {
-                info->crossCheck++;
-                break;
-            }
-        }
-    }
-    free(scan.ranges);
-    free(scan.pairs);
-    if (candidateCount == 0) {
-        info->status = 4;
-        info->fail = @"no-validated-candidate";
-        CodaFavReleaseVerify(info);
-        return;
-    }
-    if (candidateCount > 1) {
-        info->status = 3;
-        info->fail = @"ambiguous-locations";
-        CodaFavReleaseVerify(info);
-        return;
-    }
-    if (candidates[0].tag == 0) {
-        info->status = 2; // panel already open; toggle would close it
-        CodaFavReleaseVerify(info);
-        return;
-    }
-    // Call exactly as the official Button action does: retain
-    // the row context, fn(ctx), release.
-    gSwiftRetainFn((void *)candidates[0].rowCtx);
-    typedef void (*CodaClosureFn)(void *);
-    ((CodaClosureFn)gFavClosureAddr)((void *)candidates[0].rowCtx);
-    gSwiftReleaseFn((void *)candidates[0].rowCtx);
-    info->status = 1;
-}
 
 /// PUBLISHER-SEND TEST BUILD: resolve the mini-player tap closure's
 /// runtime address, once. Shape-match (like advanceToNext): the
@@ -2615,23 +2275,6 @@ static NSString *CodaShortClassName(Class cls) {
     NSString *name = NSStringFromClass(cls);
     if (name.length > 22) return [[name substringToIndex:19] stringByAppendingString:@"..."];
     return name;
-}
-
-/// test27 log-only: window-subview index of the direct window
-/// child containing `view`. The root view sits inside a
-/// transition container, not directly in the window, so
-/// indexOfObject: on the root view itself returned NSNotFound
-/// (printed as 9223372036854775807 in test26 layer/check logs).
-/// Walk up to the direct window child first, same as the
-/// presented-container walk. -1 when genuinely not in window.
-static NSInteger CodaWindowChildIndex(UIWindow *window, UIView *view) {
-    if (!window || !view) return -1;
-    UIView *child = view;
-    while (child.superview && child.superview != window)
-        child = child.superview;
-    if (child.superview != window) return -1;
-    NSUInteger idx = [window.subviews indexOfObject:child];
-    return idx == NSNotFound ? -1 : (NSInteger)idx;
 }
 
 #pragma mark - Passthrough container
@@ -3190,7 +2833,6 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL minimalFavButtonEnabled;
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
-@property (nonatomic, assign) CodaFavAttemptInfo *favVerifyInfo; // v3.0 test26: retained State wrapper for verify read
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
 @property (nonatomic, assign) BOOL minimalShrinkEnabled;
 @property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
@@ -3268,7 +2910,6 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
 @property (nonatomic, assign) BOOL customBgPendingRerender;
 @property (nonatomic, assign) BOOL customBgPendingTabRerender;
-@property (nonatomic, assign) BOOL customBgRaisedForPresented; // v3.0 test26: bg image raised below presented container
 @property (nonatomic, assign) CFAbsoluteTime customBgLaunchT0;
 @property (nonatomic, assign) BOOL customBgFirstApplyLogged;
 @property (nonatomic, strong) UIVisualEffectView *customBgPanel;
@@ -3788,12 +3429,8 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)applyBarRowStyleLayout;
 - (void)refreshFavButtonState;
 - (void)favButtonTapped:(id)sender;
-- (void)favInPageAttempt:(NSInteger)attempt generation:(NSInteger)generation tapTime:(CFAbsoluteTime)tapTime;
-- (void)favInPageVerify:(NSInteger)attempt generation:(NSInteger)generation tapTime:(CFAbsoluteTime)tapTime;
-- (void)favScheduleNextAttempt:(NSInteger)attempt generation:(NSInteger)generation tapTime:(CFAbsoluteTime)tapTime reason:(NSString *)reason;
 - (void)cancelTransportButtonTracking;
 - (void)openNowPlayingAtPoint:(CGPoint)pointInWindow;
-- (BOOL)isShowNowPlayingFlagSet;
 - (UIWindow *)hostWindow;
 - (UIWindow *)keyWindow;
 - (BOOL)isDrawnFamilyStyle;
@@ -3904,9 +3541,6 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)customBgEarlyApply:(NSNotification *)note;
 - (void)customBgPresentedWillAppear:(BOOL)presented;
 - (void)customBgWillPresentPanel:(UIViewController *)vc;
-- (void)customBgRaiseImageBelowPresented:(UIViewController *)vc
-                                    phase:(NSString *)phase;
-- (void)customBgRestoreImageZOrderWithReason:(NSString *)reason;
 - (void)customBgMakePresentedPanelOpaque:(UIViewController *)vc
                                    phase:(NSString *)phase;
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason;
@@ -5742,7 +5376,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版27";
+    self.title = @"CodaTweak v3.0 测试版28";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7803,36 +7437,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 - (void)favButtonTapped:(id)sender {
-    // v3.0 test26: in-player panel route (owner rejected the
-    // test25 presenter sheet form; AX stays off). Open the
-    // player page (existing publisher-send route), then bounded
-    // validated-closure attempts; failure leaves the player open
-    // for a manual star tap. No sheet, no accessibility tree.
+    // v3.0 test28: in-player panel via hosting-graph candidate +
+    // synthetic-self togglePlaylistPanel (see bridge comment).
+    // Open player first (publisher-send, no AX), then bounded
+    // attempts; fallback is manual star on the player page.
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
-    BOOL playerOpen = [self isShowNowPlayingFlagSet];
-    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+inpage-closure playerOpen=%d",
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+hosting-probe",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
-        self.lastTrackTitle ?: @"", (long)generation,
-        (int)playerOpen];
-    if (!playerOpen) {
-        UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
-        CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
-                                             CGRectGetHeight(window.bounds) - 60.0)
-                               : CGPointZero;
-        [self openNowPlayingAtPoint:point];
-    }
-    // Earliest plausible attempt: immediate when the player is
-    // already up, 0.15s after opening otherwise (first render);
-    // bounded fallbacks inside favInPageAttempt.
-    NSTimeInterval firstDelay = playerOpen ? 0.0 : 0.15;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(firstDelay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [weakSelf favInPageAttempt:1 generation:generation tapTime:tapTime];
-    });
+        self.lastTrackTitle ?: @"", (long)generation];
+    UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
+    CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
+                                         CGRectGetHeight(window.bounds) - 60.0)
+                           : CGPointZero;
+    [self openNowPlayingAtPoint:point];
+    [self favProbeAttempt:1 generation:generation tapTime:tapTime];
 }
 
 - (UIViewController *)favTopPresentedController {
@@ -7842,148 +7462,277 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return top;
 }
 
-- (void)favScheduleNextAttempt:(NSInteger)attempt
-                    generation:(NSInteger)generation
-                       tapTime:(CFAbsoluteTime)tapTime
-                        reason:(NSString *)reason {
-    if (attempt >= 4) {
-        [self diagLog:@"FG fav fallback manual-star reason=%@ playerOpen=%d gen=%ld",
-            reason ?: @"-", (int)[self isShowNowPlayingFlagSet],
-            (long)generation];
+/// Bounded hierarchy probe: view/control/gesture census of the
+/// presented player. Decisive for whether a UIKit star control
+/// or gesture target exists at all (SwiftUI-drawn = none).
+- (void)favProbeHierarchy:(UIView *)root generation:(NSInteger)generation {
+    if (!root) {
+        [self diagLog:@"FG fav probe-hierarchy root=nil gen=%ld", (long)generation];
         return;
     }
-    NSTimeInterval delay = attempt == 1 ? 0.35 : attempt == 2 ? 0.6 : 0.9;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(delay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [weakSelf favInPageAttempt:attempt + 1
-                        generation:generation tapTime:tapTime];
-    });
-}
-
-- (void)favInPageAttempt:(NSInteger)attempt
-              generation:(NSInteger)generation
-                 tapTime:(CFAbsoluteTime)tapTime {
-    if (generation != self.favTapGeneration) return;
-    NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
-    if (![self isShowNowPlayingFlagSet]) {
-        [self diagLog:@"FG fav attempt=%ld result=wait-player elapsed=%.2f gen=%ld",
-            (long)attempt, elapsed, (long)generation];
-        [self favScheduleNextAttempt:attempt generation:generation
-                             tapTime:tapTime reason:@"player-not-open"];
-        return;
-    }
-    if (!CodaResolvePlayerAddresses()) {
-        [self diagLog:@"FG fav attempt=%ld result=fail reason=no-player-service elapsed=%.2f gen=%ld",
-            (long)attempt, elapsed, (long)generation];
-        [self favScheduleNextAttempt:attempt generation:generation
-                             tapTime:tapTime reason:@"no-player-service"];
-        return;
-    }
-    id svc = CodaPlayerServiceInstance();
-    if (!CodaIsValidPlayerService(svc)) {
-        [self diagLog:@"FG fav attempt=%ld result=fail reason=player-instance-invalid elapsed=%.2f gen=%ld",
-            (long)attempt, elapsed, (long)generation];
-        [self favScheduleNextAttempt:attempt generation:generation
-                             tapTime:tapTime
-                              reason:@"player-instance-invalid"];
-        return;
-    }
-    // Once-per-launch bounded probe dump: symbol/offset facts the
-    // attempt lines below rely on (deduped; attempts always log).
-    static BOOL probeLogged = NO;
-    if (!probeLogged) {
-        probeLogged = YES;
-        BOOL resolved = CodaResolveFavRoute();
-        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(
-            CodaCodaImageIndex());
-        [self diagLog:@"FG fav probe resolved=%d fail=%@ favClosure=0x%llx buttonClosure=0x%llx toggle=0x%llx stateGetter=%d getterName=%s playerOff=%ld playlistOff=%ld npSize=%ld rowOnAddOff=%ld rowSize=%ld bodyOnOpenOff=%ld bodySize=%ld",
-            (int)resolved, gFavRouteFail ?: @"-",
-            (unsigned long long)(gFavClosureAddr ? gFavClosureAddr - slide : 0),
-            (unsigned long long)(gFavButtonClosureAddr ? gFavButtonClosureAddr - slide : 0),
-            (unsigned long long)(gFavToggleAddr ? gFavToggleAddr - slide : 0),
-            (int)(gFavStateGetterAddr != 0), gFavStateGetterName,
-            (long)gFavPlayerOffset, (long)gFavPlaylistOffset,
-            (long)gFavNowPlayingSize, (long)gFavRowOnAddOffset,
-            (long)gFavRowSize, (long)gFavBodyOnOpenOffset,
-            (long)gFavBodySize];
-    }
-    CodaFavAttemptInfo info;
-    CodaFavInPageAttempt(svc, &info);
-    elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
-    NSString *result = info.status == 1 ? @"called" :
-        info.status == 2 ? @"already-open" :
-        info.status == 3 ? @"ambiguous" :
-        info.status == 4 ? @"no-candidate" : @"fail";
-    [self diagLog:@"FG fav attempt=%ld result=%@ reason=%@ pairsFav=%lu pairsButton=%lu validated=%lu distinct=%lu crossCheck=%lu badCtx=%lu badPlayer=%lu badAccount=%lu badOnAdd=%lu badLocation=%lu badTag=%lu tagBefore=%ld onAddFn=0x%llx scanMs=%.1f scannedMB=%.1f ranges=%lu skippedLarge=%lu elapsed=%.2f gen=%ld",
-        (long)attempt, result, info.fail ?: @"-",
-        info.pairsFav, info.pairsButton, info.validated,
-        info.distinct, info.crossCheck, info.badCtx, info.badPlayer,
-        info.badAccount, info.badOnAdd, info.badLocation, info.badTag,
-        (long)info.tagBefore,
-        (unsigned long long)info.onAddFnVMAddr, info.scanMs,
-        info.scannedBytes / 1048576.0, info.totalRanges,
-        info.skippedLarge, elapsed, (long)generation];
-    if (info.status == 2) {
-        // Fresh State read says the panel is already open in the
-        // player; calling toggle would close it. Done.
-        [self diagLog:@"FG fav verify panel=already-open tag=0 gen=%ld",
-            (long)generation];
-        CodaFavReleaseVerify(&info);
-        return;
-    }
-    if (info.status == 1) {
-        // Keep the retained wrapper copy for the verify read.
-        if (self.favVerifyInfo) {
-            CodaFavReleaseVerify(self.favVerifyInfo);
-            free(self.favVerifyInfo);
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
+    NSInteger views = 0, controls = 0, gestures = 0, logged = 0;
+    while (queue.count && views < 400) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        views++;
+        if ([v isKindOfClass:[UIControl class]]) {
+            controls++;
+            if (logged < 12) {
+                logged++;
+                UIControl *c = (UIControl *)v;
+                NSMutableString *acts = [NSMutableString string];
+                for (id target in [c allTargets]) {
+                    for (NSString *a in [c actionsForTarget:target
+                                            forControlEvent:UIControlEventTouchUpInside]) {
+                        [acts appendFormat:@"%@.%@;", CodaShortClassName([target class]), a];
+                    }
+                }
+                [self diagLog:@"FG fav probe-control class=%@ frame=%.0f,%.0f,%.0fx%.0f actions=%@ gen=%ld",
+                    CodaShortClassName([v class]),
+                    v.frame.origin.x, v.frame.origin.y,
+                    v.frame.size.width, v.frame.size.height,
+                    acts.length ? acts : @"-", (long)generation];
+            }
         }
-        CodaFavAttemptInfo *kept = malloc(sizeof(CodaFavAttemptInfo));
-        *kept = info;
-        self.favVerifyInfo = kept;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.35 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [weakSelf favInPageVerify:attempt generation:generation
-                              tapTime:tapTime];
-        });
-        return;
+        for (UIGestureRecognizer *g in v.gestureRecognizers ?: @[]) {
+            gestures++;
+            if (logged < 24) {
+                logged++;
+                [self diagLog:@"FG fav probe-gesture class=%@ view=%@ frame=%.0f,%.0f,%.0fx%.0f gen=%ld",
+                    CodaShortClassName([g class]),
+                    CodaShortClassName([v class]),
+                    v.frame.origin.x, v.frame.origin.y,
+                    v.frame.size.width, v.frame.size.height,
+                    (long)generation];
+            }
+        }
+        [queue addObjectsFromArray:v.subviews ?: @[]];
     }
-    CodaFavReleaseVerify(&info);
-    [self favScheduleNextAttempt:attempt generation:generation
-                         tapTime:tapTime reason:info.fail ?: result];
+    [self diagLog:@"FG fav probe-hierarchy views=%ld controls=%ld gestures=%ld root=%@ gen=%ld",
+        (long)views, (long)controls, (long)gestures,
+        CodaShortClassName([root class]), (long)generation];
 }
 
-- (void)favInPageVerify:(NSInteger)attempt
+/// Validate a candidate NowPlayingView struct copy at ptr.
+/// Returns distinct State location or NULL; *outTag fresh tag.
+- (void *)favValidateCandidate:(void *)ptr
+                        source:(NSString *)source
+                    generation:(NSInteger)generation
+                           tag:(NSInteger *)outTag {
+    if (!ptr) return NULL;
+    size_t allocSize = malloc_size(ptr);
+    id svc = CodaResolvePlayerAddresses() ? CodaPlayerServiceInstance() : nil;
+    void *playerWord = NULL, *locWord = NULL;
+    if (allocSize >= (size_t)gFavNowPlayingSize) {
+        playerWord = *(void **)((char *)ptr + gFavPlayerOffset);
+        locWord = *(void **)((char *)ptr + gFavPlaylistOffset);
+    }
+    BOOL playerMatch = svc && playerWord == (__bridge void *)svc;
+    BOOL locOK = locWord && ((uintptr_t)locWord & 0xF) == 0 &&
+                 malloc_size(locWord) >= 16;
+    [self diagLog:@"FG fav probe-candidate source=%@ ptr=%p alloc=%lu playerMatch=%d loc=%p locOK=%d gen=%ld",
+        source, ptr, (unsigned long)allocSize, (int)playerMatch,
+        locWord, (int)locOK, (long)generation];
+    if (!playerMatch || !locOK) return NULL;
+    NSInteger wrapperSize = gFavNowPlayingSize - gFavPlaylistOffset;
+    void *wrapperCopy = malloc(wrapperSize);
+    memcpy(wrapperCopy, (char *)ptr + gFavPlaylistOffset, wrapperSize);
+    gSwiftRetainFn(locWord);
+    NSString *fail = nil;
+    NSInteger tag = CodaReadPlaylistTag(wrapperCopy, &fail);
+    gSwiftReleaseFn(locWord);
+    free(wrapperCopy);
+    [self diagLog:@"FG fav probe-candidate-tag source=%@ tag=%ld fail=%@ gen=%ld",
+        source, (long)tag, fail ?: @"-", (long)generation];
+    if (tag < 0) return NULL;
+    if (outTag) *outTag = tag;
+    return locWord;
+}
+
+/// Walk one object's ivars (bounded): log hosting-relevant
+/// ivars, collect validated candidates from object ivars and
+/// from inline struct ivars large enough to hold the root view.
+- (void)favProbeObject:(id)obj
+                 label:(NSString *)label
+            generation:(NSInteger)generation
+            candidates:(NSMutableArray *)candidates {
+    if (!obj) return;
+    for (Class cls = [obj class]; cls && cls != [NSObject class];
+         cls = class_getSuperclass(cls)) {
+        unsigned count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned i = 0; i < count && i < 200; i++) {
+            const char *name = ivar_getName(ivars[i]);
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            ptrdiff_t offset = ivar_getOffset(ivars[i]);
+            if (!name || offset < 0) continue;
+            NSString *nameStr = @(name);
+            BOOL interesting =
+                [nameStr containsString:@"root"] ||
+                [nameStr containsString:@"host"] ||
+                [nameStr containsString:@"graph"] ||
+                [nameStr containsString:@"view"] ||
+                [nameStr containsString:@"state"] ||
+                (type && strstr(type, "NowPlayingView"));
+            void *field = (char *)(__bridge void *)obj + offset;
+            if (type && type[0] == '@') {
+                id value = object_getIvar(obj, ivars[i]);
+                if (interesting) {
+                    [self diagLog:@"FG fav probe-ivar obj=%@ class=%@ ivar=%@ type=%s valueClass=%@ gen=%ld",
+                        label, CodaShortClassName(cls), nameStr,
+                        type ?: "-", value ? CodaShortClassName([value class]) : @"nil",
+                        (long)generation];
+                }
+                if (value) {
+                    NSInteger tag = -1;
+                    void *loc = [self favValidateCandidate:(__bridge void *)value
+                        source:[NSString stringWithFormat:@"%@.%@", label, nameStr]
+                        generation:generation tag:&tag];
+                    if (loc) [candidates addObject:@{
+                        @"loc": [NSValue valueWithPointer:loc],
+                        @"ptr": [NSValue valueWithPointer:(__bridge void *)value],
+                        @"tag": @(tag),
+                        @"source": [NSString stringWithFormat:@"%@.%@", label, nameStr]}];
+                }
+            } else if (interesting || (type && strstr(type, "NowPlayingView"))) {
+                [self diagLog:@"FG fav probe-ivar obj=%@ class=%@ ivar=%@ type=%s offset=%ld gen=%ld",
+                    label, CodaShortClassName(cls), nameStr,
+                    type ?: "-", (long)offset, (long)generation];
+                NSInteger tag = -1;
+                void *loc = [self favValidateCandidate:field
+                    source:[NSString stringWithFormat:@"%@.%@-inline", label, nameStr]
+                    generation:generation tag:&tag];
+                if (loc) [candidates addObject:@{
+                    @"loc": [NSValue valueWithPointer:loc],
+                    @"ptr": [NSValue valueWithPointer:field],
+                    @"tag": @(tag),
+                    @"source": [NSString stringWithFormat:@"%@.%@-inline", label, nameStr]}];
+            }
+        }
+        free(ivars);
+    }
+}
+
+- (void)favProbeAttempt:(NSInteger)attempt
              generation:(NSInteger)generation
                 tapTime:(CFAbsoluteTime)tapTime {
     if (generation != self.favTapGeneration) return;
-    CodaFavAttemptInfo *info = self.favVerifyInfo;
-    self.favVerifyInfo = NULL;
-    NSInteger tag = -1;
-    NSString *tagFail = nil;
-    if (info && info->verifyWrapper)
-        tag = CodaReadPlaylistTag(info->verifyWrapper, &tagFail);
+    NSTimeInterval delays[] = {0.15, 0.35, 0.6, 0.9};
+    if (attempt > 1 || YES) {
+        // first attempt also delayed: player presentation settle
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delays[MIN(attempt, 4) - 1] * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        [weakSelf favProbeRun:attempt generation:generation tapTime:tapTime];
+    });
+}
+
+- (void)favProbeRun:(NSInteger)attempt
+         generation:(NSInteger)generation
+            tapTime:(CFAbsoluteTime)tapTime {
+    if (generation != self.favTapGeneration) return;
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    if (!CodaResolveFavRoute()) {
+        [self diagLog:@"FG fav attempt=%ld result=fail reason=%@ elapsed=%.2f gen=%ld",
+            (long)attempt, gFavRouteFail ?: @"route-unavailable",
+            CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
+        [self diagLog:@"FG fav fallback manual-star reason=%@ gen=%ld",
+            gFavRouteFail ?: @"route-unavailable", (long)generation];
+        return;
+    }
+    if (attempt == 1) {
+        [self diagLog:@"FG fav probe resolved=1 toggle=0x%llx stateGetter=%d getterName=%s playerOff=%ld playlistOff=%ld npSize=%ld fields=%ld gen=%ld",
+            (unsigned long long)gFavToggleAddr,
+            (int)(gFavStateGetterAddr != 0), gFavStateGetterName,
+            (long)gFavPlayerOffset, (long)gFavPlaylistOffset,
+            (long)gFavNowPlayingSize, (long)gFavFields, (long)generation];
+    }
     UIViewController *top = [self favTopPresentedController];
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
-    BOOL sheetPresented = top != nil && top != window.rootViewController;
-    NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
-    // panel=1 only from the fresh State tag read, never from the
-    // call itself or stale state.
-    [self diagLog:@"FG fav verify attempt=%ld panel=%d tag=%ld tagFail=%@ sheetPresented=%d top=%@ elapsed=%.2f gen=%ld",
-        (long)attempt, (int)(tag == 0), (long)tag, tagFail ?: @"-",
-        (int)sheetPresented,
-        top ? CodaShortClassName([top class]) : @"-",
-        elapsed, (long)generation];
-    if (info) {
-        CodaFavReleaseVerify(info);
-        free(info);
+    BOOL playerOpen = top != nil && top != window.rootViewController;
+    [self diagLog:@"FG fav attempt=%ld top=%@ playerOpen=%d elapsed=%.2f gen=%ld",
+        (long)attempt, top ? CodaShortClassName([top class]) : @"-",
+        (int)playerOpen, CFAbsoluteTimeGetCurrent() - tapTime,
+        (long)generation];
+    if (!playerOpen) {
+        if (attempt < 4) {
+            [self favProbeAttempt:attempt + 1 generation:generation tapTime:tapTime];
+        } else {
+            [self diagLog:@"FG fav fallback manual-star reason=player-not-open gen=%ld",
+                (long)generation];
+        }
+        return;
     }
-    if (tag == 0) return;
-    [self favScheduleNextAttempt:attempt generation:generation
-                         tapTime:tapTime reason:@"verify-tag-not-some"];
+    if (attempt == 1) [self favProbeHierarchy:top.view generation:generation];
+    NSMutableArray *candidates = [NSMutableArray array];
+    NSMutableArray *objects = [NSMutableArray array];
+    [objects addObject:top];
+    [objects addObjectsFromArray:top.childViewControllers ?: @[]];
+    if (top.view) [objects addObject:top.view];
+    for (UIView *sub in top.view.subviews ?: @[]) [objects addObject:sub];
+    NSInteger idx = 0;
+    for (id obj in objects) {
+        [self favProbeObject:obj
+                       label:[NSString stringWithFormat:@"obj%ld-%@",
+                              (long)idx, CodaShortClassName([obj class])]
+                  generation:generation candidates:candidates];
+        idx++;
+    }
+    // KVC rootView on hosting controllers.
+    for (id obj in objects) {
+        if ([obj respondsToSelector:@selector(rootView)]) {
+            id rv = nil;
+            @try { rv = [obj valueForKey:@"rootView"]; } @catch (__unused NSException *e) {}
+            [self diagLog:@"FG fav probe-kvc obj=%@ rootViewClass=%@ gen=%ld",
+                CodaShortClassName([obj class]),
+                rv ? CodaShortClassName([rv class]) : @"nil", (long)generation];
+        }
+    }
+    // Distinct State locations.
+    NSMutableSet *locs = [NSMutableSet set];
+    for (NSDictionary *c in candidates) [locs addObject:c[@"loc"]];
+    double ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+    [self diagLog:@"FG fav attempt=%ld candidates=%lu distinct=%lu probeMs=%.1f gen=%ld",
+        (long)attempt, (unsigned long)candidates.count,
+        (unsigned long)locs.count, ms, (long)generation];
+    if (locs.count == 1) {
+        NSDictionary *c = candidates.firstObject;
+        NSInteger tag = [c[@"tag"] integerValue];
+        if (tag == 0) {
+            [self diagLog:@"FG fav result=already-open source=%@ gen=%ld",
+                c[@"source"], (long)generation];
+            return;
+        }
+        void *ptr = [c[@"ptr"] pointerValue];
+        void *selfCopy = malloc(gFavNowPlayingSize);
+        memcpy(selfCopy, ptr, gFavNowPlayingSize);
+        void *loc = [c[@"loc"] pointerValue];
+        gSwiftRetainFn(loc);
+        CodaSwiftToggleCall(gFavToggleAddr, selfCopy);
+        NSInteger wrapperSize = gFavNowPlayingSize - gFavPlaylistOffset;
+        void *wrapperCopy = malloc(wrapperSize);
+        memcpy(wrapperCopy, (char *)ptr + gFavPlaylistOffset, wrapperSize);
+        NSString *fail = nil;
+        NSInteger after = CodaReadPlaylistTag(wrapperCopy, &fail);
+        free(wrapperCopy);
+        gSwiftReleaseFn(loc);
+        free(selfCopy);
+        [self diagLog:@"FG fav result=called source=%@ tagBefore=%ld tagAfter=%ld fail=%@ gen=%ld",
+            c[@"source"], (long)tag, (long)after, fail ?: @"-",
+            (long)generation];
+        [self diagLog:@"FG fav verify panel=%d tag=%ld gen=%ld",
+            (int)(after == 0), (long)after, (long)generation];
+        return;
+    }
+    if (attempt < 4) {
+        [self favProbeAttempt:attempt + 1 generation:generation tapTime:tapTime];
+        return;
+    }
+    [self diagLog:@"FG fav fallback manual-star reason=%@ gen=%ld",
+        locs.count == 0 ? @"no-candidate" : @"ambiguous", (long)generation];
 }
 
 - (void)setMinimalSizeMode:(NSInteger)mode {
@@ -9168,132 +8917,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     CodaCustomBgPresentedOpaque = !player;
     CodaCustomBgPresentedOpaqueSince = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ style=%ld action=swizzle-%@",
+    [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=swizzle-%@",
         CodaShortClassName([vc class]),
         player ? @"player" : @"panel",
-        (long)vc.modalPresentationStyle,
         player ? @"clear" : @"real"];
-}
-
-
-/// v3.0 test26 (owner 2026-12-31: custom background must stay
-/// displayed always, modal floats above it, no drop while the
-/// modal is up and re-show after close): presentedOpaque makes
-/// the bottom page base opaque under a sheet, so the image at
-/// window index 0 is covered until heal+rerender after dismiss.
-/// Fix is layering only: while a non-player panel is presented,
-/// raise the bg image view in the WINDOW hierarchy to just
-/// below the presented container (above the page base, below
-/// the modal; dimming still dims it, modal content untouched,
-/// no backing view inside the presented hierarchy, image view
-/// interaction already off). Settings card stays opaque (its
-/// own grouped base / panel root base); only the area around
-/// the card keeps the bg. Player page excluded (behaviour
-/// unchanged), popover excluded (small card, page content
-/// around it must stay), landscape untouched (portrait gate),
-/// heal timing unchanged. Restored to the back when the
-/// dismissal transition completes.
-- (void)customBgRaiseImageBelowPresented:(UIViewController *)vc
-                                    phase:(NSString *)phase {
-    if (!vc || !self.customBgEnabled || ![self customBgHasImage]) return;
-    if (![self isPortraitInterface]) return;
-    UIImageView *img = self.customBgImageView;
-    UIWindow *window = img.window ?: [self hostWindow] ?: [self keyWindow];
-    if (!img || !window || img.superview != window) {
-        if (self.diagLogEnabled)
-            [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=raise-skip why=img-not-in-window imgSuper=%@ opaque=%d",
-                phase ?: @"-", CodaShortClassName([vc class]),
-                img.superview ? NSStringFromClass([img.superview class]) : @"nil",
-                (int)CodaCustomBgPresentedOpaque];
-        return;
-    }
-    if (vc.modalPresentationStyle == UIModalPresentationPopover) {
-        if (self.diagLogEnabled)
-            [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=raise-skip why=popover style=%ld opaque=%d",
-                phase ?: @"-", CodaShortClassName([vc class]),
-                (long)vc.modalPresentationStyle,
-                (int)CodaCustomBgPresentedOpaque];
-        return;
-    }
-    BOOL player = NO;
-    if (CodaResolvePlayerAddresses()) {
-        uintptr_t npAddr = CodaResolveShowNowPlayingAddress();
-        id svc = CodaPlayerServiceInstance();
-        if (npAddr && svc && CodaIsValidPlayerService(svc))
-            player = CodaPlayerShowNowPlaying(npAddr, svc);
-    }
-    if (player) {
-        if (self.diagLogEnabled && ![phase isEqualToString:@"apply"])
-            [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=raise-skip why=player opaque=%d",
-                phase ?: @"-", CodaShortClassName([vc class]),
-                (int)CodaCustomBgPresentedOpaque];
-        return;
-    }
-    if (!vc.isViewLoaded) return;
-    UIView *container = vc.view;
-    while (container.superview && container.superview != window)
-        container = container.superview;
-    NSInteger imgIdxBefore = CodaWindowChildIndex(window, img);
-    NSInteger rootIdx = CodaWindowChildIndex(
-        window, window.rootViewController.view);
-    if (container.superview != window) {
-        if (self.diagLogEnabled)
-            [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=raise-skip why=no-container imgIdx=%ld rootIdx=%ld opaque=%d",
-                phase ?: @"-", CodaShortClassName([vc class]),
-                (long)imgIdxBefore, (long)rootIdx,
-                (int)CodaCustomBgPresentedOpaque];
-        return;
-    }
-    NSInteger presentedIdx = CodaWindowChildIndex(window, container);
-    BOOL changed = imgIdxBefore + 1 != presentedIdx;
-    if (changed) [window insertSubview:img belowSubview:container];
-    self.customBgRaisedForPresented = YES;
-    NSInteger imgIdx = CodaWindowChildIndex(window, img);
-    presentedIdx = CodaWindowChildIndex(window, container);
-    rootIdx = CodaWindowChildIndex(
-        window, window.rootViewController.view);
-    CGFloat presentedRootAlpha = -1;
-    UIColor *presentedBg = vc.view.backgroundColor;
-    if (presentedBg)
-        [presentedBg getRed:NULL green:NULL blue:NULL
-                      alpha:&presentedRootAlpha];
-    // Bg lines always output while diagnostic is ON; the apply
-    // re-assert only logs when z-order actually changed (no spam).
-    if (self.diagLogEnabled &&
-        (![phase isEqualToString:@"apply"] || changed)) {
-        [self diagLog:@"FG custom-bg layer phase=%@ class=%@ action=%@ imgIdx=%ld->%ld rootIdx=%ld presentedIdx=%ld imgHidden=%d imgAlpha=%.2f presentedRootAlpha=%.2f opaque=%d style=%ld",
-            phase ?: @"-", CodaShortClassName([vc class]),
-            changed ? @"raise" : @"raise-keep",
-            (long)imgIdxBefore, (long)imgIdx,
-            (long)rootIdx, (long)presentedIdx,
-            (int)img.hidden, img.alpha, presentedRootAlpha,
-            (int)CodaCustomBgPresentedOpaque,
-            (long)vc.modalPresentationStyle];
-    }
-}
-
-- (void)customBgRestoreImageZOrderWithReason:(NSString *)reason {
-    if (!self.customBgRaisedForPresented) return;
-    self.customBgRaisedForPresented = NO;
-    UIImageView *img = self.customBgImageView;
-    UIWindow *window = img.window ?: [self hostWindow] ?: [self keyWindow];
-    NSInteger imgIdxBefore = CodaWindowChildIndex(window, img);
-    if (img && window && img.superview == window)
-        [window sendSubviewToBack:img];
-    NSInteger imgIdx = CodaWindowChildIndex(window, img);
-    NSInteger rootIdx = CodaWindowChildIndex(
-        window, window.rootViewController.view);
-    UIViewController *presented =
-        window.rootViewController.presentedViewController;
-    if (self.diagLogEnabled) {
-        [self diagLog:@"FG custom-bg layer action=restore reason=%@ imgIdx=%ld->%ld rootIdx=%ld presented=%@ imgHidden=%d imgAlpha=%.2f opaque=%d",
-            reason ?: @"-",
-            (long)imgIdxBefore, (long)imgIdx,
-            (long)rootIdx,
-            presented ? CodaShortClassName([presented class]) : @"nil",
-            (int)(img ? img.hidden : NO), img ? img.alpha : -1,
-            (int)CodaCustomBgPresentedOpaque];
-    }
 }
 
 /// v2.6 panel test (2026-12-26, user video + the other
@@ -9331,17 +8958,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     NSString *topCls = NSStringFromClass([top class]);
     if ([topCls hasPrefix:@"CodaPluginSettings"] ||
-        [topCls hasPrefix:@"CodaCustomBg"]) {
-        // Settings card stays opaque (grouped base); test26
-        // layering only keeps the bg visible around the card.
-        [self customBgRaiseImageBelowPresented:vc phase:phase];
-        if (self.diagLogEnabled)
-            [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ presentedOpaque=%d action=settings-opaque",
-                phase ?: @"-", CodaShortClassName([vc class]),
-                CodaShortClassName([top class]),
-                (int)CodaCustomBgPresentedOpaque];
-        return;
-    }
+        [topCls hasPrefix:@"CodaCustomBg"]) return;
     if (!vc.isViewLoaded) return;
     static UIColor *opaqueBase = nil;
     static dispatch_once_t onceToken;
@@ -9368,7 +8985,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             setTop = YES;
         }
     }
-    [self customBgRaiseImageBelowPresented:vc phase:phase];
     if (self.diagLogEnabled) {
         // Owner rule 2026-12-31: custom-bg lines always
         // output while diagnostic is ON (test21 dedup and
@@ -9376,19 +8992,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // diagnostic OFF = no line, as usual.
         NSString *action = setRoot && setTop ? @"set-root+top" :
             setRoot ? @"set-root" : setTop ? @"set-top" : @"none";
-        UIWindow *layerWindow = self.customBgImageView.window
-            ?: [self hostWindow] ?: [self keyWindow];
-        NSUInteger imgIdx = (layerWindow &&
-            self.customBgImageView.superview == layerWindow)
-            ? [layerWindow.subviews indexOfObject:self.customBgImageView]
-            : NSNotFound;
-        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@ imgIdx=%lu raised=%d style=%ld",
+        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@",
             phase ?: @"-", CodaShortClassName([vc class]),
             CodaShortClassName([top class]), rootAlpha, topAlpha,
-            (int)CodaCustomBgPresentedOpaque, action,
-            (unsigned long)imgIdx,
-            (int)self.customBgRaisedForPresented,
-            (long)vc.modalPresentationStyle];
+            (int)CodaCustomBgPresentedOpaque, action];
     }
 }
 
@@ -9415,7 +9022,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// the image, and put the window colour back. Idempotent and
 /// quiet when nothing is applied (landscape calls it often).
 - (void)restoreCustomBackgroundWithReason:(NSString *)reason {
-    self.customBgRaisedForPresented = NO;
     CodaCustomBgClearSystemBase = NO;
     CodaCustomBgPresentedOpaque = NO;
     CodaCustomBgTextColorActive = NO;
@@ -9740,10 +9346,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!CodaCustomBgClearSystemBase) [bad addObject:@"clear-flag-off"];
     if (CodaCustomBgPresentedOpaque && !presented)
         [bad addObject:@"opaque-stuck"];
-    // test26: while raised below the presented container, an
-    // opaque page base under the image cannot cover the bg.
-    if (![coverKind isEqualToString:@"-"] &&
-        !self.customBgRaisedForPresented)
+    if (![coverKind isEqualToString:@"-"])
         [bad addObject:[NSString stringWithFormat:@"cover-%@", coverKind]];
     NSString *verdict = bad.count
         ? [NSString stringWithFormat:@"ANOMALY(%@)",
@@ -9758,12 +9361,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // apply on the returned page (owner log 2026-12-31:
     // checks ok, image in window, page visually no bg).
     if (bad.count > 0) self.customBgPendingTabRerender = YES;
-    NSInteger checkImgIdx = CodaWindowChildIndex(window, img);
-    NSInteger checkRootIdx = CodaWindowChildIndex(
-        window, window.rootViewController.view);
-    NSInteger checkPresentedIdx = (presented && presented.isViewLoaded)
-        ? CodaWindowChildIndex(window, presented.view) : -1;
-    [self diagLog:@"FG custom-bg check reason=%@ verdict=%@ tab=%ld page=%@ presented=%@ imgInWin=%d hidden=%d hasImg=%d alpha=%.2f want=%.2f frame=%.0f,%.0f %.0fx%.0f opaque=%d clearFlag=%d sysBgAlpha=%.2f cover=%@ coverKind=%@ coverFrame=%.0f,%.0f %.0fx%.0f coverBgAlpha=%.2f coverLayerAlpha=%.2f imgIdx=%ld rootIdx=%ld presentedIdx=%ld raised=%d",
+    [self diagLog:@"FG custom-bg check reason=%@ verdict=%@ tab=%ld page=%@ presented=%@ imgInWin=%d hidden=%d hasImg=%d alpha=%.2f want=%.2f frame=%.0f,%.0f %.0fx%.0f opaque=%d clearFlag=%d sysBgAlpha=%.2f cover=%@ coverKind=%@ coverFrame=%.0f,%.0f %.0fx%.0f coverBgAlpha=%.2f coverLayerAlpha=%.2f",
         reason ?: @"-", verdict, (long)tab,
         CodaShortClassName([top class]),
         presented ? CodaShortClassName([presented class]) : @"nil",
@@ -9777,10 +9375,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         coverDesc, coverKind,
         coverFrame.origin.x, coverFrame.origin.y,
         coverFrame.size.width, coverFrame.size.height,
-        coverBgAlpha, coverLayerAlpha,
-        (long)checkImgIdx, (long)checkRootIdx,
-        (long)checkPresentedIdx,
-        (int)self.customBgRaisedForPresented];
+        coverBgAlpha, coverLayerAlpha];
 }
 
 /// Delayed recheck ~0.5s after a panel dismiss return, when
@@ -9964,16 +9559,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self layoutCustomBgImageViewInWindow:window image:image];
     if (self.customBgImageView.superview != window) {
         [window insertSubview:self.customBgImageView atIndex:0];
-    } else if (window.rootViewController.presentedViewController &&
-               self.customBgRaisedForPresented) {
-        // test26 layering: keep the image raised below the
-        // presented container while a panel is up (the
-        // MakePresentedPanelOpaque loop below re-asserts the
-        // exact slot); sending it to the back here would drop
-        // the bg under the opaque bottom page again.
-    } else if (self.customBgRaisedForPresented) {
-        [self customBgRestoreImageZOrderWithReason:
-            [@"apply-" stringByAppendingString:reason ?: @"-"]];
     } else {
         [window sendSubviewToBack:self.customBgImageView];
     }
@@ -10166,10 +9751,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         ? self.tabBarController.selectedIndex : -1;
     UIViewController *top = window.rootViewController;
     while (top.presentedViewController) top = top.presentedViewController;
-    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld opaque=%d raised=%d ready=1 rerender=%d%@ style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
+    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld opaque=%d ready=1 rerender=%d%@ style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
         reason ?: @"-", CodaShortClassName([top class]), (long)tab,
-        (int)CodaCustomBgPresentedOpaque,
-        (int)self.customBgRaisedForPresented, (int)rerender,
+        (int)CodaCustomBgPresentedOpaque, (int)rerender,
         postHealTabRerender && rerender ? @" rerenderWhy=post-heal-tab" : @"",
         trait.userInterfaceStyle == UIUserInterfaceStyleDark ? @"dark" : @"light",
         (long)cleared, (long)visited, (long)suspect,
@@ -22187,14 +21771,6 @@ static BOOL CodaLensIsIntType(char t) {
     if (self.presentingViewController == nil) {
         [[CodaTweakManager sharedManager]
             customBgHealStuckPresentedOpaqueWithReason:@"page-appear"];
-        // test26 layering safety: dismissal done and no panel
-        // chain left, image back under the page (coordinator
-        // completion normally beat this; idempotent).
-        UIWindow *bgWindow = self.view.window;
-        if (bgWindow &&
-            !bgWindow.rootViewController.presentedViewController)
-            [[CodaTweakManager sharedManager]
-                customBgRestoreImageZOrderWithReason:@"page-did-appear"];
     }
     // v2.6 panel test: re-assert the opaque presented base in
     // case the panel re-set it after our will-appear ran.
@@ -22240,25 +21816,6 @@ static BOOL CodaLensIsIntType(char t) {
     // back as the sheet dismisses. Flag flip only, no scan.
     [[CodaTweakManager sharedManager]
         customBgPresentedWillAppear:self.presentingViewController != nil];
-    // v3.0 test26 layering: bg image stays raised below the
-    // presented container through the dismissal animation (no
-    // drop/re-show), restored to the back only when the
-    // transition completes uncancelled. Heal timing unchanged.
-    if (self.presentingViewController == nil &&
-        self.transitionCoordinator != nil &&
-        [CodaTweakManager sharedManager].customBgRaisedForPresented) {
-        CodaTweakManager *manager = [CodaTweakManager sharedManager];
-        [self.transitionCoordinator
-            animateAlongsideTransition:nil
-            completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-                if (!context.isCancelled)
-                    [manager customBgRestoreImageZOrderWithReason:
-                        @"panel-dismiss-complete"];
-                else
-                    [manager diagLog:@"FG custom-bg layer action=restore-skip why=dismiss-cancelled raised=%d",
-                        (int)manager.customBgRaisedForPresented];
-            }];
-    }
     // v2.6 panel test: another plugin's presented panel must
     // not inherit the clear system base (see manager method).
     if (self.presentingViewController != nil) {
