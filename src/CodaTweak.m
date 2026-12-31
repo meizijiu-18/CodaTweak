@@ -4920,6 +4920,16 @@ static AVAudioUnitEQ *CodaEQEnsureUnit(AVAudioEngine *engine) {
         engine, eq.bypass];
     return eq;
 }
+static BOOL CodaEQFormatUnsupported;
+static void CodaEQSetFormatUnsupported(BOOL unsupported, NSString *reason, AVAudioFormat *format) {
+    BOOL changed = CodaEQFormatUnsupported != unsupported;
+    CodaEQFormatUnsupported = unsupported;
+    [[CodaTweakManager sharedManager] diagLog:@"FG EQ format-status verdict=%@ unsupported=%d reason=%@ format=%@",
+        unsupported ? @"unsupported" : @"supported", unsupported, reason ?: @"-", CodaEQFormatDesc(format)];
+    if (changed) dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"CodaEQFormatStatusChanged" object:nil];
+    });
+}
 // Chain after hand-over EQ: preamp -> userEQ10 -> reverb ->
 // mainMixer. No compressor layer (owner direction test11:
 // deleted entirely, so the default preset equals EQ-off).
@@ -4949,12 +4959,32 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
         CodaEQFormatDesc(sourceFormat),
         CodaEQFormatDesc([engine.mainMixerNode outputFormatForBus:0]),
         CodaEQEnabled()];
-    AVAudioNode *prev = source;
-    for (AVAudioNode *node in nodes) {
-        CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node, linkFormat);
-        prev = node;
+    // test39: master/high-rate formats crash in UpdateGraphAfterReconfig
+    // when forced through EQ/reverb. Unsupported: official connect only.
+    if (!linkFormat || linkFormat.sampleRate > 48000 || linkFormat.channelCount != 2) {
+        CodaEQSetFormatUnsupported(YES, !linkFormat ? @"no-stereo-link" : @"sample-rate", linkFormat ?: sourceFormat);
+        CodaEQOrigConnect(engine, @selector(connect:to:format:), source, dest, format);
+        return;
     }
-    CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, linkFormat);
+    @try {
+        AVAudioNode *prev = source;
+        for (AVAudioNode *node in nodes) {
+            CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node, linkFormat);
+            prev = node;
+        }
+        CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, linkFormat);
+        CodaEQSetFormatUnsupported(NO, @"connected", linkFormat);
+    } @catch (NSException *e) {
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ connect-exception %@ %@ format=%@",
+            e.name, e.reason, CodaEQFormatDesc(linkFormat)];
+        for (AVAudioNode *node in nodes) {
+            [engine disconnectNodeInput:node];
+            [engine disconnectNodeOutput:node];
+        }
+        [engine disconnectNodeOutput:source];
+        CodaEQSetFormatUnsupported(YES, e.name ?: @"exception", linkFormat);
+        CodaEQOrigConnect(engine, @selector(connect:to:format:), source, dest, format);
+    }
 }
 static void CodaEQConnectHook(AVAudioEngine *engine, SEL _cmd,
                               AVAudioNode *node1, AVAudioNode *node2, AVAudioFormat *format) {
@@ -5319,6 +5349,8 @@ static void CodaInstallEqualizerHooks(void) {
         [bandRows addArrangedSubview:rowView];
     }
     [stack addArrangedSubview:bandCard];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshUI)
+        name:@"CodaEQFormatStatusChanged" object:nil];
     CodaEQSeedFirstTimeDefaults();
     [self refreshUI];
 }
@@ -5328,7 +5360,9 @@ static void CodaInstallEqualizerHooks(void) {
 - (void)refreshUI {
     BOOL on = CodaEQEnabled();
     self.enableSwitch.on = on;
-    self.enableSubtitle.text = on ? @"正在对播放音频实时处理" : @"关闭后保持原始音频";
+    BOOL unsupported = on && CodaEQFormatUnsupported;
+    self.enableSubtitle.text = unsupported ? @"当前歌曲格式不支持，均衡器未生效" : (on ? @"正在对播放音频实时处理" : @"关闭后保持原始音频");
+    self.enableSubtitle.textColor = unsupported ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
     float preamp = CodaEQPreamp();
     self.preampSlider.value = preamp;
     self.preampValue.text = [NSString stringWithFormat:@"%+.1f dB", preamp == 0 ? 0 : preamp];
@@ -5432,7 +5466,9 @@ static void CodaInstallEqualizerHooks(void) {
     [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kEQEnabledDefaultsKey];
     [[CodaTweakManager sharedManager] diagLog:@"FG EQ bypass %@ units=%lu",
         sender.isOn ? @"off" : @"on", (unsigned long)CodaEQLiveUnits().count];
-    self.enableSubtitle.text = sender.isOn ? @"正在对播放音频实时处理" : @"关闭后保持原始音频";
+    BOOL unsupported = sender.isOn && CodaEQFormatUnsupported;
+    self.enableSubtitle.text = unsupported ? @"当前歌曲格式不支持，均衡器未生效" : (sender.isOn ? @"正在对播放音频实时处理" : @"关闭后保持原始音频");
+    self.enableSubtitle.textColor = unsupported ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
     CodaEQApplyAll(@"switch");
 }
 - (void)preampChanged:(UISlider *)sender {
@@ -5583,7 +5619,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版38";
+    self.title = @"CodaTweak v3.0 测试版39";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
