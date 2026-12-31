@@ -5582,7 +5582,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版36";
+    self.title = @"CodaTweak v3.0 测试版37";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -9186,6 +9186,35 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [vc isKindOfClass:[UIActivityViewController class]] ||
         [vc isKindOfClass:[PHPickerViewController class]] ||
         [vc isKindOfClass:[UIImagePickerController class]]) return;
+    // test37: quality popover turned black after injection.
+    // Popover/context-menu material is translucent by design;
+    // forcing root opaque black/white covers the material.
+    // Exclude popover-style presentations and any presented
+    // subtree containing visual-effect material at root level.
+    BOOL popoverStyle = vc.modalPresentationStyle == UIModalPresentationPopover ||
+        [NSStringFromClass([vc.presentationController class]) containsString:@"Popover"] ||
+        [NSStringFromClass([vc class]) containsString:@"Popover"] ||
+        [NSStringFromClass([vc class]) containsString:@"ContextMenu"];
+    BOOL rootMaterial = NO;
+    if (vc.isViewLoaded) {
+        for (UIView *sub in vc.view.subviews) {
+            NSString *sc = NSStringFromClass([sub class]);
+            if ([sub isKindOfClass:[UIVisualEffectView class]] ||
+                [sc containsString:@"Material"] || [sc containsString:@"Glass"]) {
+                rootMaterial = YES; break;
+            }
+        }
+    }
+    if (popoverStyle || rootMaterial) {
+        CGFloat a = -1;
+        if (vc.isViewLoaded && vc.view.backgroundColor)
+            [vc.view.backgroundColor getRed:NULL green:NULL blue:NULL alpha:&a];
+        [self diagLog:@"FG custom-bg popover-skip phase=%@ class=%@ style=%ld popover=%d material=%d rootAlpha=%.2f action=none",
+            phase ?: @"-", CodaShortClassName([vc class]),
+            (long)vc.modalPresentationStyle, (int)popoverStyle,
+            (int)rootMaterial, a];
+        return;
+    }
     UIViewController *top = vc;
     if ([vc isKindOfClass:[UINavigationController class]]) {
         top = [(UINavigationController *)vc topViewController] ?: vc;
@@ -9531,7 +9560,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [cls hasPrefix:@"CodaPassthrough"] ||
             [cls hasPrefix:@"CodaMarquee"] ||
             [cls hasPrefix:@"CodaBarHost"] ||
-            [cls containsString:@"Alert"]) {
+            [cls containsString:@"Alert"] ||
+            [view isKindOfClass:[UIVisualEffectView class]] ||
+            [cls containsString:@"Popover"] ||
+            [cls containsString:@"ContextMenu"] ||
+            [cls containsString:@"Material"] ||
+            [cls containsString:@"Glass"]) {
             continue;
         }
         CGRect frameInWin = [view convertRect:view.bounds
