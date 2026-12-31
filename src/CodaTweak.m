@@ -8965,21 +8965,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (npAddr && svc && CodaIsValidPlayerService(svc))
             player = CodaPlayerShowNowPlaying(npAddr, svc);
     }
-    // test29 (owner video 2026-12-31): setting presentedOpaque
-    // made +systemBackgroundColor real again, so the page
-    // BEHIND a context menu / sheet repainted opaque grey and
-    // the custom bg dropped until dismiss+heal rerender.
-    // Owner: bg always displayed, modal above it. Panel
-    // opacity does not need the swizzle flip:
-    // customBgMakePresentedPanelOpaque already gives the
-    // presented root/top an explicit opaque base at
-    // will/did-appear, settings keep explicit grouped base.
-    // Keep clear during presented; image stays window idx0,
-    // page content above it, modal above content. No raise.
-    CodaCustomBgPresentedOpaque = NO;
-    [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=keep-clear presentedOpaque=0",
+    CodaCustomBgPresentedOpaque = !player;
+    CodaCustomBgPresentedOpaqueSince = CFAbsoluteTimeGetCurrent();
+    [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=swizzle-%@",
         CodaShortClassName([vc class]),
-        player ? @"player" : @"panel"];
+        player ? @"player" : @"panel",
+        player ? @"clear" : @"real"];
 }
 
 /// v2.6 panel test (2026-12-26, user video + the other
@@ -9406,10 +9397,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!CodaCustomBgClearSystemBase) [bad addObject:@"clear-flag-off"];
     if (CodaCustomBgPresentedOpaque && !presented)
         [bad addObject:@"opaque-stuck"];
-    if (presented && CodaCustomBgPresentedOpaque)
-        [bad addObject:@"opaque-during-presented"];
-    if (presented && sysAlpha > 0.98)
-        [bad addObject:@"sysbg-opaque-during-presented"];
+    // presented+opaque is the in-app modal state owner
+    // confirmed good; sysBgAlpha/opaque in the line record
+    // it, verdict only flags cover/img defects.
     if (![coverKind isEqualToString:@"-"])
         [bad addObject:[NSString stringWithFormat:@"cover-%@", coverKind]];
     NSString *verdict = bad.count
@@ -9780,8 +9770,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL postHealTabRerender = self.customBgPendingTabRerender &&
         ([reason isEqualToString:@"tab-switch"] ||
          [reason isEqualToString:@"page-appear"]);
-    if (presentedRoots.count == 0 &&
-        (postHealTabRerender ||
+    // test29 owner cell: modal open -> background -> return:
+    // bg drops behind modal, reappears on dismiss. Foreground
+    // apply ran but rerender was gated presentedRoots==0, so
+    // page base baked opaque while flag set. Minimal fix,
+    // this cell only: foreground+presented rerenders with
+    // flag temporarily clear, flag restored after; in-app
+    // modal behaviour (owner-confirmed good) unchanged.
+    BOOL fgPresented = presentedRoots.count > 0 &&
+        [reason isEqualToString:@"foreground"];
+    if ((presentedRoots.count == 0 || fgPresented) &&
+        (fgPresented || postHealTabRerender ||
          self.customBgPendingRerender ||
          [reason isEqualToString:@"panel"] ||
          [reason isEqualToString:@"panel-dismiss"] ||
@@ -9791,6 +9790,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
          [reason isEqualToString:@"switch-on"] ||
          [reason isEqualToString:@"switch-on-settled"])) {
         rerender = YES;
+        BOOL savedOpaque = CodaCustomBgPresentedOpaque;
+        CGFloat sysBefore = -1, sysAfter = -1;
+        if (fgPresented) {
+            UIColor *b = [[UIColor systemBackgroundColor]
+                resolvedColorWithTraitCollection:trait];
+            if (b) [b getRed:NULL green:NULL blue:NULL alpha:&sysBefore];
+            CodaCustomBgPresentedOpaque = NO;
+        }
         self.customBgPendingRerender = NO;
         if (postHealTabRerender)
             self.customBgPendingTabRerender = NO;
@@ -9809,6 +9816,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [window layoutIfNeeded];
             rootView.overrideUserInterfaceStyle = saved;
             [window layoutIfNeeded];
+        }
+        if (fgPresented) {
+            UIColor *a = [[UIColor systemBackgroundColor]
+                resolvedColorWithTraitCollection:trait];
+            if (a) [a getRed:NULL green:NULL blue:NULL alpha:&sysAfter];
+            CodaCustomBgPresentedOpaque = savedOpaque;
+            UIViewController *pvc2 =
+                window.rootViewController.presentedViewController;
+            [self diagLog:@"FG custom-bg fg-presented presented=%@ opaqueBefore=%d opaqueAfter=%d sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f rerender=1",
+                pvc2 ? CodaShortClassName([pvc2 class]) : @"nil",
+                (int)savedOpaque, (int)CodaCustomBgPresentedOpaque,
+                sysBefore, sysAfter];
+            if (self.diagLogEnabled)
+                [self customBgDisplayCheckWithReason:@"fg-presented"];
         }
     }
     NSInteger tab = self.tabBarController
