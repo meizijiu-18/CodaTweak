@@ -1939,25 +1939,23 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
 /// disassembly of the beta2 CodaIOS binary shows why and what
 /// the official assignment actually calls: @Published assignment
 /// is Combine's Published._enclosingInstance subscript setter
-/// (luisZ), not a presenter setter. Official call site
-/// (shared.track = track, 0x100da1c5c in beta2): build the
-/// Track? value, swift_getKeyPath(patternA) -> wrapped keypath,
-/// swift_getKeyPath(patternB) -> storage keypath,
-/// swift_retain(presenter), then
-/// luisZ(&value, presenter, wrappedKP, storageKP); the setter
-/// consumes the +1 value and the presenter retain, and sends
-/// objectWillChange itself. The presenter track getter
-/// (0x100da7328) is the mirror: same two keypath patterns, then
-/// luigZ with sret. So the keypath patterns are recovered at
-/// runtime by parsing the adrp/add pairs in the track getter's
-/// first instructions — no hard-coded address, and a host build
-/// whose getter shape differs fails logged, not crashed (the
+/// (luisZ), not a presenter setter, and the track keypath
+/// setter thunk vpACTk (beta2 0x100da73f4) wraps that whole
+/// sequence: copy the Track? value, swift_getKeyPath x2,
+/// swift_retain(presenter), luisZ(&value, presenter, wrappedKP,
+/// storageKP) — objectWillChange sent inside Combine. So the
+/// plugin calls vpACTk by symbol name with (&value, &presenter);
+/// no hard-coded address, no field-offset guess, and a host
+/// build without that symbol fails logged, not crashed (the
 /// 0.1.7 question: same presenter structure in source, but
 /// untested until a 0.1.7 device log shows result=1/presented=1).
 ///
 /// test23 probe also showed track/currentTrack = unavailable:
-/// swift_getOptionalTypeMetadata takes (request, wrappedType);
-/// test23 passed only the wrapped type. Fixed here. And
+/// its VWT indices were off by one (size is vwt[8], getEnumTag
+/// vwt[6], destroy vwt[1] — vwt[0] is
+/// initializeBufferWithCopyOfBuffer), and
+/// swift_getOptionalTypeMetadata takes (request, wrappedType)
+/// where test23 passed only the wrapped type. Both fixed here.
 /// PlayerService.currentTrack mangles AA0F0V, not AA5TrackV.
 __asm__(
     ".text\n"
@@ -1977,51 +1975,16 @@ extern void CodaSwiftCallSRet(uintptr_t fn, id self, void *buffer);
 
 typedef void *(*CodaMetadataAccessorFn)(long);
 typedef void *(*CodaOptionalMetaFn)(long, void *);
-typedef void *(*CodaGetKeyPathFn)(void *);
-typedef void *(*CodaSwiftRetainFn)(void *);
-typedef void (*CodaPublishedSetterFn)(void *, id, void *, void *);
+typedef void (*CodaKeyPathSetterFn)(void *, id *);
 
 static uintptr_t gPresenterStorageAddr = 0;
 static uintptr_t gPresenterTrackGetterAddr = 0;
 static uintptr_t gPresenterMetadataAddr = 0;
 static uintptr_t gCurrentTrackGetterAddr = 0;
 static uintptr_t gTrackMetadataAddr = 0;
-static uintptr_t gKeyPathPatternA = 0;
-static uintptr_t gKeyPathPatternB = 0;
-static CodaPublishedSetterFn gPublishedSetterFn = NULL;
-static CodaGetKeyPathFn gGetKeyPathFn = NULL;
-static CodaSwiftRetainFn gSwiftRetainFn = NULL;
-static CodaSwiftRetainFn gSwiftReleaseFn = NULL;
+static uintptr_t gTrackKeyPathSetterAddr = 0;
 static BOOL gPresenterRouteResolved = NO;
 static NSString *gPresenterRouteFail = nil;
-
-/// Recover the two swift_getKeyPath pattern addresses from the
-/// presenter track getter: its first instructions are
-/// adrp x0,page / add x0,x0,#imm / bl swift_getKeyPath, twice.
-/// Returns NO if that shape is not found in the first 24
-/// instructions (different host build: fail logged).
-static BOOL CodaExtractKeyPathPatterns(uintptr_t getter) {
-    const uint32_t *insn = (const uint32_t *)getter;
-    uintptr_t found[2] = {0, 0};
-    int n = 0;
-    for (int i = 0; i < 24 && n < 2; i++) {
-        uint32_t w = insn[i];
-        if ((w & 0x9F00001F) != 0x90000000) continue; // adrp x0
-        uint32_t w2 = insn[i + 1];
-        if ((w2 & 0xFFC003FF) != 0x91000000) continue; // add x0,x0,#imm
-        int64_t immhi = (w >> 5) & 0x7FFFF;
-        int64_t immlo = (w >> 29) & 3;
-        int64_t imm = (immhi << 2) | immlo;
-        if (imm & (1LL << 20)) imm -= (1LL << 21);
-        uintptr_t page = ((getter + i * 4) & ~0xFFFULL) + (imm << 12);
-        found[n++] = page + ((w2 >> 10) & 0xFFF);
-        i++;
-    }
-    if (n != 2) return NO;
-    gKeyPathPatternA = found[0];
-    gKeyPathPatternB = found[1];
-    return YES;
-}
 
 static BOOL CodaResolvePresenterRoute(void) {
     if (gPresenterRouteResolved) return gPresenterRouteFail == nil;
@@ -2036,39 +1999,28 @@ static BOOL CodaResolvePresenterRoute(void) {
         "_$s8CodaCore13PlayerServiceC12currentTrackAA0F0VSgvg");
     uintptr_t trackMeta = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore5TrackVMa");
-    gPublishedSetterFn = (CodaPublishedSetterFn)dlsym(RTLD_DEFAULT,
-        "_$s7Combine9PublishedV18_enclosingInstance7wrapped7storage"
-        "xqd___s24ReferenceWritableKeyPathCyqd__xGAHyqd__ACyxGGtcRld__CluisZ");
-    gGetKeyPathFn = (CodaGetKeyPathFn)dlsym(RTLD_DEFAULT,
-        "swift_getKeyPath");
-    gSwiftRetainFn = (CodaSwiftRetainFn)dlsym(RTLD_DEFAULT,
-        "swift_retain");
-    gSwiftReleaseFn = (CodaSwiftRetainFn)dlsym(RTLD_DEFAULT,
-        "swift_release");
+    uintptr_t keyPathSetter = CodaLookupSymbolInMainBinary(
+        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvpACTk");
     if (!storage) gPresenterRouteFail = @"no-presenter-storage";
     else if (!trackGetter) gPresenterRouteFail = @"no-track-getter";
     else if (!meta) gPresenterRouteFail = @"no-presenter-meta";
     else if (!getter) gPresenterRouteFail = @"no-currentTrack-getter";
     else if (!trackMeta) gPresenterRouteFail = @"no-track-meta";
-    else if (!gPublishedSetterFn) gPresenterRouteFail = @"no-published-setter";
-    else if (!gGetKeyPathFn || !gSwiftRetainFn || !gSwiftReleaseFn)
-        gPresenterRouteFail = @"no-swift-runtime-fn";
+    else if (!keyPathSetter) gPresenterRouteFail = @"no-keypath-setter";
     else if (!CodaAddressIsInDataSegment(storage) ||
              !CodaAddressIsInTextSegment(trackGetter) ||
              !CodaAddressIsInTextSegment(meta) ||
              !CodaAddressIsInTextSegment(getter) ||
-             !CodaAddressIsInTextSegment(trackMeta))
+             !CodaAddressIsInTextSegment(trackMeta) ||
+             !CodaAddressIsInTextSegment(keyPathSetter))
         gPresenterRouteFail = @"segment";
-    else if (!CodaExtractKeyPathPatterns(trackGetter) ||
-             !CodaAddressIsInTextSegment(gKeyPathPatternA) ||
-             !CodaAddressIsInTextSegment(gKeyPathPatternB))
-        gPresenterRouteFail = @"no-keypath-patterns";
     if (gPresenterRouteFail) return NO;
     gPresenterStorageAddr = storage;
     gPresenterTrackGetterAddr = trackGetter;
     gPresenterMetadataAddr = meta;
     gCurrentTrackGetterAddr = getter;
     gTrackMetadataAddr = trackMeta;
+    gTrackKeyPathSetterAddr = keyPathSetter;
     return YES;
 }
 
@@ -2091,7 +2043,7 @@ static void **CodaOptionalTrackVWT(size_t *outSize, void **outMeta) {
     void *optMeta = optMetaFn(0, trackMeta);
     if (!optMeta) return NULL;
     void **vwt = ((void **)optMeta)[-1];
-    size_t size = ((size_t *)vwt)[7];
+    size_t size = ((size_t *)vwt)[8];
     if (size == 0 || size > 8192) return NULL;
     if (outSize) *outSize = size;
     if (outMeta) *outMeta = optMeta;
@@ -2114,7 +2066,7 @@ static void *CodaReadOptionalTrack(uintptr_t getter, id selfObj,
     void *buffer = calloc(1, size + 16);
     CodaSwiftCallSRet(getter, selfObj, buffer);
     typedef unsigned (*CodaEnumTagFn)(void *, unsigned, void *);
-    unsigned tag = ((CodaEnumTagFn)vwt[5])(buffer, 1, optMeta);
+    unsigned tag = ((CodaEnumTagFn)vwt[6])(buffer, 1, optMeta);
     if (outTag) *outTag = tag;
     return buffer;
 }
@@ -2125,7 +2077,7 @@ static void CodaDestroyOptionalTrack(void *buffer) {
     void **vwt = CodaOptionalTrackVWT(&size, &optMeta);
     if (vwt) {
         typedef void (*CodaDestroyFn)(void *, void *);
-        ((CodaDestroyFn)vwt[0])(buffer, optMeta);
+        ((CodaDestroyFn)vwt[1])(buffer, optMeta);
     }
     free(buffer);
 }
@@ -2179,24 +2131,16 @@ static NSInteger CodaPresenterOpenCurrentTrack(NSString **outFail,
         CodaDestroyOptionalTrack(buffer);
         return -1;
     }
-    // Official assignment sequence (beta2 call site): keypaths
-    // from the getter's patterns, retain presenter, Published
-    // subscript setter consumes value + presenter retain and
-    // sends objectWillChange; keypaths released after.
-    void *wrappedKP = gGetKeyPathFn((void *)gKeyPathPatternA);
-    void *storageKP = gGetKeyPathFn((void *)gKeyPathPatternB);
-    if (!wrappedKP || !storageKP) {
-        if (wrappedKP) gSwiftReleaseFn(wrappedKP);
-        if (storageKP) gSwiftReleaseFn(storageKP);
-        CodaDestroyOptionalTrack(buffer);
-        if (outFail) *outFail = @"keypath-null";
-        return 0;
-    }
-    gSwiftRetainFn((__bridge void *)presenter);
-    gPublishedSetterFn(buffer, presenter, wrappedKP, storageKP);
-    gSwiftReleaseFn(wrappedKP);
-    gSwiftReleaseFn(storageKP);
-    free(buffer); // value consumed by the setter
+    // Official assignment via the track keypath setter thunk
+    // (vpACTk, beta2 0x100da73f4): x0 = &Track? value,
+    // x1 = &presenter reference. It copies the value, retains
+    // the presenter, calls Combine's Published subscript setter
+    // (objectWillChange inside), destroys its temporary copy.
+    // Input value is NOT consumed; destroy ours after.
+    id presenterLocal = presenter;
+    ((CodaKeyPathSetterFn)gTrackKeyPathSetterAddr)(buffer,
+                                                    &presenterLocal);
+    CodaDestroyOptionalTrack(buffer);
     return 1;
 }
 
