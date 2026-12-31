@@ -959,7 +959,7 @@ static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
 // shows the song's own title/artist/album (OFF).
 static NSString * const kBarLyricsEnabledDefaultsKey = @"CodaTweakBarLyricsEnabled";
 static NSString * const kMinimalCircularCoverDefaultsKey = @"CodaTweakMinimalCircularCover";
-// v3.0 test15: 收藏按钮显示 (minimal only, default OFF,
+// v3.0 test15: 收藏星标显示 (minimal only, default OFF,
 // author config ON). Star left of play button, state from
 // MPRemoteCommandCenter likeCommand.isActive.
 static NSString * const kMinimalFavButtonDefaultsKey = @"CodaTweakMinimalFavButton";
@@ -5850,7 +5850,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // log switch, clear, copy to clipboard.
     // v1.26 (repo link): section 2 is the repo link row plus
     // the 检查更新 row below it, at the very bottom.
-    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 4 : 1; // style + 常规/小号/下滑缩小 + 圆形封面 + 收藏按钮显示
+    if (section == 0) return [[CodaTweakManager sharedManager] isLongPlayerStyle] ? 4 : 1; // style + 常规/小号/下滑缩小 + 圆形封面 + 收藏星标显示
     if (section == 1) return [[CodaTweakManager sharedManager] barProgressEnabled] ? 7 : 6; // + 底栏进度 (+简洁/星河)
     // v1.33 re-issue (2026-12-15, user: 没开日志，日志内容怎么
     // 出来了): log preview row exists only while the switch is
@@ -6357,7 +6357,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                                   reuseIdentifier:@"CodaFavButtonCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = @"收藏按钮显示";
+        cell.textLabel.text = @"收藏星标显示";
         cell.accessoryType = UITableViewCellAccessoryNone;
         UISwitch *sw = (UISwitch *)cell.accessoryView;
         if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
@@ -12713,7 +12713,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [content addSubview:playPause];
 
     // v3.0 test15: 收藏 star, left of play button, minimal
-    // only (hidden unless 收藏按钮显示 on). Own UIControl
+    // only (hidden unless 收藏星标显示 on). Own UIControl
     // touches like play/pause; passthrough/gestures exclude it.
     UIButton *fav = [UIButton buttonWithType:UIButtonTypeSystem];
     fav.translatesAutoresizingMaskIntoConstraints = NO;
