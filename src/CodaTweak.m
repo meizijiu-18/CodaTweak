@@ -2895,6 +2895,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) CFAbsoluteTime customBgLastCheckTime;
 @property (nonatomic, assign) BOOL customBgApplyScheduled;
 @property (nonatomic, assign) BOOL customBgPendingRerender;
+@property (nonatomic, assign) BOOL customBgPendingTabRerender;
 @property (nonatomic, assign) CFAbsoluteTime customBgLaunchT0;
 @property (nonatomic, assign) BOOL customBgFirstApplyLogged;
 @property (nonatomic, strong) UIVisualEffectView *customBgPanel;
@@ -8751,25 +8752,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             setTop = YES;
         }
     }
-    if (self.diagLogEnabled &&
-        (setRoot || setTop || [phase isEqualToString:@"will-appear"])) {
-        // test21 A12: dedupe identical log lines only; the
-        // functional opaque re-assert above is untouched.
+    if (self.diagLogEnabled) {
+        // Owner rule 2026-12-31: custom-bg lines always
+        // output while diagnostic is ON (test21 dedup and
+        // action=none suppression removed for this category);
+        // diagnostic OFF = no line, as usual.
         NSString *action = setRoot && setTop ? @"set-root+top" :
             setRoot ? @"set-root" : setTop ? @"set-top" : @"none";
-        NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%.2f|%.2f|%d|%@",
+        [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@",
             phase ?: @"-", CodaShortClassName([vc class]),
             CodaShortClassName([top class]), rootAlpha, topAlpha,
             (int)CodaCustomBgPresentedOpaque, action];
-        static NSString *lastPanelOpaqueSig = nil;
-        if (![action isEqualToString:@"none"] &&
-            ![sig isEqualToString:lastPanelOpaqueSig]) {
-            lastPanelOpaqueSig = [sig copy];
-            [self diagLog:@"FG custom-bg panel-opaque phase=%@ class=%@ top=%@ rootAlpha=%.2f topAlpha=%.2f presentedOpaque=%d action=%@",
-                phase ?: @"-", CodaShortClassName([vc class]),
-                CodaShortClassName([top class]), rootAlpha, topAlpha,
-                (int)CodaCustomBgPresentedOpaque, action];
-        }
     }
 }
 
@@ -9005,10 +8998,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     BOOL keyMoment = [reason containsString:@"panel-dismiss"] ||
         [reason isEqualToString:@"tab-switch-before"];
-    // Page-appear checks are frequent; at most one per 1.5s.
-    if (!keyMoment &&
-        [reason containsString:@"page-appear"] &&
-        now - self.customBgLastCheckTime < 1.5) return;
+    // Owner rule 2026-12-31: with the diagnostic log ON,
+    // custom-bg lines always output — no throttle, no dedup
+    // (test21 dedup removed for this category). Diagnostic
+    // OFF still returns above: no output, no check work.
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
     if (!window || !window.rootViewController) {
         [self diagLog:@"FG custom-bg check reason=%@ verdict=ANOMALY(no-window)",
@@ -9128,17 +9121,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         : @"ok";
     NSInteger tab = self.tabBarController
         ? self.tabBarController.selectedIndex : -1;
-    NSString *signature = [NSString stringWithFormat:
-        @"%@|%ld|%@|%d|%d", verdict, (long)tab, coverDesc,
-        (int)CodaCustomBgPresentedOpaque, (int)imgInWin];
-    // Dedupe identical non-key checks within 3s; key moments
-    // (panel-dismiss return, just before tab switch) always log
-    // so the first log proves the path ran.
-    if (!keyMoment &&
-        [signature isEqualToString:self.customBgLastCheckSignature] &&
-        now - self.customBgLastCheckTime < 3.0) return;
-    self.customBgLastCheckSignature = signature;
     self.customBgLastCheckTime = now;
+    // Anomaly while stuck/offscreen can bake the SwiftUI page
+    // base opaque; the heal rerender may land mid-transition,
+    // so arm a rerender for the next tab-switch/page-appear
+    // apply on the returned page (owner log 2026-12-31:
+    // checks ok, image in window, page visually no bg).
+    if (bad.count > 0) self.customBgPendingTabRerender = YES;
     [self diagLog:@"FG custom-bg check reason=%@ verdict=%@ tab=%ld page=%@ presented=%@ imgInWin=%d hidden=%d hasImg=%d alpha=%.2f want=%.2f frame=%.0f,%.0f %.0fx%.0f opaque=%d clearFlag=%d sysBgAlpha=%.2f cover=%@ coverKind=%@ coverFrame=%.0f,%.0f %.0fx%.0f coverBgAlpha=%.2f coverLayerAlpha=%.2f",
         reason ?: @"-", verdict, (long)tab,
         CodaShortClassName([top class]),
@@ -9195,7 +9184,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.tabBarController.selectedViewController
             .presentedViewController) return;
     CodaCustomBgPresentedOpaque = NO;
-    [self diagLog:@"FG custom-bg opaque-heal reason=%@ presented=nil opaqueWas=1 rerender=1",
+    // The heal apply rerenders immediately, but if it lands
+    // while the page is offscreen/transitioning the baked
+    // opaque SwiftUI base survives; arm one more rerender
+    // for the next tab-switch/page-appear apply. Heal
+    // timing/guards unchanged (settled test18/19).
+    self.customBgPendingTabRerender = YES;
+    [self diagLog:@"FG custom-bg opaque-heal reason=%@ presented=nil opaqueWas=1 rerender=1 pendingTabRerender=1",
         reason ?: @"-"];
     [self scheduleCustomBackgroundApply:@"opaque-heal" force:YES];
 }
@@ -9485,8 +9480,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (justSet && presentedRoots.count > 0)
         self.customBgPendingRerender = YES;
     BOOL rerender = NO;
+    BOOL postHealTabRerender = self.customBgPendingTabRerender &&
+        ([reason isEqualToString:@"tab-switch"] ||
+         [reason isEqualToString:@"page-appear"]);
     if (presentedRoots.count == 0 &&
-        (self.customBgPendingRerender ||
+        (postHealTabRerender ||
+         self.customBgPendingRerender ||
          [reason isEqualToString:@"panel"] ||
          [reason isEqualToString:@"panel-dismiss"] ||
          [reason isEqualToString:@"image-changed"] ||
@@ -9496,6 +9495,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
          [reason isEqualToString:@"switch-on-settled"])) {
         rerender = YES;
         self.customBgPendingRerender = NO;
+        if (postHealTabRerender)
+            self.customBgPendingTabRerender = NO;
         for (UIView *v in suspectViews) {
             [v setNeedsDisplay];
             [v.layer setNeedsDisplay];
@@ -9517,9 +9518,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         ? self.tabBarController.selectedIndex : -1;
     UIViewController *top = window.rootViewController;
     while (top.presentedViewController) top = top.presentedViewController;
-    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld opaque=%d ready=1 rerender=%d style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
+    [self diagLog:@"FG custom-bg apply reason=%@ page=%@ tab=%ld opaque=%d ready=1 rerender=%d%@ style=%@ cleared=%ld visited=%ld suspectDrawing=%ld img=%.0fx%.0f frame=%.1f,%.1f %.1fx%.1f win=%.0fx%.0f opacity=%d%% blur=%d text=%@ lum=%.2f",
         reason ?: @"-", CodaShortClassName([top class]), (long)tab,
         (int)CodaCustomBgPresentedOpaque, (int)rerender,
+        postHealTabRerender && rerender ? @" rerenderWhy=post-heal-tab" : @"",
         trait.userInterfaceStyle == UIUserInterfaceStyleDark ? @"dark" : @"light",
         (long)cleared, (long)visited, (long)suspect,
         image.size.width, image.size.height,
