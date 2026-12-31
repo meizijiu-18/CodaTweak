@@ -1921,6 +1921,164 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
     return gPlayerShowNowPlayingAddr;
 }
 
+
+#pragma mark - AddToPlaylistPresenter bridge (v3.0 test22, non-AX star route)
+
+/// Owner direction 2026-12-31: "不能走无障碍树路线". On the
+/// friend's iOS 27.3/TrollStore device the accessibility tree is
+/// empty (labels (none), starFound=0) — same class as the old
+/// elements=0 player-tap failures. Official 0.1.7 source:
+/// AddToPlaylistPresenter.shared.track = track presents the
+/// window-level AddToPlaylistSheet (收藏到歌单) via
+/// AddToPlaylistPresentation on IOSMainWindow; PlayerBar and song
+/// rows use exactly this. So: read PlayerService.currentTrack
+/// (Track?) through its Swift getter and assign it to
+/// AddToPlaylistPresenter.shared.track through its Swift setter.
+/// No accessibility tree, no synth touch. Setting the same track
+/// again cannot toggle-close an open sheet (sheet(item:) identity
+/// is the track id); dismissal nils the binding, so a repeat tap
+/// reopens. Symbols resolved in the CodaIOS image by name and
+/// segment-validated like the PlayerService routes; instances
+/// metadata-validated before any call. Optional<Track> is a large
+/// struct: getter returns via sret (x8), setter takes it indirect
+/// (pointer in x0), self in x20 both ways.
+__asm__(
+    ".text\n"
+    ".globl _CodaSwiftCallSRet\n"
+    ".private_extern _CodaSwiftCallSRet\n"
+    "_CodaSwiftCallSRet:\n"          // x0=fn x1=self x2=buffer
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n"
+    "  mov x20, x1\n"
+    "  mov x8, x2\n"
+    "  mov x0, #0\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n"
+    "  ret\n"
+    ".globl _CodaSwiftCallIndirectArg\n"
+    ".private_extern _CodaSwiftCallIndirectArg\n"
+    "_CodaSwiftCallIndirectArg:\n"   // x0=fn x1=self x2=buffer
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n"
+    "  mov x20, x1\n"
+    "  mov x0, x2\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n"
+    "  ret\n"
+);
+extern void CodaSwiftCallSRet(uintptr_t fn, id self, void *buffer);
+extern void CodaSwiftCallIndirectArg(uintptr_t fn, id self, void *buffer);
+
+static uintptr_t gPresenterStorageAddr = 0;
+static uintptr_t gPresenterTrackSetterAddr = 0;
+static uintptr_t gPresenterMetadataAddr = 0;
+static uintptr_t gCurrentTrackGetterAddr = 0;
+static uintptr_t gTrackMetadataAddr = 0;
+static BOOL gPresenterRouteResolved = NO;
+static NSString *gPresenterRouteFail = nil;
+
+static BOOL CodaResolvePresenterRoute(void) {
+    if (gPresenterRouteResolved) return gPresenterRouteFail == nil;
+    gPresenterRouteResolved = YES;
+    uintptr_t storage = CodaLookupSymbolInMainBinary(
+        "_$s8CodaCore22AddToPlaylistPresenterC6sharedACvpZ");
+    uintptr_t setter = CodaLookupSymbolInMainBinary(
+        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvs");
+    uintptr_t meta = CodaLookupSymbolInMainBinary(
+        "_$s8CodaCore22AddToPlaylistPresenterCMa");
+    uintptr_t getter = CodaLookupSymbolInMainBinary(
+        "_$s8CodaCore13PlayerServiceC12currentTrackAA5TrackVSgvg");
+    uintptr_t trackMeta = CodaLookupSymbolInMainBinary(
+        "_$s8CodaCore5TrackVMa");
+    if (!storage) gPresenterRouteFail = @"no-presenter-storage";
+    else if (!setter) gPresenterRouteFail = @"no-track-setter";
+    else if (!meta) gPresenterRouteFail = @"no-presenter-meta";
+    else if (!getter) gPresenterRouteFail = @"no-currentTrack-getter";
+    else if (!trackMeta) gPresenterRouteFail = @"no-track-meta";
+    else if (!CodaAddressIsInDataSegment(storage) ||
+             !CodaAddressIsInTextSegment(setter) ||
+             !CodaAddressIsInTextSegment(meta) ||
+             !CodaAddressIsInTextSegment(getter) ||
+             !CodaAddressIsInTextSegment(trackMeta))
+        gPresenterRouteFail = @"segment";
+    if (gPresenterRouteFail) return NO;
+    gPresenterStorageAddr = storage;
+    gPresenterTrackSetterAddr = setter;
+    gPresenterMetadataAddr = meta;
+    gCurrentTrackGetterAddr = getter;
+    gTrackMetadataAddr = trackMeta;
+    return YES;
+}
+
+static BOOL CodaIsValidPresenter(id obj) {
+    if (!obj) return NO;
+    uintptr_t p = (uintptr_t)obj;
+    if ((p & 0xF) != 0 || p < 0x100000000ULL) return NO;
+    if (gPresenterMetadataAddr == 0) return NO;
+    typedef void *(*CodaMetadataAccessorFn)(long);
+    void *expected = ((CodaMetadataAccessorFn)gPresenterMetadataAddr)(0);
+    if (!expected) return NO;
+    return (*(void **)p == expected || *(void **)(p + 8) == expected);
+}
+
+/// Returns: 1 = setter called, 0 = route unavailable (fail reason
+/// in *outFail), -1 = currentTrack nil. Main thread only.
+static NSInteger CodaPresenterOpenCurrentTrack(NSString **outFail) {
+    if (!CodaResolvePresenterRoute()) {
+        if (outFail) *outFail = gPresenterRouteFail;
+        return 0;
+    }
+    if (!CodaResolvePlayerAddresses()) {
+        if (outFail) *outFail = @"no-player-service";
+        return 0;
+    }
+    id svc = CodaPlayerServiceInstance();
+    if (!CodaIsValidPlayerService(svc)) {
+        if (outFail) *outFail = @"player-instance-invalid";
+        return 0;
+    }
+    void *presenterRaw = *(void **)gPresenterStorageAddr;
+    id presenter = presenterRaw ? (__bridge id)presenterRaw : nil;
+    if (!CodaIsValidPresenter(presenter)) {
+        if (outFail) *outFail = @"presenter-instance-invalid";
+        return 0;
+    }
+    typedef void *(*CodaMetadataAccessorFn)(long);
+    void *trackMeta = ((CodaMetadataAccessorFn)gTrackMetadataAddr)(0);
+    typedef void *(*CodaOptionalMetaFn)(void *);
+    CodaOptionalMetaFn optMetaFn = (CodaOptionalMetaFn)
+        dlsym(RTLD_DEFAULT, "swift_getOptionalTypeMetadata");
+    if (!trackMeta || !optMetaFn) {
+        if (outFail) *outFail = @"no-optional-metadata";
+        return 0;
+    }
+    void *optMeta = optMetaFn(trackMeta);
+    if (!optMeta) {
+        if (outFail) *outFail = @"no-optional-metadata";
+        return 0;
+    }
+    void **vwt = ((void **)optMeta)[-1];
+    size_t size = ((size_t *)vwt)[7];
+    if (size == 0 || size > 8192) {
+        if (outFail) *outFail = @"bad-optional-size";
+        return 0;
+    }
+    void *buffer = calloc(1, size + 16);
+    CodaSwiftCallSRet(gCurrentTrackGetterAddr, svc, buffer);
+    typedef unsigned (*CodaEnumTagFn)(void *, unsigned, void *);
+    unsigned tag = ((CodaEnumTagFn)vwt[5])(buffer, 1, optMeta);
+    if (tag != 0) { // .none
+        typedef void (*CodaDestroyFn)(void *, void *);
+        ((CodaDestroyFn)vwt[0])(buffer, optMeta);
+        free(buffer);
+        return -1;
+    }
+    // Setter consumes the +1 value from the getter copy.
+    CodaSwiftCallIndirectArg(gPresenterTrackSetterAddr, presenter, buffer);
+    free(buffer);
+    return 1;
+}
+
 /// PUBLISHER-SEND TEST BUILD: resolve the mini-player tap closure's
 /// runtime address, once. Shape-match (like advanceToNext): the
 /// file hash in the mangled name may change between builds, so match
@@ -5116,7 +5274,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版21";
+    self.title = @"CodaTweak v3.0 测试版22";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7177,194 +7335,82 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 - (void)favButtonTapped:(id)sender {
-    // v3.0 test18 diagnostic: tap entry, so a failure log
-    // separates "tap never entered fav path" (no line) from
-    // star-search / activate / panel-detection failures.
+    // v3.0 test22: non-AX direct route (owner: 不能走无障碍树路线).
+    // Assign PlayerService.currentTrack to
+    // AddToPlaylistPresenter.shared.track, presenting the official
+    // 收藏到歌单 sheet directly; no player page, no accessibility
+    // tree. Direct attempt first, one bounded fallback attempt,
+    // then open the player page so the star can be tapped manually.
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld",
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=presenter-direct",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation];
+    [self favDirectAttempt:1 generation:generation tapTime:tapTime];
+}
+
+- (UIViewController *)favTopPresentedController {
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    UIViewController *top = window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    return top;
+}
+
+- (void)favDirectAttempt:(NSInteger)attempt
+              generation:(NSInteger)generation
+                 tapTime:(CFAbsoluteTime)tapTime {
+    if (generation != self.favTapGeneration) return;
+    NSString *fail = nil;
+    NSInteger result = CodaPresenterOpenCurrentTrack(&fail);
+    NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
+    [self diagLog:@"FG fav direct attempt=%ld result=%ld fail=%@ elapsed=%.2f gen=%ld",
+        (long)attempt, (long)result, fail ?: @"-", elapsed, (long)generation];
+    if (result == 1) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf favDirectVerify:attempt generation:generation tapTime:tapTime];
+        });
+        return;
+    }
+    // Route unavailable or no current track: open player page as
+    // the manual fallback, exactly the old landing surface.
+    [self diagLog:@"FG fav fallback player-page reason=%@ gen=%ld",
+        result == -1 ? @"no-current-track" : (fail ?: @"route-unavailable"),
+        (long)generation];
     UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
     CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
                                          CGRectGetHeight(window.bounds) - 60.0)
                            : CGPointZero;
     [self openNowPlayingAtPoint:point];
-    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO activates:0 starLogged:NO generation:generation tapTime:tapTime lastActivateTime:0];
 }
-/// Bounded retry (~0.15s, ~2.25s cap): find the player-page star
-/// in the window accessibility tree and activate it to open
-/// 收藏到歌单. Toggle semantics: if the panel is already open
-/// (关闭收藏到歌单 element, or star carries selected trait)
-/// do NOT activate (that would close it). Success = the
-/// 关闭收藏到歌单 element appears. Not found = stay on the
-/// player page, log once with a bounded label dump.
-- (void)favOpenPanelRetry:(NSInteger)retry
-                starFound:(BOOL)starFound
-         panelAlreadyOpen:(BOOL)panelAlreadyOpen
-                activated:(BOOL)activated
-                activates:(NSInteger)activates
-               starLogged:(BOOL)starLogged
-               generation:(NSInteger)generation
-                  tapTime:(CFAbsoluteTime)tapTime
-         lastActivateTime:(CFAbsoluteTime)lastActivateTime {
-    // v3.0 test19: a newer fav tap supersedes this chain;
-    // overlapping retry loops from rapid taps must not race.
+
+- (void)favDirectVerify:(NSInteger)attempt
+             generation:(NSInteger)generation
+                tapTime:(CFAbsoluteTime)tapTime {
     if (generation != self.favTapGeneration) return;
-    NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
+    UIViewController *top = [self favTopPresentedController];
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
-    id star = nil;
-    NSString *starSource = @"-";
-    BOOL panelOpen = NO;
-    BOOL panelByElement = NO, panelBySelected = NO;
-    NSMutableArray<NSString *> *labels = [NSMutableArray array];
-    if (window) {
-        NSMutableArray<id> *found = [NSMutableArray array];
-        NSMutableSet<NSValue *> *visited = [NSMutableSet set];
-        NSUInteger remaining = 6000;
-        collectAccessibleElementsInView(window, found, visited, &remaining);
-        id labelStar = nil;
-        for (id el in found) {
-            NSString *label = [el respondsToSelector:@selector(accessibilityLabel)]
-                ? [el accessibilityLabel] : nil;
-            if (label.length > 0 && labels.count < 80 &&
-                ![labels containsObject:label])
-                [labels addObject:label];
-            if (label && [label containsString:@"关闭收藏到歌单"]) { panelOpen = YES; panelByElement = YES; }
-            NSString *ident = [el respondsToSelector:@selector(accessibilityIdentifier)]
-                ? [el accessibilityIdentifier] : nil;
-            if ([ident isEqualToString:@"iPadAddToPlaylistButton"]) {
-                star = el; starSource = @"ident";
-            } else if (!labelStar && label &&
-                       [label isEqualToString:@"收藏"] &&
-                       [el respondsToSelector:@selector(accessibilityTraits)] &&
-                       ([el accessibilityTraits] & UIAccessibilityTraitButton) != 0) {
-                CGRect f = [self accessibilityFrameOf:el];
-                if (!CGRectIsEmpty(f) &&
-                    CGRectIntersectsRect(f, window.bounds))
-                    labelStar = el;
-            }
-        }
-        if (!star && labelStar) { star = labelStar; starSource = @"label"; }
-        if (star && [star respondsToSelector:@selector(accessibilityTraits)] &&
-            ([star accessibilityTraits] & UIAccessibilityTraitSelected) != 0) {
-            panelOpen = YES; panelBySelected = YES;
-        }
-    }
-    NSString *panelSource = panelByElement && panelBySelected
-        ? @"element+selected" : panelByElement ? @"element"
-        : panelBySelected ? @"selected" : @"-";
-    if (star && !starLogged) {
-        CGRect sf = [self accessibilityFrameOf:star];
-        UIAccessibilityTraits traits =
-            [star respondsToSelector:@selector(accessibilityTraits)]
-                ? [star accessibilityTraits] : 0;
-        [self diagLog:@"FG fav star source=%@ frame=%.0f,%.0f %.0fx%.0f traits=0x%llx selected=%d retry=%ld",
-            starSource, sf.origin.x, sf.origin.y,
-            sf.size.width, sf.size.height,
-            (unsigned long long)traits,
-            (int)((traits & UIAccessibilityTraitSelected) != 0),
-            (long)retry];
-        starLogged = YES;
-    }
-    // v3.0 test20 stale already-open guard (second test19
-    // log, gen11/gen13): after the panel opened and the
-    // player closed, the next tap at retry=0, before
-    // presentation, read stale accessibility state of the
-    // reused player view (star y=116 selected=1), logged
-    // panelAlreadyOpen=1 and skipped activation, but
-    // visually no panel. Do not trust an already-open
-    // verdict (element or selected) until presentation has
-    // settled -- same gate as first activation -- then
-    // this tick's fresh scan decides: still open = skip,
-    // gone = activate below. Early star line above keeps
-    // the stale selected=1/retry=0 visible in the log.
-    BOOL presentedUp = window.rootViewController.presentedViewController != nil ||
-        self.tabBarController.presentedViewController != nil;
-    BOOL verdictReady = elapsed >= 0.15 && retry >= 1 &&
-        (presentedUp || retry >= 7);
-    if (panelOpen && verdictReady) {
-        [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=1 retries=%ld activates=%ld panelSource=%@ elapsed=%.2f",
-            (int)(star != nil || starFound), (int)(!activated), (int)activated, (long)retry, (long)activates, panelSource, elapsed];
+    BOOL presented = top != nil && top != window.rootViewController;
+    NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
+    [self diagLog:@"FG fav verify attempt=%ld presented=%d top=%@ elapsed=%.2f gen=%ld",
+        (long)attempt, (int)presented,
+        top ? CodaShortClassName([top class]) : @"-", elapsed, (long)generation];
+    if (presented) return;
+    if (attempt < 2) {
+        [self favDirectAttempt:attempt + 1 generation:generation tapTime:tapTime];
         return;
     }
-    // v3.0 test18 safety cap: accessibilityActivate returning
-    // NO used to retry every 0.15s forever (star branch never
-    // checked the retry budget). Cap at 3 activate attempts;
-    // panel detection still runs to the existing ~2s budget.
-    // v3.0 test19 settle gate (device log 2026-12-31): every
-    // failure activated the star at retry=0, the same instant
-    // as the tap and before the player page was presented;
-    // accessibilityActivate returned YES but SwiftUI dropped
-    // the action. Every success activated at retry>=1
-    // (~0.15s). test19 waited >=0.30s and was stable on
-    // device. v3.0 test20 (owner: 0.3 as fallback): first
-    // attempt at elapsed>=0.15s/retry>=1 with a presented
-    // controller up (player page presented; retry>=7 ~1.05s
-    // fallback if that signal never shows, so an alternate
-    // presentation route is not locked out; never retry=0).
-    // The scan above runs immediately before any activation
-    // in this same tick: panelOpen (element or selected
-    // trait) already returned, so a fallback re-activate
-    // cannot toggle-close a panel that opened undetected.
-    // Schedule: attempt1 >=0.15s, attempt2 (fallback)
-    // >=0.30s and >=0.15s after attempt1, attempt3 >=0.30s
-    // after attempt2; max 3 activates as before.
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    BOOL activateReady = NO;
-    if (activates == 0) {
-        activateReady = elapsed >= 0.15 && retry >= 1 &&
-            (presentedUp || retry >= 7);
-    } else if (activates == 1) {
-        activateReady = elapsed >= 0.30 &&
-            now - lastActivateTime >= 0.15;
-    } else if (activates == 2) {
-        activateReady = now - lastActivateTime >= 0.30;
-    }
-    if (star && activates < 3 && activateReady) {
-        BOOL ok = [star respondsToSelector:@selector(accessibilityActivate)] &&
-                  [star accessibilityActivate];
-        [self diagLog:@"FG fav activate attempt=%ld ok=%d retry=%ld elapsed=%.2f gen=%ld fallback=%d",
-            (long)(activates + 1), (int)ok, (long)retry, elapsed,
-            (long)generation, (int)(activates >= 1)];
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [weakSelf favOpenPanelRetry:retry + 1 starFound:YES
-                       panelAlreadyOpen:NO activated:(activated || ok)
-                              activates:activates + 1
-                             starLogged:starLogged
-                             generation:generation
-                                tapTime:tapTime
-                       lastActivateTime:now];
-        });
-        return;
-    }
-    if (retry < 15) {
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [weakSelf favOpenPanelRetry:retry + 1
-                              starFound:(star != nil || starFound)
-                       panelAlreadyOpen:panelAlreadyOpen
-                              activated:activated
-                              activates:activates
-                             starLogged:starLogged
-                             generation:generation
-                                tapTime:tapTime
-                        lastActivateTime:lastActivateTime];
-        });
-        return;
-    }
-    [self diagLog:@"FG fav open starFound=%d panelAlreadyOpen=%d activated=%d panelShown=0 retries=%ld activates=%ld panelSource=%@ elapsed=%.2f",
-        (int)(star != nil || starFound), (int)panelAlreadyOpen, (int)activated, (long)retry, (long)activates, panelSource, elapsed];
-    // v3.0 test18: labels on ANY panelShown=0 (was star-not-
-    // found only), so activated-but-no-panel is classifiable.
-    [self diagLog:@"FG fav labels %@",
-        labels.count ? [labels componentsJoinedByString:@" | "]
-                     : @"(none)"];
+    [self diagLog:@"FG fav fallback player-page reason=no-sheet-presented gen=%ld",
+        (long)generation];
+    UIWindow *win = self.middleCapsule.window ?: [self hostWindow];
+    CGPoint point = win ? CGPointMake(CGRectGetMidX(win.bounds),
+                                      CGRectGetHeight(win.bounds) - 60.0)
+                        : CGPointZero;
+    [self openNowPlayingAtPoint:point];
 }
+
 - (void)setMinimalSizeMode:(NSInteger)mode {
     mode = MIN(MAX(mode, 0), 2);
     _minimalSizeMode = mode;
