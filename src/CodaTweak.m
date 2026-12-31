@@ -7770,12 +7770,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)favCensusOnPlayerOpenIfNeeded {
     if ([self favEmptyTreeVerdict] != 0) return;
     if (self.favPlayerCensusScheduled) return;
-    if (!CodaResolvePlayerAddresses()) return;
+    // v3.0 formal: every silent return logs its reason (throttled:
+    // same reason at most once per 5s) so a missing record is
+    // diagnosable from the exported log.
+    static NSString *lastReason = nil;
+    static CFAbsoluteTime lastReasonTime = 0;
+    void (^logReason)(NSString *) = ^(NSString *reason) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if ([reason isEqualToString:lastReason] && now - lastReasonTime < 5.0) return;
+        lastReason = [reason copy];
+        lastReasonTime = now;
+        [self diagLog:@"FG fav census phase=player-open skipped reason=%@", reason];
+    };
+    if (!CodaResolvePlayerAddresses()) { logReason(@"resolve-player-addresses-failed"); return; }
     uintptr_t addr = CodaResolveShowNowPlayingAddress();
-    if (!addr) return;
+    if (!addr) { logReason(@"show-now-playing-address-zero"); return; }
     id svc = CodaPlayerServiceInstance();
-    if (!svc || !CodaIsValidPlayerService(svc)) return;
-    if (!CodaPlayerShowNowPlaying(addr, svc)) return;
+    if (!svc) { logReason(@"player-service-nil"); return; }
+    if (!CodaIsValidPlayerService(svc)) { logReason(@"player-service-invalid"); return; }
+    if (!CodaPlayerShowNowPlaying(addr, svc)) { logReason(@"show-now-playing-false"); return; }
     self.favPlayerCensusScheduled = YES;
     [self diagLog:@"FG fav census phase=player-open scheduled"];
     __weak typeof(self) weakSelf = self;
