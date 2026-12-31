@@ -9660,7 +9660,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // flag temporarily clear, flag restored after; in-app
     // modal behaviour (owner-confirmed good) unchanged.
     BOOL fgPresented = presentedRoots.count > 0 &&
-        [reason isEqualToString:@"foreground"];
+        ([reason isEqualToString:@"foreground"] ||
+         [reason isEqualToString:@"fg-presented-retry"]);
     if ((presentedRoots.count == 0 || fgPresented) &&
         (fgPresented || postHealTabRerender ||
          self.customBgPendingRerender ||
@@ -9706,15 +9707,40 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             CodaCustomBgPresentedOpaque = savedOpaque;
             UIViewController *pvc2 =
                 window.rootViewController.presentedViewController;
-            [self diagLog:@"FG custom-bg fg-presented presented=%@ opaqueBefore=%d opaqueAfter=%d sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f rerender=1",
+            [self diagLog:@"FG custom-bg fg-presented reason=%@ presented=%@ opaqueBefore=%d opaqueAfter=%d sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f rerender=1",
+                reason ?: @"-",
                 pvc2 ? CodaShortClassName([pvc2 class]) : @"nil",
                 (int)savedOpaque, (int)CodaCustomBgPresentedOpaque,
                 sysBefore, sysAfter];
-            if (self.diagLogEnabled) {
+            if (self.diagLogEnabled)
                 [self customBgDisplayCheckWithReason:@"fg-presented"];
+            // test30 strengthen: owner visual verdict bg still
+            // drops on modal+fg return; momentary clear loses
+            // to SwiftUI re-render after fg with flag restored.
+            // Bounded retries over first seconds while still
+            // presented, each logged above; final delayed
+            // check proves persistence. Only foreground
+            // schedules retries (retry reason does not).
+            if ([reason isEqualToString:@"foreground"]) {
                 __weak typeof(self) weakSelf = self;
+                NSTimeInterval retryDelays[] = {0.1, 0.3, 0.6, 1.0, 1.5, 2.5};
+                for (int i = 0; i < 6; i++) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                        (int64_t)(retryDelays[i] * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) strongSelf = weakSelf;
+                        if (!strongSelf) return;
+                        UIWindow *w = [strongSelf hostWindow] ?:
+                                      [strongSelf keyWindow];
+                        if (!w.rootViewController.presentedViewController) {
+                            [strongSelf diagLog:@"FG custom-bg fg-presented-retry skipped reason=not-presented"];
+                            return;
+                        }
+                        [strongSelf scheduleCustomBackgroundApply:@"fg-presented-retry" force:YES];
+                    });
+                }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(0.5 * NSEC_PER_SEC)),
+                    (int64_t)(3.2 * NSEC_PER_SEC)),
                     dispatch_get_main_queue(), ^{
                     if (weakSelf.diagLogEnabled)
                         [weakSelf customBgDisplayCheckWithReason:@"fg-presented-delayed"];
