@@ -3037,8 +3037,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL minimalFavButtonEnabled;
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
-@property (nonatomic, assign) BOOL favSheetDirectPrePlayer; // test33: sheet direct, player not opened
-@property (nonatomic, assign) BOOL customBgResignedActive; // test33: resign without background (Control Center)
+@property (nonatomic, assign) BOOL customBgResignedActive; // test34: resign without background (Control Center)
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
 @property (nonatomic, assign) BOOL minimalShrinkEnabled;
 @property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
@@ -3739,7 +3738,6 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy;
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
 - (void)customBgDisplayCheckWithReason:(NSString *)reason;
-- (NSString *)customBgCoverEvidenceKind;
 - (void)customBgScheduleDelayedDisplayCheck:(NSString *)reason;
 - (void)customBgHealStuckPresentedOpaqueWithReason:(NSString *)reason;
 - (void)customBgScheduleOpaqueHealWithReason:(NSString *)reason;
@@ -7364,21 +7362,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                     usingBlock:^(NSNotification *note) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.enabled) return;
+            BOOL resign = [note.name isEqualToString:
+                UIApplicationWillResignActiveNotification];
+            strongSelf.customBgResignedActive = resign;
             [strongSelf diagLog:@"FG breadcrumb app-state %@",
-                [note.name isEqualToString:
-                    UIApplicationWillResignActiveNotification]
-                    ? @"resign-active" : @"background"];
+                resign ? @"resign-active" : @"background"];
             [strongSelf removeAllPluginHostsForLandscape:
                 [note.name isEqualToString:
                     UIApplicationWillResignActiveNotification]
                     ? @"resign-active" : @"background"];
-            // test33: Control Center / notification resign
-            // without full background drops bg for seconds.
-            strongSelf.customBgResignedActive =
-                [note.name isEqualToString:
-                    UIApplicationWillResignActiveNotification];
         }];
     }
+    // test34: Control Center return (resignActive without
+    // background + becomeActive) triggers same fg-presented
+    // retry/heal sequence as foreground. Background return
+    // clears flag in DidEnterBackground, no double.
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIApplicationDidBecomeActiveNotification
                     object:nil
@@ -7388,9 +7386,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (!strongSelf || !strongSelf.enabled) return;
         if (!strongSelf.customBgResignedActive) return;
         strongSelf.customBgResignedActive = NO;
-        if (![strongSelf isPortraitInterface]) return;
         [strongSelf diagLog:@"FG custom-bg control-center-return"];
-        [strongSelf scheduleCustomBackgroundApply:@"control-center-return" force:YES];
+        [strongSelf scheduleCustomBackgroundApply:@"foreground" force:YES];
+        [strongSelf customBgScheduleOpaqueHealWithReason:@"foreground"];
     }];
 }
 
@@ -7671,16 +7669,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation];
-    // test34: pre-player census cannot distinguish owner
-    // current page (deep scan elements=2 labels=0, test33 log
-    // misdetected empty 9 gens) from friend truly empty tree.
-    // Enter player first; early empty detection in player
-    // (labels none on two settled scans) -> dismiss + sheet.
-    [self favOpenPlayerPanelGeneration:generation tapTime:tapTime];
-}
-- (void)favOpenPlayerPanelGeneration:(NSInteger)generation
-                             tapTime:(CFAbsoluteTime)tapTime {
-    self.favSheetDirectPrePlayer = NO;
     UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
     CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
                                          CGRectGetHeight(window.bounds) - 60.0)
@@ -7776,6 +7764,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // this tick's fresh scan decides: still open = skip,
     // gone = activate below. Early star line above keeps
     // the stale selected=1/retry=0 visible in the log.
+    // test34 early empty-tree detection in player: owner
+    // current page deep scan elements=2 labels=0 (test33
+    // pre-player census misdetected empty); friend player
+    // scan labels=(none) starFound=0 retries15/2.33s.
+    // Two settled player scans zero labels + no star ->
+    // dismiss player + sheet, total <0.6s. Owner player
+    // scan finds star label at retry1, unchanged.
     BOOL emptyScan = (!star && labels.count == 0);
     if (retry <= 3) {
         [self diagLog:@"FG fav census phase=player retry=%ld labels=%ld starFound=%d emptyScan=%d emptyScans=%ld elapsed=%.2f gen=%ld",
@@ -7902,24 +7897,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // not shown is ambiguous -- no sheet, stay on player page
     // for manual star tap, log distinction.
     if (!everFound && activates == 0) {
-        [self diagLog:@"FG fav fallback route=presenter-sheet reason=ax-star-not-found emptyTree=1 prePlayer=0 elapsed=%.2f gen=%ld",
-            elapsed, (long)generation];
-        // Sheet presented behind player is invisible (friend
-        // video): dismiss player first, then sheet.
-        UIViewController *top = [self favTopPresentedController];
-        UIWindow *win = [self hostWindow] ?: [self keyWindow];
-        if (top && top != win.rootViewController) {
-            [self diagLog:@"FG fav sheet dismiss-player top=%@ elapsed=%.2f gen=%ld",
-                CodaShortClassName([top class]), elapsed, (long)generation];
-            __weak typeof(self) weakSelf = self;
-            [top dismissViewControllerAnimated:NO completion:^{
-                [weakSelf diagLog:@"FG fav sheet player-dismissed elapsed=%.2f gen=%ld",
-                    CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
-                [weakSelf favSheetAttempt:1 generation:generation tapTime:tapTime];
-            }];
-        } else {
-            [self favSheetAttempt:1 generation:generation tapTime:tapTime];
-        }
+        [self diagLog:@"FG fav fallback route=presenter-sheet reason=ax-star-not-found gen=%ld",
+            (long)generation];
+        [self favSheetAttempt:1 generation:generation tapTime:tapTime];
     } else {
         [self diagLog:@"FG fav fallback manual-star reason=star-found-panel-not-shown gen=%ld",
             (long)generation];
@@ -7954,10 +7934,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG fav fallback manual-star reason=sheet-%@ gen=%ld",
         result == -1 ? @"no-current-track" : (fail ?: @"route-unavailable"),
         (long)generation];
-    if (self.favSheetDirectPrePlayer) {
-        self.favSheetDirectPrePlayer = NO;
-        [self favOpenPlayerPanelGeneration:generation tapTime:tapTime];
-    }
 }
 - (void)favSheetVerify:(NSInteger)attempt
             generation:(NSInteger)generation
@@ -7971,8 +7947,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (long)attempt, (int)presented,
         top ? CodaShortClassName([top class]) : @"-", elapsed, (long)generation];
     if (presented) {
-        [self diagLog:@"FG fav result route=presenter-sheet panelShown=1 topmost=1 top=%@ elapsed=%.2f gen=%ld",
-            CodaShortClassName([top class]), elapsed, (long)generation];
+        [self diagLog:@"FG fav result route=presenter-sheet panelShown=1 gen=%ld",
+            (long)generation];
         return;
     }
     if (attempt < 2) {
@@ -7981,10 +7957,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     [self diagLog:@"FG fav fallback manual-star reason=no-sheet-presented gen=%ld",
         (long)generation];
-    if (self.favSheetDirectPrePlayer) {
-        self.favSheetDirectPrePlayer = NO;
-        [self favOpenPlayerPanelGeneration:generation tapTime:tapTime];
-    }
 }
 - (void)setMinimalSizeMode:(NSInteger)mode {
     mode = MIN(MAX(mode, 0), 2);
@@ -9460,83 +9432,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 
-
-/// test33: cover evidence only — topmost page-sized opaque
-/// base / SwiftUI drawing layer above the image, presented
-/// roots excluded (same walk as the display check). nil =
-/// nothing covers the image, bg is actually showing even
-/// when presentedOpaque/sysBgAlpha=1 (normal under modal).
-- (NSString *)customBgCoverEvidenceKind {
-    UIWindow *window = [self hostWindow] ?: [self keyWindow];
-    if (!window || !window.rootViewController) return nil;
-    UIImageView *img = self.customBgImageView;
-    NSMutableArray<UIView *> *presentedRoots = [NSMutableArray array];
-    for (UIViewController *vc =
-             window.rootViewController.presentedViewController;
-         vc; vc = vc.presentedViewController) {
-        if (vc.view) [presentedRoots addObject:vc.view];
-    }
-    CGPoint centre = CGPointMake(window.bounds.size.width / 2.0,
-                                 window.bounds.size.height / 2.0);
-    NSMutableArray<UIView *> *stack = [NSMutableArray array];
-    for (UIView *sub in window.subviews) {
-        if (sub == img || sub == self.customBgBlurPreviewView ||
-            sub == self.customBgPanel) continue;
-        if ([presentedRoots containsObject:sub]) continue;
-        [stack addObject:sub];
-    }
-    NSInteger visited = 0;
-    while (stack.count > 0 && visited < 2500) {
-        UIView *view = stack.lastObject;
-        [stack removeLastObject];
-        visited++;
-        if (view.hidden || view.alpha < 0.02) continue;
-        NSString *cls = NSStringFromClass([view class]);
-        if (view == self.barHost || view == self.drawnHost ||
-            view == self.customBgPanel ||
-            [view isKindOfClass:[UITableViewCell class]] ||
-            [view isKindOfClass:[UICollectionViewCell class]] ||
-            [view isKindOfClass:[UIControl class]] ||
-            [view isKindOfClass:[UILabel class]] ||
-            [view isKindOfClass:[UINavigationBar class]] ||
-            [view isKindOfClass:[UITabBar class]] ||
-            [view isKindOfClass:[UIToolbar class]] ||
-            [cls hasPrefix:@"CodaPassthrough"] ||
-            [cls hasPrefix:@"CodaMarquee"] ||
-            [cls hasPrefix:@"CodaBarHost"] ||
-            [cls containsString:@"Alert"]) {
-            continue;
-        }
-        CGRect frameInWin = [view convertRect:view.bounds
-                                       toView:window];
-        BOOL pageSized =
-            frameInWin.size.width >= window.bounds.size.width * 0.85 &&
-            frameInWin.size.height >= window.bounds.size.height * 0.5 &&
-            CGRectContainsPoint(frameInWin, centre);
-        if (pageSized) {
-            UIColor *bg = view.backgroundColor;
-            UIColor *layerBg = view.layer.backgroundColor
-                ? [UIColor colorWithCGColor:view.layer.backgroundColor]
-                : nil;
-            BOOL base = [self customBgColorIsSystemBase:bg
-                                                  trait:window.traitCollection] ||
-                        [self customBgColorIsSystemBase:layerBg
-                                                  trait:window.traitCollection];
-            BOOL drawing = [cls containsString:@"Drawing"] ||
-                           [cls containsString:@"Graphics"];
-            if (base || drawing)
-                return base ? @"base" : @"drawing";
-        }
-        for (UIView *sub in view.subviews) {
-            if (sub == img || sub == self.customBgBlurPreviewView)
-                continue;
-            if ([presentedRoots containsObject:sub]) continue;
-            [stack addObject:sub];
-        }
-    }
-    return nil;
-}
-
 /// v3.0 test17 diagnostic (owner: custom bg sometimes not
 /// displayed until a tab switch, but the test16 log could not
 /// prove it — every apply line said ready=1). Records the
@@ -9764,21 +9659,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 reason ?: @"-", blocked,
                 CFAbsoluteTimeGetCurrent() -
                     CodaCustomBgPresentedOpaqueSince];
-        return;
-    }
-    // test33: dismiss white flash — heal rerender (style
-    // flip) flashes when bg was already showing. Immediate/
-    // dismiss heal with no cover evidence: clear flag only,
-    // no rerender. Heartbeat/page-appear heal unchanged
-    // (settled test18/19 stuck-black recovery).
-    if (([reason containsString:@"immediate"] ||
-         [reason containsString:@"dismiss"]) &&
-        ![self customBgCoverEvidenceKind]) {
-        CodaCustomBgPresentedOpaque = NO;
-        [self diagLog:@"FG custom-bg opaque-heal-skipped reason=%@ skipped=bg-ok rerender=0 flagAge=%.2fs",
-            reason ?: @"-",
-            CFAbsoluteTimeGetCurrent() -
-                CodaCustomBgPresentedOpaqueSince];
         return;
     }
     CGFloat sysBefore = -1;
@@ -10098,48 +9978,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // this cell only: foreground+presented rerenders with
     // flag temporarily clear, flag restored after; in-app
     // modal behaviour (owner-confirmed good) unchanged.
-    // test33: owner video — fg return first frame bg normal,
-    // test30 immediate rerender+retries flash it away and
-    // back. Foreground+presented: check first, no rerender;
-    // debounce checks below rerender only on cover evidence.
-    BOOL fgForegroundPresented =
-        [reason isEqualToString:@"foreground"] ||
-        [reason isEqualToString:@"control-center-return"];
-    BOOL fgPresented =
-        [reason isEqualToString:@"fg-presented-retry"] &&
-        [self customBgCoverEvidenceKind] != nil;
-    if (fgForegroundPresented) {
-        // Debounce: first frame is normal; wait, then
-        // rerender only if a cover actually appeared.
-        [self diagLog:@"FG custom-bg fg-check-first reason=%@ verdict=wait presented=%@ rerender=0",
-            reason ?: @"-",
-            window.rootViewController.presentedViewController
-                ? CodaShortClassName([window.rootViewController.presentedViewController class])
-                : @"nil"];
-        __weak typeof(self) weakSelf = self;
-        NSTimeInterval checkDelays[] = {0.5, 1.2, 2.5};
-        for (int i = 0; i < 3; i++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(checkDelays[i] * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                UIWindow *w = [strongSelf hostWindow] ?:
-                              [strongSelf keyWindow];
-                (void)w;
-                NSString *cover =
-                    [strongSelf customBgCoverEvidenceKind];
-                if (!cover) {
-                    if (i == 0)
-                        [strongSelf diagLog:@"FG custom-bg fg-check verdict=bg-ok skipped=bg-ok rerender=0"];
-                    return;
-                }
-                [strongSelf diagLog:@"FG custom-bg fg-check verdict=dropped cover=%@ rerender=1",
-                    cover];
-                [strongSelf scheduleCustomBackgroundApply:@"fg-presented-retry" force:YES];
-            });
-        }
-    }
+    BOOL fgPresented = presentedRoots.count > 0 &&
+        ([reason isEqualToString:@"foreground"] ||
+         [reason isEqualToString:@"fg-presented-retry"]);
     if ((presentedRoots.count == 0 || fgPresented) &&
         (fgPresented || postHealTabRerender ||
          self.customBgPendingRerender ||
@@ -10192,6 +10033,38 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 sysBefore, sysAfter];
             if (self.diagLogEnabled)
                 [self customBgDisplayCheckWithReason:@"fg-presented"];
+            // test30 strengthen: owner visual verdict bg still
+            // drops on modal+fg return; momentary clear loses
+            // to SwiftUI re-render after fg with flag restored.
+            // Bounded retries over first seconds while still
+            // presented, each logged above; final delayed
+            // check proves persistence. Only foreground
+            // schedules retries (retry reason does not).
+            if ([reason isEqualToString:@"foreground"]) {
+                __weak typeof(self) weakSelf = self;
+                NSTimeInterval retryDelays[] = {0.1, 0.3, 0.6, 1.0, 1.5, 2.5};
+                for (int i = 0; i < 6; i++) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                        (int64_t)(retryDelays[i] * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) strongSelf = weakSelf;
+                        if (!strongSelf) return;
+                        UIWindow *w = [strongSelf hostWindow] ?:
+                                      [strongSelf keyWindow];
+                        if (!w.rootViewController.presentedViewController) {
+                            [strongSelf diagLog:@"FG custom-bg fg-presented-retry skipped reason=not-presented"];
+                            return;
+                        }
+                        [strongSelf scheduleCustomBackgroundApply:@"fg-presented-retry" force:YES];
+                    });
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(3.2 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    if (weakSelf.diagLogEnabled)
+                        [weakSelf customBgDisplayCheckWithReason:@"fg-presented-delayed"];
+                });
+            }
         }
     }
     NSInteger tab = self.tabBarController
