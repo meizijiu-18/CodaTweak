@@ -2079,6 +2079,146 @@ static NSInteger CodaPresenterOpenCurrentTrack(NSString **outFail) {
     return 1;
 }
 
+
+/// v3.0 test23 probe (owner log 2026-12-31: no-track-setter).
+/// Official 0.1.7 source TrackList.swift:1069: @MainActor final
+/// class AddToPlaylistPresenter: ObservableObject { static let
+/// shared; @Published var track: Track? }. Local inspection of the
+/// 0.1.8-beta2 CodaIOS symtab: shared storage, track getter (vg),
+/// metadata and _track backing descriptor exist, but NO track
+/// setter (vs) symbol — the @Published setter was inlined /
+/// internalised under WMO, and PlayerService.currentTrack getter
+/// mangles AA0F0V, not the AA5TrackV test22 searched. No callable
+/// setter is known, and a direct _track field write would guess
+/// the Published storage offset, so test23 is probe-only: dump
+/// bounded matching symbols + candidate hit/miss + presenter
+/// instance words once per launch, then fall back to player page.
+/// AX route stays off. Getter calls below use symbols verified
+/// present in the beta2 symtab, same sret ABI as test22 design;
+/// only the Optional tag (nil / non-nil) is logged.
+static BOOL gPresenterProbeDone = NO;
+static NSString *CodaPresenterProbeTag(uintptr_t getter, id selfObj) {
+    uintptr_t trackMetaAddr = CodaLookupSymbolInMainBinary(
+        "_$s8CodaCore5TrackVMa");
+    if (!getter || !selfObj || !trackMetaAddr) return @"unavailable";
+    typedef void *(*CodaMetadataAccessorFn)(long);
+    void *trackMeta = ((CodaMetadataAccessorFn)trackMetaAddr)(0);
+    typedef void *(*CodaOptionalMetaFn)(void *);
+    CodaOptionalMetaFn optMetaFn = (CodaOptionalMetaFn)
+        dlsym(RTLD_DEFAULT, "swift_getOptionalTypeMetadata");
+    if (!trackMeta || !optMetaFn) return @"unavailable";
+    void *optMeta = optMetaFn(trackMeta);
+    if (!optMeta) return @"unavailable";
+    void **vwt = ((void **)optMeta)[-1];
+    size_t size = ((size_t *)vwt)[7];
+    if (size == 0 || size > 8192) return @"bad-size";
+    void *buffer = calloc(1, size + 16);
+    CodaSwiftCallSRet(getter, selfObj, buffer);
+    typedef unsigned (*CodaEnumTagFn)(void *, unsigned, void *);
+    unsigned tag = ((CodaEnumTagFn)vwt[5])(buffer, 1, optMeta);
+    typedef void (*CodaDestroyFn)(void *, void *);
+    ((CodaDestroyFn)vwt[0])(buffer, optMeta);
+    free(buffer);
+    return tag == 0 ? @"non-nil" : @"nil";
+}
+static NSArray<NSString *> *CodaPresenterProbeLines(void) {
+    if (gPresenterProbeDone) return @[];
+    gPresenterProbeDone = YES;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    static const char *candidates[] = {
+        "_$s8CodaCore22AddToPlaylistPresenterC6sharedACvpZ",
+        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvg",
+        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvs",
+        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvpACTK",
+        "_$s8CodaCore22AddToPlaylistPresenterCMa",
+        "_$s8CodaCore13PlayerServiceC12currentTrackAA0F0VSgvg",
+        "_$s8CodaCore13PlayerServiceC12currentTrackAA5TrackVSgvg",
+        "_$s8CodaCore5TrackVMa",
+    };
+    for (NSUInteger i = 0; i < sizeof(candidates)/sizeof(candidates[0]); i++) {
+        uintptr_t addr = CodaLookupSymbolInMainBinary(candidates[i]);
+        [lines addObject:[NSString stringWithFormat:
+            @"FG fav probe candidate hit=%d seg=%@ sym=%s",
+            (int)(addr != 0),
+            addr ? (CodaAddressIsInTextSegment(addr) ? @"text" :
+                    CodaAddressIsInDataSegment(addr) ? @"data" : @"other")
+                 : @"-",
+            candidates[i]]];
+    }
+    const struct nlist_64 *symbols = NULL;
+    const char *strings = NULL;
+    uint32_t count = 0, strsize = 0;
+    uintptr_t slide = 0;
+    if (CodaMainBinarySymtab(&symbols, &strings, &count, &strsize, &slide)) {
+        static const char *needles[] = {
+            "AddToPlaylistPresenter", "playlistTrack", "AddToPlaylistSheet",
+        };
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        NSUInteger emitted = 0;
+        for (uint32_t i = 0; i < count && emitted < 60; i++) {
+            const struct nlist_64 *nl = &symbols[i];
+            if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
+            if (nl->n_value == 0 || nl->n_sect == 0) continue;
+            const char *name = strings + nl->n_un.n_strx;
+            if (strlen(name) > 160) continue;
+            BOOL match = NO;
+            for (NSUInteger k = 0; k < 3; k++)
+                if (strstr(name, needles[k])) { match = YES; break; }
+            if (!match) continue;
+            NSString *ns = [NSString stringWithUTF8String:name];
+            if ([seen containsObject:ns]) continue;
+            [seen addObject:ns];
+            [lines addObject:[NSString stringWithFormat:
+                @"FG fav probe sym %@", ns]];
+            emitted++;
+        }
+        [lines addObject:[NSString stringWithFormat:
+            @"FG fav probe sym-dump emitted=%lu cap=60",
+            (unsigned long)emitted]];
+    } else {
+        [lines addObject:@"FG fav probe symtab unavailable"];
+    }
+    uintptr_t storage = CodaLookupSymbolInMainBinary(candidates[0]);
+    uintptr_t meta = CodaLookupSymbolInMainBinary(candidates[4]);
+    id presenter = nil;
+    if (storage && CodaAddressIsInDataSegment(storage)) {
+        void *raw = *(void **)storage;
+        presenter = raw ? (__bridge id)raw : nil;
+    }
+    BOOL valid = NO;
+    if (presenter && meta && CodaAddressIsInTextSegment(meta)) {
+        typedef void *(*CodaMetadataAccessorFn)(long);
+        void *expected = ((CodaMetadataAccessorFn)meta)(0);
+        uintptr_t p = (uintptr_t)presenter;
+        valid = expected && (*(void **)p == expected ||
+                             *(void **)(p + 8) == expected);
+    }
+    [lines addObject:[NSString stringWithFormat:
+        @"FG fav probe presenter present=%d valid=%d track=%@",
+        (int)(presenter != nil), (int)valid,
+        valid ? CodaPresenterProbeTag(
+            CodaLookupSymbolInMainBinary(candidates[1]), presenter)
+              : @"unavailable"]];
+    if (valid) {
+        uintptr_t *words = (uintptr_t *)presenter;
+        NSMutableString *dump = [NSMutableString string];
+        for (int i = 0; i < 16; i++)
+            [dump appendFormat:@"%s%lx", i ? "," : "",
+                (unsigned long)words[i]];
+        [lines addObject:[NSString stringWithFormat:
+            @"FG fav probe presenter-words %@", dump]];
+    }
+    id svc = nil;
+    if (CodaResolvePlayerAddresses()) svc = CodaPlayerServiceInstance();
+    [lines addObject:[NSString stringWithFormat:
+        @"FG fav probe currentTrack=%@",
+        (svc && CodaIsValidPlayerService(svc))
+            ? CodaPresenterProbeTag(
+                CodaLookupSymbolInMainBinary(candidates[5]), svc)
+            : @"unavailable"]];
+    return lines;
+}
+
 /// PUBLISHER-SEND TEST BUILD: resolve the mini-player tap closure's
 /// runtime address, once. Shape-match (like advanceToNext): the
 /// file hash in the mangled name may change between builds, so match
@@ -5274,7 +5414,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版22";
+    self.title = @"CodaTweak v3.0 测试版23";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7343,10 +7483,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // then open the player page so the star can be tapped manually.
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+presenter-direct",
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+presenter-probe",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation];
+    for (NSString *line in CodaPresenterProbeLines())
+        [self diagLog:@"%@", line];
     [self favDirectAttempt:1 generation:generation tapTime:tapTime];
 }
 
