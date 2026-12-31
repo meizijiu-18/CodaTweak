@@ -9348,19 +9348,47 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (![self isPortraitInterface]) return;
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
     if (!window || !window.rootViewController) return;
-    if (window.rootViewController.presentedViewController) return;
-    if (self.tabBarController.presentedViewController) return;
-    if (self.tabBarController.selectedViewController
-            .presentedViewController) return;
+    // test30: log why immediate heal missed (fg-return case:
+    // ~1s heartbeat delay owner saw). Blocked lines only for
+    // immediate/dismiss/page-appear reasons, not heartbeat.
+    BOOL logBlocked = [reason containsString:@"immediate"] ||
+        [reason containsString:@"dismiss"] ||
+        [reason isEqualToString:@"page-appear"];
+    NSString *blocked = nil;
+    if (window.rootViewController.presentedViewController)
+        blocked = @"root-presented";
+    else if (self.tabBarController.presentedViewController)
+        blocked = @"tab-presented";
+    else if (self.tabBarController.selectedViewController
+            .presentedViewController)
+        blocked = @"selected-presented";
+    if (blocked) {
+        if (logBlocked)
+            [self diagLog:@"FG custom-bg opaque-heal-blocked reason=%@ blocked=%@ flagAge=%.2fs",
+                reason ?: @"-", blocked,
+                CFAbsoluteTimeGetCurrent() -
+                    CodaCustomBgPresentedOpaqueSince];
+        return;
+    }
+    CGFloat sysBefore = -1;
+    UIColor *sb = [[UIColor systemBackgroundColor]
+        resolvedColorWithTraitCollection:window.traitCollection];
+    if (sb) [sb getRed:NULL green:NULL blue:NULL alpha:&sysBefore];
     CodaCustomBgPresentedOpaque = NO;
+    CGFloat sysAfter = -1;
+    UIColor *sa = [[UIColor systemBackgroundColor]
+        resolvedColorWithTraitCollection:window.traitCollection];
+    if (sa) [sa getRed:NULL green:NULL blue:NULL alpha:&sysAfter];
     // The heal apply rerenders immediately, but if it lands
     // while the page is offscreen/transitioning the baked
     // opaque SwiftUI base survives; arm one more rerender
     // for the next tab-switch/page-appear apply. Heal
     // timing/guards unchanged (settled test18/19).
     self.customBgPendingTabRerender = YES;
-    [self diagLog:@"FG custom-bg opaque-heal reason=%@ presented=nil opaqueWas=1 rerender=1 pendingTabRerender=1",
-        reason ?: @"-"];
+    [self diagLog:@"FG custom-bg opaque-heal reason=%@ presented=nil opaqueWas=1 rerender=1 pendingTabRerender=1 flagAge=%.2fs sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f",
+        reason ?: @"-",
+        CFAbsoluteTimeGetCurrent() -
+            CodaCustomBgPresentedOpaqueSince, sysBefore, sysAfter];
     [self scheduleCustomBackgroundApply:@"opaque-heal" force:YES];
 }
 
@@ -21813,6 +21841,18 @@ static BOOL CodaLensIsIntType(char t) {
             customBgDisplayCheckWithReason:@"panel-dismiss-willappear"];
         [[CodaTweakManager sharedManager]
             customBgScheduleDelayedDisplayCheck:@"panel-dismiss-delayed"];
+        // test30: heal at dismissal completion, not ~1s
+        // heartbeat (owner: bg returns ~1s after modal exit
+        // in fg-return case; immediate modal-exit heal missed
+        // because presented chain still non-nil / appearance
+        // freeze state reset by fg). Completion fires when
+        // chain is empty; heal guards recheck synchronously.
+        [self.transitionCoordinator animateAlongsideTransition:nil
+            completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            if (ctx.isCancelled) return;
+            [[CodaTweakManager sharedManager]
+                customBgHealStuckPresentedOpaqueWithReason:@"dismiss-complete"];
+        }];
     }
     // v2.6 test3: presented pages (settings) keep stock text
     // colour; the page underneath gets the luminance verdict
