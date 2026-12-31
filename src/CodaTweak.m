@@ -9680,7 +9680,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG custom-bg opaque-heal reason=%@ presented=nil opaqueWas=1 rerender=1 pendingTabRerender=1 flagAge=%.2fs sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f",
         reason ?: @"-",
         CFAbsoluteTimeGetCurrent() -
-            CodaCustomBgPresentedOpaqueSince, sysBefore, sysAfter, (long)suspect, (long)cleared];
+            CodaCustomBgPresentedOpaqueSince, sysBefore, sysAfter];
     [self scheduleCustomBackgroundApply:@"opaque-heal" force:YES];
 }
 
