@@ -963,6 +963,7 @@ static NSString * const kMinimalCircularCoverDefaultsKey = @"CodaTweakMinimalCir
 // author config ON). Star left of play button, state from
 // MPRemoteCommandCenter likeCommand.isActive.
 static NSString * const kMinimalFavButtonDefaultsKey = @"CodaTweakMinimalFavButton";
+static NSString * const kFavEmptyTreeVerdictDefaultsKey = @"CodaTweakFavEmptyTreeVerdict";
 static NSString * const kMinimalSmallDefaultsKey = @"CodaTweakMinimalSmall";
 static NSString * const kMinimalShrinkDefaultsKey = @"CodaTweakMinimalShrinkOnScroll";
 // v3.0 test5: 极简 size three-way 0=常规 1=小号 2=下滑缩小
@@ -5582,7 +5583,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版37";
+    self.title = @"CodaTweak v3.0 测试版38";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7660,16 +7661,44 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (b.tracking) [b cancelTrackingWithEvent:nil];
     }
 }
+// test38 cached empty-tree verdict: 0 unknown, 1 empty,
+/// 2 non-empty. Persisted so empty-tree devices go direct
+/// to sheet after first player census, across relaunch.
+- (NSInteger)favEmptyTreeVerdict {
+    return [[NSUserDefaults standardUserDefaults]
+        integerForKey:kFavEmptyTreeVerdictDefaultsKey];
+}
+- (void)favStoreEmptyTreeVerdict:(NSInteger)verdict
+                          source:(NSString *)source
+                      generation:(NSInteger)generation {
+    if ([self favEmptyTreeVerdict] == verdict) return;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setInteger:verdict forKey:kFavEmptyTreeVerdictDefaultsKey];
+    [d synchronize];
+    [self diagLog:@"FG fav verdict store=%@ source=%@ gen=%ld",
+        verdict == 1 ? @"empty" : verdict == 2 ? @"non-empty" : @"unknown",
+        source, (long)generation];
+}
 - (void)favButtonTapped:(id)sender {
     // v3.0 test18 diagnostic: tap entry, so a failure log
     // separates "tap never entered fav path" (no line) from
     // star-search / activate / panel-detection failures.
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-panel-first",
+    NSInteger verdict = [self favEmptyTreeVerdict];
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=%@ verdict=%@ verdictSource=%@",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
-        self.lastTrackTitle ?: @"", (long)generation];
+        self.lastTrackTitle ?: @"", (long)generation,
+        verdict == 1 ? @"presenter-sheet-direct" : @"ax-panel-first",
+        verdict == 1 ? @"empty" : verdict == 2 ? @"non-empty" : @"unknown",
+        verdict == 0 ? @"none" : @"cache"];
+    if (verdict == 1) {
+        [self diagLog:@"FG fav fallback route=presenter-sheet reason=cached-empty-tree emptyTree=1 prePlayer=1 elapsed=%.2f gen=%ld",
+            CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
+        [self favSheetAttempt:1 generation:generation tapTime:tapTime];
+        return;
+    }
     UIWindow *window = self.middleCapsule.window ?: [self hostWindow];
     CGPoint point = window ? CGPointMake(CGRectGetMidX(window.bounds),
                                          CGRectGetHeight(window.bounds) - 60.0)
@@ -7789,6 +7818,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [self diagLog:@"FG fav labels (none)"];
             [self diagLog:@"FG fav fallback route=presenter-sheet reason=empty-ax-tree emptyTree=1 prePlayer=0 elapsed=%.2f gen=%ld",
                 elapsed, (long)generation];
+            [self favStoreEmptyTreeVerdict:1 source:@"player-census" generation:generation];
             UIViewController *top = [self favTopPresentedController];
             UIWindow *win = [self hostWindow] ?: [self keyWindow];
             if (top && top != win.rootViewController) {
@@ -7813,6 +7843,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL verdictReady = elapsed >= 0.15 && retry >= 1 &&
         (presentedUp || retry >= 7);
     if (panelOpen && verdictReady) {
+        [self favStoreEmptyTreeVerdict:2 source:@"player-panel" generation:generation];
         [self diagLog:@"FG fav result route=ax-panel starFound=%d panelAlreadyOpen=%d activated=%d panelShown=1 retries=%ld activates=%ld panelSource=%@ elapsed=%.2f",
             (int)(star != nil || starFound), (int)(!activated), (int)activated, (long)retry, (long)activates, panelSource, elapsed];
         return;
@@ -7902,6 +7933,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             (long)generation];
         [self favSheetAttempt:1 generation:generation tapTime:tapTime];
     } else {
+        [self favStoreEmptyTreeVerdict:2 source:@"player-star-found" generation:generation];
         [self diagLog:@"FG fav fallback manual-star reason=star-found-panel-not-shown gen=%ld",
             (long)generation];
     }
@@ -7935,6 +7967,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG fav fallback manual-star reason=sheet-%@ gen=%ld",
         result == -1 ? @"no-current-track" : (fail ?: @"route-unavailable"),
         (long)generation];
+    [self favStoreEmptyTreeVerdict:0 source:@"sheet-failed" generation:generation];
 }
 - (void)favSheetVerify:(NSInteger)attempt
             generation:(NSInteger)generation
@@ -7958,6 +7991,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     [self diagLog:@"FG fav fallback manual-star reason=no-sheet-presented gen=%ld",
         (long)generation];
+    [self favStoreEmptyTreeVerdict:0 source:@"sheet-not-presented" generation:generation];
 }
 - (void)setMinimalSizeMode:(NSInteger)mode {
     mode = MIN(MAX(mode, 0), 2);
