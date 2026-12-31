@@ -3040,6 +3040,7 @@ static void collectAccessibleElementsInView(UIView *view,
 - (NSInteger)favEmptyTreeVerdict; // test42 settings route caption
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
+@property (nonatomic, assign) BOOL favPlayerCensusScheduled;
 @property (nonatomic, assign) BOOL customBgResignedActive; // test34: resign without background (Control Center)
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
 @property (nonatomic, assign) BOOL minimalShrinkEnabled;
@@ -7761,6 +7762,70 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG fav verdict store=%@ source=%@ gen=%ld",
         verdict == 1 ? @"empty" : verdict == 2 ? @"non-empty" : @"unknown",
         source, (long)generation];
+}
+/// v3.0 formal update (owner): census on first player-page
+/// open, not first star tap. No cached verdict + official
+/// showNowPlaying true -> two settled scans; labels/star =
+/// page(2), empty = sheet(1). Recorded verdict never rechecked.
+- (void)favCensusOnPlayerOpenIfNeeded {
+    if ([self favEmptyTreeVerdict] != 0) return;
+    if (self.favPlayerCensusScheduled) return;
+    if (!CodaResolvePlayerAddresses()) return;
+    uintptr_t addr = CodaResolveShowNowPlayingAddress();
+    if (!addr) return;
+    id svc = CodaPlayerServiceInstance();
+    if (!svc || !CodaIsValidPlayerService(svc)) return;
+    if (!CodaPlayerShowNowPlaying(addr, svc)) return;
+    self.favPlayerCensusScheduled = YES;
+    [self diagLog:@"FG fav census phase=player-open scheduled"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf favPlayerCensusScan:1 emptyScans:0];
+    });
+}
+- (void)favPlayerCensusScan:(NSInteger)scan emptyScans:(NSInteger)emptyScans {
+    if ([self favEmptyTreeVerdict] != 0) { self.favPlayerCensusScheduled = NO; return; }
+    uintptr_t addr = CodaResolveShowNowPlayingAddress();
+    id svc = CodaPlayerServiceInstance();
+    if (!addr || !svc || !CodaPlayerShowNowPlaying(addr, svc)) {
+        self.favPlayerCensusScheduled = NO;
+        [self diagLog:@"FG fav census phase=player-open aborted scan=%ld reason=player-closed", (long)scan];
+        return;
+    }
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    NSMutableArray<id> *found = [NSMutableArray array];
+    NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+    NSUInteger remaining = 6000;
+    if (window) collectAccessibleElementsInView(window, found, visited, &remaining);
+    NSInteger labels = 0; BOOL star = NO;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id el in found) {
+        NSString *label = [el respondsToSelector:@selector(accessibilityLabel)] ? [el accessibilityLabel] : nil;
+        if (label.length > 0 && ![seen containsObject:label]) { [seen addObject:label]; labels++; }
+        NSString *ident = [el respondsToSelector:@selector(accessibilityIdentifier)] ? [el accessibilityIdentifier] : nil;
+        if ([ident isEqualToString:@"iPadAddToPlaylistButton"]) star = YES;
+        if (label && [label isEqualToString:@"收藏"]) star = YES;
+    }
+    BOOL empty = (!star && labels == 0);
+    if (empty) emptyScans++;
+    [self diagLog:@"FG fav census phase=player-open scan=%ld labels=%ld starFound=%d emptyScan=%d emptyScans=%ld",
+        (long)scan, (long)labels, (int)star, (int)empty, (long)emptyScans];
+    if (!empty) {
+        [self favStoreEmptyTreeVerdict:2 source:@"player-open-census" generation:0];
+        self.favPlayerCensusScheduled = NO;
+        return;
+    }
+    if (emptyScans >= 2) {
+        [self favStoreEmptyTreeVerdict:1 source:@"player-open-census" generation:0];
+        self.favPlayerCensusScheduled = NO;
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf favPlayerCensusScan:scan + 1 emptyScans:emptyScans];
+    });
 }
 - (void)favButtonTapped:(id)sender {
     // v3.0 test18 diagnostic: tap entry, so a failure log
@@ -13112,6 +13177,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // Orientation still runs; the rest resumes on dismissal
         // (viewDidAppear + next heartbeat).
         if ([strongSelf modalCoveringBar]) {
+            [strongSelf favCensusOnPlayerOpenIfNeeded];
             [strongSelf handleOrientationIfChanged];
             return;
         }
@@ -22277,6 +22343,7 @@ static BOOL CodaLensIsIntType(char t) {
     // v2.6 panel test: re-assert the opaque presented base in
     // case the panel re-set it after our will-appear ran.
     if (self.presentingViewController != nil) {
+        [[CodaTweakManager sharedManager] favCensusOnPlayerOpenIfNeeded];
         [[CodaTweakManager sharedManager]
             customBgMakePresentedPanelOpaque:self phase:@"did-appear"];
         [[CodaTweakManager sharedManager]
