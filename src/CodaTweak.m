@@ -1922,7 +1922,7 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
 }
 
 
-#pragma mark - AddToPlaylistPresenter bridge (v3.0 test24, non-AX star route)
+#pragma mark - AddToPlaylistPresenter bridge (v3.0 test25, non-AX star route)
 
 /// Owner direction 2026-12-31: "不能走无障碍树路线". On the
 /// friend's iOS 27.3/TrollStore device the accessibility tree is
@@ -1953,10 +1953,19 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
 /// test23 probe also showed track/currentTrack = unavailable:
 /// its VWT indices were off by one (size is vwt[8], getEnumTag
 /// vwt[6], destroy vwt[1] — vwt[0] is
-/// initializeBufferWithCopyOfBuffer), and
-/// swift_getOptionalTypeMetadata takes (request, wrappedType)
-/// where test23 passed only the wrapped type. Both fixed here.
-/// PlayerService.currentTrack mangles AA0F0V, not AA5TrackV.
+/// initializeBufferWithCopyOfBuffer). PlayerService.currentTrack
+/// mangles AA0F0V, not AA5TrackV.
+/// test24 then failed on device with no-optional-metadata:
+/// dlsym(RTLD_DEFAULT, "swift_getOptionalTypeMetadata") does
+/// not resolve — that name is not a libswiftCore export (the
+/// runtime entry is swift_optional_metadata, and the host
+/// binary does not import either). No runtime call is needed:
+/// beta2 emits its own Optional<Track> metadata accessor
+/// _$s8CodaCore5TrackVSgMa (disassembly: cache check, else
+/// TrackVMa + stub call, returns metadata in x0 / state in
+/// x1 like every Ma accessor). test25 resolves that symbol
+/// in the host image and reads the VWT at metadata-8, the
+/// same proven pattern WidgetBridge uses for ParsedLyrics.
 __asm__(
     ".text\n"
     ".globl _CodaSwiftCallSRet\n"
@@ -1974,14 +1983,13 @@ __asm__(
 extern void CodaSwiftCallSRet(uintptr_t fn, id self, void *buffer);
 
 typedef void *(*CodaMetadataAccessorFn)(long);
-typedef void *(*CodaOptionalMetaFn)(long, void *);
 typedef void (*CodaKeyPathSetterFn)(void *, id *);
 
 static uintptr_t gPresenterStorageAddr = 0;
 static uintptr_t gPresenterTrackGetterAddr = 0;
 static uintptr_t gPresenterMetadataAddr = 0;
 static uintptr_t gCurrentTrackGetterAddr = 0;
-static uintptr_t gTrackMetadataAddr = 0;
+static uintptr_t gOptionalTrackMetadataAddr = 0;
 static uintptr_t gTrackKeyPathSetterAddr = 0;
 static BOOL gPresenterRouteResolved = NO;
 static NSString *gPresenterRouteFail = nil;
@@ -1998,14 +2006,14 @@ static BOOL CodaResolvePresenterRoute(void) {
     uintptr_t getter = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore13PlayerServiceC12currentTrackAA0F0VSgvg");
     uintptr_t trackMeta = CodaLookupSymbolInMainBinary(
-        "_$s8CodaCore5TrackVMa");
+        "_$s8CodaCore5TrackVSgMa");
     uintptr_t keyPathSetter = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvpACTk");
     if (!storage) gPresenterRouteFail = @"no-presenter-storage";
     else if (!trackGetter) gPresenterRouteFail = @"no-track-getter";
     else if (!meta) gPresenterRouteFail = @"no-presenter-meta";
     else if (!getter) gPresenterRouteFail = @"no-currentTrack-getter";
-    else if (!trackMeta) gPresenterRouteFail = @"no-track-meta";
+    else if (!trackMeta) gPresenterRouteFail = @"no-optional-track-meta";
     else if (!keyPathSetter) gPresenterRouteFail = @"no-keypath-setter";
     else if (!CodaAddressIsInDataSegment(storage) ||
              !CodaAddressIsInTextSegment(trackGetter) ||
@@ -2019,7 +2027,7 @@ static BOOL CodaResolvePresenterRoute(void) {
     gPresenterTrackGetterAddr = trackGetter;
     gPresenterMetadataAddr = meta;
     gCurrentTrackGetterAddr = getter;
-    gTrackMetadataAddr = trackMeta;
+    gOptionalTrackMetadataAddr = trackMeta;
     gTrackKeyPathSetterAddr = keyPathSetter;
     return YES;
 }
@@ -2034,17 +2042,34 @@ static BOOL CodaIsValidPresenter(id obj) {
     return (*(void **)p == expected || *(void **)(p + 8) == expected);
 }
 
-/// Optional<Track> value witness table + size, or NULL.
-static void **CodaOptionalTrackVWT(size_t *outSize, void **outMeta) {
-    void *trackMeta = ((CodaMetadataAccessorFn)gTrackMetadataAddr)(0);
-    CodaOptionalMetaFn optMetaFn = (CodaOptionalMetaFn)
-        dlsym(RTLD_DEFAULT, "swift_getOptionalTypeMetadata");
-    if (!trackMeta || !optMetaFn) return NULL;
-    void *optMeta = optMetaFn(0, trackMeta);
-    if (!optMeta) return NULL;
+/// Optional<Track> value witness table + size, or NULL with
+/// *outFail naming the exact step (test24's single
+/// no-optional-metadata line could not distinguish them).
+/// Metadata comes from the host's own TrackVSgMa accessor;
+/// VWT pointer sits at metadata-8 (WidgetBridge pattern).
+static void **CodaOptionalTrackVWT(size_t *outSize, void **outMeta,
+                                   NSString **outFail) {
+    if (gOptionalTrackMetadataAddr == 0) {
+        if (outFail) *outFail = @"no-optional-track-meta";
+        return NULL;
+    }
+    void *optMeta = ((CodaMetadataAccessorFn)
+        gOptionalTrackMetadataAddr)(0);
+    if (!optMeta) {
+        if (outFail) *outFail = @"optmeta-null";
+        return NULL;
+    }
     void **vwt = ((void **)optMeta)[-1];
+    if (!vwt) {
+        if (outFail) *outFail = @"optmeta-no-vwt";
+        return NULL;
+    }
     size_t size = ((size_t *)vwt)[8];
-    if (size == 0 || size > 8192) return NULL;
+    if (size == 0 || size > 8192) {
+        if (outFail) *outFail = [NSString stringWithFormat:
+            @"vwt-size-%lu", (unsigned long)size];
+        return NULL;
+    }
     if (outSize) *outSize = size;
     if (outMeta) *outMeta = optMeta;
     return vwt;
@@ -2058,11 +2083,8 @@ static void *CodaReadOptionalTrack(uintptr_t getter, id selfObj,
                                    NSString **outFail) {
     size_t size = 0;
     void *optMeta = NULL;
-    void **vwt = CodaOptionalTrackVWT(&size, &optMeta);
-    if (!vwt) {
-        if (outFail) *outFail = @"no-optional-metadata";
-        return NULL;
-    }
+    void **vwt = CodaOptionalTrackVWT(&size, &optMeta, outFail);
+    if (!vwt) return NULL;
     void *buffer = calloc(1, size + 16);
     CodaSwiftCallSRet(getter, selfObj, buffer);
     typedef unsigned (*CodaEnumTagFn)(void *, unsigned, void *);
@@ -2074,7 +2096,7 @@ static void *CodaReadOptionalTrack(uintptr_t getter, id selfObj,
 static void CodaDestroyOptionalTrack(void *buffer) {
     size_t size = 0;
     void *optMeta = NULL;
-    void **vwt = CodaOptionalTrackVWT(&size, &optMeta);
+    void **vwt = CodaOptionalTrackVWT(&size, &optMeta, NULL);
     if (vwt) {
         typedef void (*CodaDestroyFn)(void *, void *);
         ((CodaDestroyFn)vwt[1])(buffer, optMeta);
@@ -2124,7 +2146,7 @@ static NSInteger CodaPresenterOpenCurrentTrack(NSString **outFail,
     void *buffer = CodaReadOptionalTrack(
         gCurrentTrackGetterAddr, svc, &tag, &readFail);
     if (!buffer) {
-        if (outFail) *outFail = readFail ?: @"no-optional-metadata";
+        if (outFail) *outFail = readFail ?: @"no-optional-track-meta";
         return 0;
     }
     if (tag != 0) { // .none
@@ -5339,7 +5361,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版24";
+    self.title = @"CodaTweak v3.0 测试版25";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
