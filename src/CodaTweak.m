@@ -1014,6 +1014,7 @@ static BOOL CodaCustomBgClearSystemBase = NO;
 /// when the page underneath will-appears (dismissal).
 static BOOL CodaCustomBgPresentedOpaque = NO;
 static CFAbsoluteTime CodaCustomBgPresentedOpaqueSince = 0;
+static CFAbsoluteTime CodaCustomBgFgRecoveryAt = 0; // test35 dismiss-during-recovery
 /// v2.6 test3: page text colour follows background luminance
 /// (user 2026-12-26). Active only while custom bg is on,
 /// portrait, image present and no presented page (settings
@@ -10013,7 +10014,18 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // keep presentedOpaque cleared while presented so
         // SwiftUI re-renders clear base; dismiss path clears
         // flag/heals as before. Other rerenders keep flip.
-        UIView *rootView = fgPresented ? nil
+        if (fgPresented)
+            CodaCustomBgFgRecoveryAt = CFAbsoluteTimeGetCurrent();
+        BOOL dismissDuringRecovery =
+            CodaCustomBgFgRecoveryAt > 0 &&
+            CFAbsoluteTimeGetCurrent() - CodaCustomBgFgRecoveryAt < 3.0 &&
+            ([reason isEqualToString:@"panel-dismiss"] ||
+             [reason isEqualToString:@"opaque-heal"]);
+        if (dismissDuringRecovery)
+            [self diagLog:@"FG custom-bg dismiss-during-recovery reason=%@ sinceFg=%.2fs noFlip=1",
+                reason ?: @"-",
+                CFAbsoluteTimeGetCurrent() - CodaCustomBgFgRecoveryAt];
+        UIView *rootView = (fgPresented || dismissDuringRecovery) ? nil
             : window.rootViewController.view;
         if (rootView) {
             UIUserInterfaceStyle saved = rootView.overrideUserInterfaceStyle;
