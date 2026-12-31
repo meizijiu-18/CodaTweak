@@ -9680,7 +9680,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG custom-bg opaque-heal reason=%@ presented=nil opaqueWas=1 rerender=1 pendingTabRerender=1 flagAge=%.2fs sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f",
         reason ?: @"-",
         CFAbsoluteTimeGetCurrent() -
-            CodaCustomBgPresentedOpaqueSince, sysBefore, sysAfter];
+            CodaCustomBgPresentedOpaqueSince, sysBefore, sysAfter, (long)suspect, (long)cleared];
     [self scheduleCustomBackgroundApply:@"opaque-heal" force:YES];
 }
 
@@ -10016,11 +10016,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // flag/heals as before. Other rerenders keep flip.
         if (fgPresented)
             CodaCustomBgFgRecoveryAt = CFAbsoluteTimeGetCurrent();
+        // Owner principle: image pinned bottom, only clear
+        // covering page base, never style-flip on fg/CC/dismiss.
         BOOL dismissDuringRecovery =
-            CodaCustomBgFgRecoveryAt > 0 &&
-            CFAbsoluteTimeGetCurrent() - CodaCustomBgFgRecoveryAt < 3.0 &&
-            ([reason isEqualToString:@"panel-dismiss"] ||
-             [reason isEqualToString:@"opaque-heal"]);
+            [reason isEqualToString:@"panel-dismiss"] ||
+            [reason isEqualToString:@"opaque-heal"];
         if (dismissDuringRecovery)
             [self diagLog:@"FG custom-bg dismiss-during-recovery reason=%@ sinceFg=%.2fs noFlip=1",
                 reason ?: @"-",
@@ -10047,11 +10047,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             (void)savedOpaque;
             UIViewController *pvc2 =
                 window.rootViewController.presentedViewController;
-            [self diagLog:@"FG custom-bg fg-presented reason=%@ presented=%@ opaqueBefore=%d opaqueAfter=%d sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f rerender=1 noFlip=1 keepClear=1",
+            [self diagLog:@"FG custom-bg fg-presented reason=%@ presented=%@ opaqueBefore=%d opaqueAfter=%d sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f rerender=1 noFlip=1 keepClear=1 suspect=%ld cleared=%ld",
                 reason ?: @"-",
                 pvc2 ? CodaShortClassName([pvc2 class]) : @"nil",
                 (int)savedOpaque, (int)CodaCustomBgPresentedOpaque,
-                sysBefore, sysAfter];
+                sysBefore, sysAfter, (long)suspect, (long)cleared];
             if (self.diagLogEnabled)
                 [self customBgDisplayCheckWithReason:@"fg-presented"];
             // test30 strengthen: owner visual verdict bg still
