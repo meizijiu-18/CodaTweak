@@ -4959,30 +4959,47 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
         CodaEQFormatDesc(sourceFormat),
         CodaEQFormatDesc([engine.mainMixerNode outputFormatForBus:0]),
         CodaEQEnabled()];
-    // test39: master/high-rate formats crash in UpdateGraphAfterReconfig
-    // when forced through EQ/reverb. Unsupported: official connect only.
-    if (!linkFormat || linkFormat.sampleRate > 48000 || linkFormat.channelCount != 2) {
-        CodaEQSetFormatUnsupported(YES, !linkFormat ? @"no-stereo-link" : @"sample-rate", linkFormat ?: sourceFormat);
-        CodaEQOrigConnect(engine, @selector(connect:to:format:), source, dest, format);
-        return;
+    // test40: convert instead of skipping. Non-stereo -> stereo,
+    // high-rate -> 48k, via a mixer node (sample-rate/channel
+    // conversion), so EQ stays effective. Exception: official.
+    BOOL needsConvert = (!linkFormat || linkFormat.sampleRate > 48000 || linkFormat.channelCount != 2);
+    AVAudioFormat *chainFormat = linkFormat;
+    AVAudioMixerNode *converter = nil;
+    if (needsConvert) {
+        double rate = sourceFormat.sampleRate > 0 ? MIN(sourceFormat.sampleRate, 48000.0) : 48000.0;
+        chainFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:2];
+        static const void *kCodaEQConverterAssocKey = &kCodaEQConverterAssocKey;
+        converter = objc_getAssociatedObject(engine, kCodaEQConverterAssocKey);
+        if (!converter) {
+            converter = [[AVAudioMixerNode alloc] init];
+            objc_setAssociatedObject(engine, kCodaEQConverterAssocKey, converter, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (CodaEQOrigAttach) CodaEQOrigAttach(engine, @selector(attachNode:), converter);
+        }
+        [[CodaTweakManager sharedManager] diagLog:@"FG EQ format-convert from=%@ to=%@",
+            CodaEQFormatDesc(sourceFormat), CodaEQFormatDesc(chainFormat)];
     }
     @try {
         AVAudioNode *prev = source;
+        if (converter) {
+            CodaEQOrigConnect(engine, @selector(connect:to:format:), source, converter, nil);
+            prev = converter;
+        }
         for (AVAudioNode *node in nodes) {
-            CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node, linkFormat);
+            CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, node, chainFormat);
             prev = node;
         }
-        CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, linkFormat);
-        CodaEQSetFormatUnsupported(NO, @"connected", linkFormat);
+        CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, chainFormat);
+        CodaEQSetFormatUnsupported(NO, needsConvert ? @"converted" : @"connected", chainFormat);
     } @catch (NSException *e) {
         [[CodaTweakManager sharedManager] diagLog:@"FG EQ connect-exception %@ %@ format=%@",
-            e.name, e.reason, CodaEQFormatDesc(linkFormat)];
+            e.name, e.reason, CodaEQFormatDesc(chainFormat)];
         for (AVAudioNode *node in nodes) {
             [engine disconnectNodeInput:node];
             [engine disconnectNodeOutput:node];
         }
+        if (converter) { [engine disconnectNodeInput:converter]; [engine disconnectNodeOutput:converter]; }
         [engine disconnectNodeOutput:source];
-        CodaEQSetFormatUnsupported(YES, e.name ?: @"exception", linkFormat);
+        CodaEQSetFormatUnsupported(YES, e.name ?: @"exception", chainFormat);
         CodaEQOrigConnect(engine, @selector(connect:to:format:), source, dest, format);
     }
 }
@@ -5619,7 +5636,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版39";
+    self.title = @"CodaTweak v3.0 测试版40";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7543,24 +7560,26 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// last 40). Main thread only; off-thread calls are dropped, never
 /// dispatched, so logging can never change scheduling.
 - (void)diagLog:(NSString *)format, ... {
-    if (![NSThread isMainThread]) return;
-    // v1.26 (thirteenth pass): the settings-page switch. Off means
-    // no new lines; existing lines stay until the user clears them.
+    // test40: EQ connect runs on a background thread; its format
+    // lines were dropped by the old main-thread-only gate.
     if (!self.diagLogEnabled) return;
     va_list args;
     va_start(args, format);
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    if (!self.diagLogLines) self.diagLogLines = [NSMutableArray array];
-    if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
-    NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
-    [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
-    while (self.diagLogLines.count > 1000) [self.diagLogLines removeObjectAtIndex:0];
+    @synchronized (self) {
+        if (!self.diagLogLines) self.diagLogLines = [NSMutableArray array];
+        if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
+        NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
+        [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
+        while (self.diagLogLines.count > 1000) [self.diagLogLines removeObjectAtIndex:0];
+    }
 }
 
 /// Last 40 log lines for the settings-page viewer.
 - (NSString *)diagLogText {
-    NSArray<NSString *> *lines = self.diagLogLines ?: @[];
+    NSArray<NSString *> *lines;
+    @synchronized (self) { lines = [self.diagLogLines copy] ?: @[]; }
     if (lines.count == 0) return @"（暂无日志）";
     NSUInteger from = lines.count > 40 ? lines.count - 40 : 0;
     return [[lines subarrayWithRange:NSMakeRange(from, lines.count - from)] componentsJoinedByString:@"\n"];
@@ -7569,7 +7588,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// v1.26 (thirteenth pass): ALL log lines for the clipboard copy
 /// ("复制到剪贴板"), not just the last 40 the viewer shows.
 - (NSString *)diagLogFullText {
-    NSArray<NSString *> *lines = self.diagLogLines ?: @[];
+    NSArray<NSString *> *lines;
+    @synchronized (self) { lines = [self.diagLogLines copy] ?: @[]; }
     if (lines.count == 0) return @"（暂无日志）";
     return [lines componentsJoinedByString:@"\n"];
 }
