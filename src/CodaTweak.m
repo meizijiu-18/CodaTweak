@@ -3038,6 +3038,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
 @property (nonatomic, assign) BOOL favSheetDirectPrePlayer; // test33: sheet direct, player not opened
+@property (nonatomic, assign) BOOL customBgResignedActive; // test33: resign without background (Control Center)
 @property (nonatomic, assign) BOOL minimalSmallEnabled;
 @property (nonatomic, assign) BOOL minimalShrinkEnabled;
 @property (nonatomic, assign) NSInteger minimalSizeMode; // 0常规 1小号 2下滑缩小
@@ -7371,8 +7372,26 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 [note.name isEqualToString:
                     UIApplicationWillResignActiveNotification]
                     ? @"resign-active" : @"background"];
+            // test33: Control Center / notification resign
+            // without full background drops bg for seconds.
+            strongSelf.customBgResignedActive =
+                [note.name isEqualToString:
+                    UIApplicationWillResignActiveNotification];
         }];
     }
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.enabled) return;
+        if (!strongSelf.customBgResignedActive) return;
+        strongSelf.customBgResignedActive = NO;
+        if (![strongSelf isPortraitInterface]) return;
+        [strongSelf diagLog:@"FG custom-bg control-center-return"];
+        [strongSelf scheduleCustomBackgroundApply:@"control-center-return" force:YES];
+    }];
 }
 
 /// v1.26 (thirteenth pass): after a background return, tap the
@@ -10090,16 +10109,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // test30 immediate rerender+retries flash it away and
     // back. Foreground+presented: check first, no rerender;
     // debounce checks below rerender only on cover evidence.
-    BOOL fgForegroundPresented = presentedRoots.count > 0 &&
-        [reason isEqualToString:@"foreground"];
-    BOOL fgPresented = presentedRoots.count > 0 &&
+    BOOL fgForegroundPresented =
+        [reason isEqualToString:@"foreground"] ||
+        [reason isEqualToString:@"control-center-return"];
+    BOOL fgPresented =
         [reason isEqualToString:@"fg-presented-retry"] &&
         [self customBgCoverEvidenceKind] != nil;
     if (fgForegroundPresented) {
         // Debounce: first frame is normal; wait, then
         // rerender only if a cover actually appeared.
-        [self diagLog:@"FG custom-bg fg-check-first verdict=wait presented=%@ rerender=0",
-            CodaShortClassName([window.rootViewController.presentedViewController class])];
+        [self diagLog:@"FG custom-bg fg-check-first reason=%@ verdict=wait presented=%@ rerender=0",
+            reason ?: @"-",
+            window.rootViewController.presentedViewController
+                ? CodaShortClassName([window.rootViewController.presentedViewController class])
+                : @"nil"];
         __weak typeof(self) weakSelf = self;
         NSTimeInterval checkDelays[] = {0.5, 1.2, 2.5};
         for (int i = 0; i < 3; i++) {
@@ -10110,11 +10133,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 if (!strongSelf) return;
                 UIWindow *w = [strongSelf hostWindow] ?:
                               [strongSelf keyWindow];
-                if (!w.rootViewController.presentedViewController) {
-                    if (i == 0)
-                        [strongSelf diagLog:@"FG custom-bg fg-check skipped reason=not-presented"];
-                    return;
-                }
+                (void)w;
                 NSString *cover =
                     [strongSelf customBgCoverEvidenceKind];
                 if (!cover) {
