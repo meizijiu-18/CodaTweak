@@ -5581,7 +5581,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版34";
+    self.title = @"CodaTweak v3.0 测试版35";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -10007,7 +10007,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [v setNeedsDisplay];
             [v.layer setNeedsDisplay];
         }
-        UIView *rootView = window.rootViewController.view;
+        // test35 no-flash: fg/CC presented recovery must not
+        // style-flip (flip+layout is the visible flash; first
+        // frame was normal). Clear suspect drawing only and
+        // keep presentedOpaque cleared while presented so
+        // SwiftUI re-renders clear base; dismiss path clears
+        // flag/heals as before. Other rerenders keep flip.
+        UIView *rootView = fgPresented ? nil
+            : window.rootViewController.view;
         if (rootView) {
             UIUserInterfaceStyle saved = rootView.overrideUserInterfaceStyle;
             UIUserInterfaceStyle effective =
@@ -10023,10 +10030,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             UIColor *a = [[UIColor systemBackgroundColor]
                 resolvedColorWithTraitCollection:trait];
             if (a) [a getRed:NULL green:NULL blue:NULL alpha:&sysAfter];
-            CodaCustomBgPresentedOpaque = savedOpaque;
+            // keep cleared while presented (no-flash); log
+            // opaqueAfter shows 0 until dismiss/heal.
+            (void)savedOpaque;
             UIViewController *pvc2 =
                 window.rootViewController.presentedViewController;
-            [self diagLog:@"FG custom-bg fg-presented reason=%@ presented=%@ opaqueBefore=%d opaqueAfter=%d sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f rerender=1",
+            [self diagLog:@"FG custom-bg fg-presented reason=%@ presented=%@ opaqueBefore=%d opaqueAfter=%d sysBgAlphaBefore=%.2f sysBgAlphaAfter=%.2f rerender=1 noFlip=1 keepClear=1",
                 reason ?: @"-",
                 pvc2 ? CodaShortClassName([pvc2 class]) : @"nil",
                 (int)savedOpaque, (int)CodaCustomBgPresentedOpaque,
