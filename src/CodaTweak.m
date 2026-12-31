@@ -3737,6 +3737,7 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)setCustomBgTransformScale:(CGFloat)scale centerX:(CGFloat)cx centerY:(CGFloat)cy;
 - (void)scheduleCustomBackgroundApply:(NSString *)reason force:(BOOL)force;
 - (void)customBgDisplayCheckWithReason:(NSString *)reason;
+- (NSString *)customBgCoverEvidenceKind;
 - (void)customBgScheduleDelayedDisplayCheck:(NSString *)reason;
 - (void)customBgHealStuckPresentedOpaqueWithReason:(NSString *)reason;
 - (void)customBgScheduleOpaqueHealWithReason:(NSString *)reason;
@@ -5580,7 +5581,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版32";
+    self.title = @"CodaTweak v3.0 测试版33";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -9368,6 +9369,83 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 
+
+/// test33: cover evidence only — topmost page-sized opaque
+/// base / SwiftUI drawing layer above the image, presented
+/// roots excluded (same walk as the display check). nil =
+/// nothing covers the image, bg is actually showing even
+/// when presentedOpaque/sysBgAlpha=1 (normal under modal).
+- (NSString *)customBgCoverEvidenceKind {
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    if (!window || !window.rootViewController) return nil;
+    UIImageView *img = self.customBgImageView;
+    NSMutableArray<UIView *> *presentedRoots = [NSMutableArray array];
+    for (UIViewController *vc =
+             window.rootViewController.presentedViewController;
+         vc; vc = vc.presentedViewController) {
+        if (vc.view) [presentedRoots addObject:vc.view];
+    }
+    CGPoint centre = CGPointMake(window.bounds.size.width / 2.0,
+                                 window.bounds.size.height / 2.0);
+    NSMutableArray<UIView *> *stack = [NSMutableArray array];
+    for (UIView *sub in window.subviews) {
+        if (sub == img || sub == self.customBgBlurPreviewView ||
+            sub == self.customBgPanel) continue;
+        if ([presentedRoots containsObject:sub]) continue;
+        [stack addObject:sub];
+    }
+    NSInteger visited = 0;
+    while (stack.count > 0 && visited < 2500) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        visited++;
+        if (view.hidden || view.alpha < 0.02) continue;
+        NSString *cls = NSStringFromClass([view class]);
+        if (view == self.barHost || view == self.drawnHost ||
+            view == self.customBgPanel ||
+            [view isKindOfClass:[UITableViewCell class]] ||
+            [view isKindOfClass:[UICollectionViewCell class]] ||
+            [view isKindOfClass:[UIControl class]] ||
+            [view isKindOfClass:[UILabel class]] ||
+            [view isKindOfClass:[UINavigationBar class]] ||
+            [view isKindOfClass:[UITabBar class]] ||
+            [view isKindOfClass:[UIToolbar class]] ||
+            [cls hasPrefix:@"CodaPassthrough"] ||
+            [cls hasPrefix:@"CodaMarquee"] ||
+            [cls hasPrefix:@"CodaBarHost"] ||
+            [cls containsString:@"Alert"]) {
+            continue;
+        }
+        CGRect frameInWin = [view convertRect:view.bounds
+                                       toView:window];
+        BOOL pageSized =
+            frameInWin.size.width >= window.bounds.size.width * 0.85 &&
+            frameInWin.size.height >= window.bounds.size.height * 0.5 &&
+            CGRectContainsPoint(frameInWin, centre);
+        if (pageSized) {
+            UIColor *bg = view.backgroundColor;
+            UIColor *layerBg = view.layer.backgroundColor
+                ? [UIColor colorWithCGColor:view.layer.backgroundColor]
+                : nil;
+            BOOL base = [self customBgColorIsSystemBase:bg
+                                                  trait:window.traitCollection] ||
+                        [self customBgColorIsSystemBase:layerBg
+                                                  trait:window.traitCollection];
+            BOOL drawing = [cls containsString:@"Drawing"] ||
+                           [cls containsString:@"Graphics"];
+            if (base || drawing)
+                return base ? @"base" : @"drawing";
+        }
+        for (UIView *sub in view.subviews) {
+            if (sub == img || sub == self.customBgBlurPreviewView)
+                continue;
+            if ([presentedRoots containsObject:sub]) continue;
+            [stack addObject:sub];
+        }
+    }
+    return nil;
+}
+
 /// v3.0 test17 diagnostic (owner: custom bg sometimes not
 /// displayed until a tab switch, but the test16 log could not
 /// prove it — every apply line said ready=1). Records the
@@ -9595,6 +9673,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 reason ?: @"-", blocked,
                 CFAbsoluteTimeGetCurrent() -
                     CodaCustomBgPresentedOpaqueSince];
+        return;
+    }
+    // test33: dismiss white flash — heal rerender (style
+    // flip) flashes when bg was already showing. Immediate/
+    // dismiss heal with no cover evidence: clear flag only,
+    // no rerender. Heartbeat/page-appear heal unchanged
+    // (settled test18/19 stuck-black recovery).
+    if (([reason containsString:@"immediate"] ||
+         [reason containsString:@"dismiss"]) &&
+        ![self customBgCoverEvidenceKind]) {
+        CodaCustomBgPresentedOpaque = NO;
+        [self diagLog:@"FG custom-bg opaque-heal-skipped reason=%@ skipped=bg-ok rerender=0 flagAge=%.2fs",
+            reason ?: @"-",
+            CFAbsoluteTimeGetCurrent() -
+                CodaCustomBgPresentedOpaqueSince];
         return;
     }
     CGFloat sysBefore = -1;
@@ -9914,9 +10007,48 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // this cell only: foreground+presented rerenders with
     // flag temporarily clear, flag restored after; in-app
     // modal behaviour (owner-confirmed good) unchanged.
+    // test33: owner video — fg return first frame bg normal,
+    // test30 immediate rerender+retries flash it away and
+    // back. Foreground+presented: check first, no rerender;
+    // debounce checks below rerender only on cover evidence.
+    BOOL fgForegroundPresented = presentedRoots.count > 0 &&
+        [reason isEqualToString:@"foreground"];
     BOOL fgPresented = presentedRoots.count > 0 &&
-        ([reason isEqualToString:@"foreground"] ||
-         [reason isEqualToString:@"fg-presented-retry"]);
+        [reason isEqualToString:@"fg-presented-retry"] &&
+        [self customBgCoverEvidenceKind] != nil;
+    if (fgForegroundPresented) {
+        // Debounce: first frame is normal; wait, then
+        // rerender only if a cover actually appeared.
+        [self diagLog:@"FG custom-bg fg-check-first verdict=wait presented=%@ rerender=0",
+            CodaShortClassName([window.rootViewController.presentedViewController class])];
+        __weak typeof(self) weakSelf = self;
+        NSTimeInterval checkDelays[] = {0.5, 1.2, 2.5};
+        for (int i = 0; i < 3; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(checkDelays[i] * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                UIWindow *w = [strongSelf hostWindow] ?:
+                              [strongSelf keyWindow];
+                if (!w.rootViewController.presentedViewController) {
+                    if (i == 0)
+                        [strongSelf diagLog:@"FG custom-bg fg-check skipped reason=not-presented"];
+                    return;
+                }
+                NSString *cover =
+                    [strongSelf customBgCoverEvidenceKind];
+                if (!cover) {
+                    if (i == 0)
+                        [strongSelf diagLog:@"FG custom-bg fg-check verdict=bg-ok skipped=bg-ok rerender=0"];
+                    return;
+                }
+                [strongSelf diagLog:@"FG custom-bg fg-check verdict=dropped cover=%@ rerender=1",
+                    cover];
+                [strongSelf scheduleCustomBackgroundApply:@"fg-presented-retry" force:YES];
+            });
+        }
+    }
     if ((presentedRoots.count == 0 || fgPresented) &&
         (fgPresented || postHealTabRerender ||
          self.customBgPendingRerender ||
@@ -9969,38 +10101,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 sysBefore, sysAfter];
             if (self.diagLogEnabled)
                 [self customBgDisplayCheckWithReason:@"fg-presented"];
-            // test30 strengthen: owner visual verdict bg still
-            // drops on modal+fg return; momentary clear loses
-            // to SwiftUI re-render after fg with flag restored.
-            // Bounded retries over first seconds while still
-            // presented, each logged above; final delayed
-            // check proves persistence. Only foreground
-            // schedules retries (retry reason does not).
-            if ([reason isEqualToString:@"foreground"]) {
-                __weak typeof(self) weakSelf = self;
-                NSTimeInterval retryDelays[] = {0.1, 0.3, 0.6, 1.0, 1.5, 2.5};
-                for (int i = 0; i < 6; i++) {
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                        (int64_t)(retryDelays[i] * NSEC_PER_SEC)),
-                        dispatch_get_main_queue(), ^{
-                        __strong typeof(weakSelf) strongSelf = weakSelf;
-                        if (!strongSelf) return;
-                        UIWindow *w = [strongSelf hostWindow] ?:
-                                      [strongSelf keyWindow];
-                        if (!w.rootViewController.presentedViewController) {
-                            [strongSelf diagLog:@"FG custom-bg fg-presented-retry skipped reason=not-presented"];
-                            return;
-                        }
-                        [strongSelf scheduleCustomBackgroundApply:@"fg-presented-retry" force:YES];
-                    });
-                }
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(3.2 * NSEC_PER_SEC)),
-                    dispatch_get_main_queue(), ^{
-                    if (weakSelf.diagLogEnabled)
-                        [weakSelf customBgDisplayCheckWithReason:@"fg-presented-delayed"];
-                });
-            }
         }
     }
     NSInteger tab = self.tabBarController
