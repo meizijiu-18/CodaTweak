@@ -8965,12 +8965,21 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (npAddr && svc && CodaIsValidPlayerService(svc))
             player = CodaPlayerShowNowPlaying(npAddr, svc);
     }
-    CodaCustomBgPresentedOpaque = !player;
-    CodaCustomBgPresentedOpaqueSince = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=swizzle-%@",
+    // test29 (owner video 2026-12-31): setting presentedOpaque
+    // made +systemBackgroundColor real again, so the page
+    // BEHIND a context menu / sheet repainted opaque grey and
+    // the custom bg dropped until dismiss+heal rerender.
+    // Owner: bg always displayed, modal above it. Panel
+    // opacity does not need the swizzle flip:
+    // customBgMakePresentedPanelOpaque already gives the
+    // presented root/top an explicit opaque base at
+    // will/did-appear, settings keep explicit grouped base.
+    // Keep clear during presented; image stays window idx0,
+    // page content above it, modal above content. No raise.
+    CodaCustomBgPresentedOpaque = NO;
+    [self diagLog:@"FG custom-bg panel-opaque phase=present class=%@ place=%@ action=keep-clear presentedOpaque=0",
         CodaShortClassName([vc class]),
-        player ? @"player" : @"panel",
-        player ? @"clear" : @"real"];
+        player ? @"player" : @"panel"];
 }
 
 /// v2.6 panel test (2026-12-26, user video + the other
@@ -9301,9 +9310,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
          vc = vc.presentedViewController) {
         if (vc.view) [presentedRoots addObject:vc.view];
     }
-    // Page under a presented panel is not what the owner
-    // sees; only the panel-dismiss return checks that state.
-    if (presented && !keyMoment) return;
+    // test29: check during presented too — owner sees the
+    // page behind sheet/context-menu; opaque base there is
+    // exactly the bg-drop defect (was verdict=ok imgInWin=1).
+    (void)keyMoment;
     BOOL imgInWin = img && img.superview == window &&
         img.window == window;
     BOOL hasImg = img && img.image != nil;
@@ -9396,6 +9406,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!CodaCustomBgClearSystemBase) [bad addObject:@"clear-flag-off"];
     if (CodaCustomBgPresentedOpaque && !presented)
         [bad addObject:@"opaque-stuck"];
+    if (presented && CodaCustomBgPresentedOpaque)
+        [bad addObject:@"opaque-during-presented"];
+    if (presented && sysAlpha > 0.98)
+        [bad addObject:@"sysbg-opaque-during-presented"];
     if (![coverKind isEqualToString:@"-"])
         [bad addObject:[NSString stringWithFormat:@"cover-%@", coverKind]];
     NSString *verdict = bad.count
@@ -21827,6 +21841,8 @@ static BOOL CodaLensIsIntType(char t) {
     if (self.presentingViewController != nil) {
         [[CodaTweakManager sharedManager]
             customBgMakePresentedPanelOpaque:self phase:@"did-appear"];
+        [[CodaTweakManager sharedManager]
+            customBgDisplayCheckWithReason:@"panel-did-appear"];
     }
 }
 
