@@ -5376,7 +5376,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版29";
+    self.title = @"CodaTweak v3.0 测试版30";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7437,13 +7437,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 - (void)favButtonTapped:(id)sender {
-    // v3.0 test28: in-player panel via hosting-graph candidate +
-    // synthetic-self togglePlaylistPanel (see bridge comment).
-    // Open player first (publisher-send, no AX), then bounded
-    // attempts; fallback is manual star on the player page.
+    // v3.0 test30: in-player panel by activating the player
+    // page star HostingUIButton itself (test29 census: 40x40,
+    // right side, lower half, no _menu; more-menu button has
+    // _menu=UIMenu upper right). No AX, no sheet, no scans.
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+root-region",
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+hosting-button",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation];
@@ -7452,7 +7452,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                          CGRectGetHeight(window.bounds) - 60.0)
                            : CGPointZero;
     [self openNowPlayingAtPoint:point];
-    [self favProbeAttempt:1 generation:generation tapTime:tapTime];
+    [self favButtonAttempt:1 generation:generation tapTime:tapTime];
 }
 
 - (UIViewController *)favTopPresentedController {
@@ -7462,244 +7462,81 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return top;
 }
 
-/// test29 trimmed census: HostingUIButton window frames +
-/// ivars + gesture target ivars only. test28: two 40x40
-/// HostingUIButton, actions=- (no target-action), tap gesture
-/// each. Star vs more-menu distinguished by window position
-/// (source: star left of more menu in header row); activation
-/// NOT attempted until position+target ABI proven from log.
-- (void)favProbeHierarchy:(UIView *)root generation:(NSInteger)generation {
-    if (!root) return;
+/// Census HostingUIButton in player hierarchy; return star
+/// candidate per relative rules, log every button compactly.
+/// Star: ~40x40, x > 0.7*winW, centre y in lower half
+/// (closed panel) or upper area (panel open, y ratio < 0.35),
+/// no _menu ivar value. Exactly one required.
+- (UIControl *)favFindStarButton:(UIView *)root
+                      generation:(NSInteger)generation
+                       panelOpen:(BOOL *)outPanelOpen
+                           count:(NSInteger *)outCount {
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    CGFloat winW = window ? CGRectGetWidth(window.bounds) : 420;
+    CGFloat winH = window ? CGRectGetHeight(window.bounds) : 912;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
+    NSMutableArray *matches = [NSMutableArray array];
     NSInteger views = 0, buttons = 0;
+    BOOL openMatch = NO;
     while (queue.count && views < 400) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
         views++;
-        if ([NSStringFromClass([v class]) containsString:@"HostingUIButton"]) {
+        if ([NSStringFromClass([v class]) containsString:@"HostingUIButton"] &&
+            [v isKindOfClass:[UIControl class]]) {
             buttons++;
             CGRect wf = [v convertRect:v.bounds toView:nil];
-            NSMutableString *acts = [NSMutableString string];
-            if ([v isKindOfClass:[UIControl class]]) {
-                UIControl *c = (UIControl *)v;
-                for (id t in [c allTargets])
-                    for (NSString *a in [c actionsForTarget:t forControlEvent:UIControlEventTouchUpInside])
-                        [acts appendFormat:@"%@.%@;", CodaShortClassName([t class]), a];
-            }
-            [self diagLog:@"FG fav probe-button idx=%ld winFrame=%.0f,%.0f,%.0fx%.0f actions=%@ enabled=%d hidden=%d alpha=%.2f gen=%ld",
-                (long)buttons, wf.origin.x, wf.origin.y, wf.size.width, wf.size.height,
-                acts.length ? acts : @"-", (int)((UIControl *)v).enabled,
-                (int)v.hidden, v.alpha, (long)generation];
-            for (Class cls = [v class]; cls && cls != [UIControl class];
+            BOOL hasMenu = NO;
+            for (Class cls = [v class]; cls && cls != [NSObject class];
                  cls = class_getSuperclass(cls)) {
-                unsigned n = 0; Ivar *iv = class_copyIvarList(cls, &n);
-                for (unsigned i = 0; i < n && i < 60; i++) {
-                    const char *nm = ivar_getName(iv[i]);
-                    const char *tp = ivar_getTypeEncoding(iv[i]);
-                    if (!nm) continue;
-                    NSString *val = @"-";
-                    if (tp && tp[0] == '@') {
-                        id o = object_getIvar(v, iv[i]);
-                        val = o ? CodaShortClassName([o class]) : @"nil";
-                    }
-                    [self diagLog:@"FG fav probe-button-ivar idx=%ld class=%@ ivar=%s type=%s off=%ld value=%@ gen=%ld",
-                        (long)buttons, CodaShortClassName(cls), nm, tp ?: "-",
-                        (long)ivar_getOffset(iv[i]), val, (long)generation];
-                }
-                free(iv);
+                Ivar iv = class_getInstanceVariable(cls, "_menu");
+                if (iv) { hasMenu = object_getIvar(v, iv) != nil; break; }
             }
-            for (UIGestureRecognizer *g in v.gestureRecognizers ?: @[]) {
-                if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
-                NSMutableString *tg = [NSMutableString string];
-                for (Class cls = [g class]; cls && cls != [NSObject class];
-                     cls = class_getSuperclass(cls)) {
-                    unsigned n = 0; Ivar *iv = class_copyIvarList(cls, &n);
-                    for (unsigned i = 0; i < n; i++) {
-                        const char *nm = ivar_getName(iv[i]);
-                        if (nm && strstr(nm, "target")) {
-                            id o = object_getIvar(g, iv[i]);
-                            [tg appendFormat:@"%s=%@;", nm,
-                                o ? CodaShortClassName([o class]) : @"nil"];
-                        }
-                    }
-                    free(iv);
-                }
-                [self diagLog:@"FG fav probe-button-tap idx=%ld targets=%@ delegate=%@ gen=%ld",
-                    (long)buttons, tg.length ? tg : @"-",
-                    g.delegate ? CodaShortClassName([g.delegate class]) : @"nil",
-                    (long)generation];
+            CGFloat cx = CGRectGetMidX(wf), cy = CGRectGetMidY(wf);
+            BOOL sizeOK = fabs(wf.size.width - 40) <= 6 &&
+                          fabs(wf.size.height - 40) <= 6;
+            BOOL rightOK = cx > winW * 0.7;
+            BOOL lowerOK = cy > winH * 0.45 && cy < winH * 0.75;
+            BOOL upperOK = cy < winH * 0.35;
+            BOOL isMatch = sizeOK && rightOK && !hasMenu &&
+                           (lowerOK || upperOK) && !v.hidden && v.alpha > 0.5;
+            [self diagLog:@"FG fav button idx=%ld winFrame=%.0f,%.0f,%.0fx%.0f xRatio=%.2f yRatio=%.2f menu=%d selected=%d match=%d gen=%ld",
+                (long)buttons, wf.origin.x, wf.origin.y,
+                wf.size.width, wf.size.height, cx / winW, cy / winH,
+                (int)hasMenu, (int)((UIControl *)v).selected,
+                (int)isMatch, (long)generation];
+            if (isMatch) {
+                [matches addObject:v];
+                if (upperOK) openMatch = YES;
             }
         }
         [queue addObjectsFromArray:v.subviews ?: @[]];
     }
-    [self diagLog:@"FG fav probe-hierarchy views=%ld hostingButtons=%ld gen=%ld",
-        (long)views, (long)buttons, (long)generation];
+    if (outCount) *outCount = matches.count;
+    if (outPanelOpen) *outPanelOpen = openMatch && matches.count == 1;
+    [self diagLog:@"FG fav census views=%ld hostingButtons=%ld matches=%lu panelOpenGuess=%d gen=%ld",
+        (long)views, (long)buttons, (unsigned long)matches.count,
+        (int)(openMatch && matches.count == 1), (long)generation];
+    return matches.count == 1 ? matches.firstObject : nil;
 }
 
-/// Validate a candidate NowPlayingView struct copy at ptr.
-/// Returns distinct State location or NULL; *outTag fresh tag.
-- (void *)favValidateCandidate:(void *)ptr
-                        source:(NSString *)source
-                    generation:(NSInteger)generation
-                           tag:(NSInteger *)outTag {
-    if (!ptr) return NULL;
-    size_t allocSize = malloc_size(ptr);
-    id svc = CodaResolvePlayerAddresses() ? CodaPlayerServiceInstance() : nil;
-    void *playerWord = NULL, *locWord = NULL;
-    // test29: ptr may be a base inside a larger allocation
-    // (region scan already bounded it); read fields directly.
-    playerWord = *(void **)((char *)ptr + gFavPlayerOffset);
-    locWord = *(void **)((char *)ptr + gFavPlaylistOffset);
-    BOOL playerMatch = svc && playerWord == (__bridge void *)svc;
-    BOOL locOK = locWord && ((uintptr_t)locWord & 0xF) == 0 &&
-                 malloc_size(locWord) >= 16;
-    [self diagLog:@"FG fav probe-candidate source=%@ ptr=%p alloc=%lu playerMatch=%d loc=%p locOK=%d gen=%ld",
-        source, ptr, (unsigned long)allocSize, (int)playerMatch,
-        locWord, (int)locOK, (long)generation];
-    if (!playerMatch || !locOK) return NULL;
-    NSInteger wrapperSize = gFavNowPlayingSize - gFavPlaylistOffset;
-    void *wrapperCopy = malloc(wrapperSize);
-    memcpy(wrapperCopy, (char *)ptr + gFavPlaylistOffset, wrapperSize);
-    gSwiftRetainFn(locWord);
-    NSString *fail = nil;
-    NSInteger tag = CodaReadPlaylistTag(wrapperCopy, &fail);
-    gSwiftReleaseFn(locWord);
-    free(wrapperCopy);
-    [self diagLog:@"FG fav probe-candidate-tag source=%@ tag=%ld fail=%@ gen=%ld",
-        source, (long)tag, fail ?: @"-", (long)generation];
-    if (tag < 0) return NULL;
-    if (outTag) *outTag = tag;
-    return locWord;
-}
-
-/// test29: _rootView inline region is only 136 bytes
-/// (offset448, next ivar 584 in test28 log) — NowPlayingView
-/// (1520) is NOT inline there. Follow pointer words in the
-/// _rootView/host inline regions into their allocations and
-/// scan each allocation (bounded, few KB) at 8-byte bases for
-/// playerWord==PlayerService.shared at +playerOff with a valid
-/// State location at +playlistOff. Exactly-one distinct loc
-/// required before toggle (in favProbeRun).
-- (void)favScanAllocation:(void *)alloc
-                   source:(NSString *)source
-               generation:(NSInteger)generation
-               candidates:(NSMutableArray *)candidates {
-    size_t allocSize = malloc_size(alloc);
-    if (allocSize < (size_t)gFavNowPlayingSize || allocSize > 65536) return;
-    id svc = CodaResolvePlayerAddresses() ? CodaPlayerServiceInstance() : nil;
-    if (!svc) return;
-    NSInteger hits = 0;
-    for (size_t base = 0; base + (size_t)gFavNowPlayingSize <= allocSize; base += 8) {
-        char *ptr = (char *)alloc + base;
-        if (*(void **)(ptr + gFavPlayerOffset) != (__bridge void *)svc) continue;
-        void *locWord = *(void **)(ptr + gFavPlaylistOffset);
-        BOOL locOK = locWord && ((uintptr_t)locWord & 0xF) == 0 &&
-                     malloc_size(locWord) >= 16;
-        hits++;
-        [self diagLog:@"FG fav probe-region-hit source=%@ base=%lu alloc=%lu loc=%p locOK=%d gen=%ld",
-            source, (unsigned long)base, (unsigned long)allocSize,
-            locWord, (int)locOK, (long)generation];
-        if (!locOK) continue;
-        NSInteger tag = -1;
-        void *loc = [self favValidateCandidate:ptr
-            source:[NSString stringWithFormat:@"%@+base%lu", source, (unsigned long)base]
-            generation:generation tag:&tag];
-        if (loc) [candidates addObject:@{
-            @"loc": [NSValue valueWithPointer:loc],
-            @"ptr": [NSValue valueWithPointer:ptr],
-            @"tag": @(tag),
-            @"source": [NSString stringWithFormat:@"%@+base%lu", source, (unsigned long)base]}];
-    }
-    [self diagLog:@"FG fav probe-region source=%@ alloc=%lu playerHits=%ld gen=%ld",
-        source, (unsigned long)allocSize, (long)hits, (long)generation];
-}
-
-- (void)favProbeObject:(id)obj
-                 label:(NSString *)label
-            generation:(NSInteger)generation
-            candidates:(NSMutableArray *)candidates {
-    if (!obj) return;
-    for (Class cls = [obj class]; cls && cls != [NSObject class];
-         cls = class_getSuperclass(cls)) {
-        unsigned count = 0;
-        Ivar *ivars = class_copyIvarList(cls, &count);
-        // region size = gap to next ivar in same class, cap 512
-        for (unsigned i = 0; i < count && i < 200; i++) {
-            const char *name = ivar_getName(ivars[i]);
-            ptrdiff_t offset = ivar_getOffset(ivars[i]);
-            if (!name || offset < 0) continue;
-            NSString *nameStr = @(name);
-            BOOL region = [nameStr isEqualToString:@"_rootView"] ||
-                          [nameStr isEqualToString:@"host"];
-            if (!region) continue;
-            ptrdiff_t next = offset + 512;
-            for (unsigned j = 0; j < count; j++) {
-                ptrdiff_t o2 = ivar_getOffset(ivars[j]);
-                if (o2 > offset && o2 < next) next = o2;
-            }
-            NSInteger regionSize = MIN((NSInteger)(next - offset), 512);
-            char *regionPtr = (char *)(__bridge void *)obj + offset;
-            NSMutableString *words = [NSMutableString string];
-            NSInteger ptrWords = 0;
-            for (NSInteger w = 0; w + 8 <= regionSize; w += 8) {
-                void *word = *(void **)(regionPtr + w);
-                size_t ms = word ? malloc_size(word) : 0;
-                if (ms >= 16) {
-                    ptrWords++;
-                    [words appendFormat:@"%ld:%p/%lu;", (long)w, word, (unsigned long)ms];
-                }
-            }
-            [self diagLog:@"FG fav probe-region-head obj=%@ ivar=%@ off=%ld size=%ld ptrWords=%ld words=%@ gen=%ld",
-                label, nameStr, (long)offset, (long)regionSize,
-                (long)ptrWords, words.length ? words : @"-", (long)generation];
-            for (NSInteger w = 0; w + 8 <= regionSize; w += 8) {
-                void *word = *(void **)(regionPtr + w);
-                if (!word || malloc_size(word) < (size_t)gFavNowPlayingSize) continue;
-                [self favScanAllocation:word
-                    source:[NSString stringWithFormat:@"%@.%@+word%ld", label, nameStr, (long)w]
-                    generation:generation candidates:candidates];
-            }
-        }
-        free(ivars);
-    }
-}
-
-- (void)favProbeAttempt:(NSInteger)attempt
-             generation:(NSInteger)generation
-                tapTime:(CFAbsoluteTime)tapTime {
+- (void)favButtonAttempt:(NSInteger)attempt
+              generation:(NSInteger)generation
+                 tapTime:(CFAbsoluteTime)tapTime {
     if (generation != self.favTapGeneration) return;
     NSTimeInterval delays[] = {0.15, 0.35, 0.6, 0.9};
-    if (attempt > 1 || YES) {
-        // first attempt also delayed: player presentation settle
-    }
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(delays[MIN(attempt, 4) - 1] * NSEC_PER_SEC)),
         dispatch_get_main_queue(), ^{
-        [weakSelf favProbeRun:attempt generation:generation tapTime:tapTime];
+        [weakSelf favButtonRun:attempt generation:generation tapTime:tapTime];
     });
 }
 
-- (void)favProbeRun:(NSInteger)attempt
-         generation:(NSInteger)generation
-            tapTime:(CFAbsoluteTime)tapTime {
+- (void)favButtonRun:(NSInteger)attempt
+          generation:(NSInteger)generation
+             tapTime:(CFAbsoluteTime)tapTime {
     if (generation != self.favTapGeneration) return;
-    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-    if (!CodaResolveFavRoute()) {
-        [self diagLog:@"FG fav attempt=%ld result=fail reason=%@ elapsed=%.2f gen=%ld",
-            (long)attempt, gFavRouteFail ?: @"route-unavailable",
-            CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
-        [self diagLog:@"FG fav fallback manual-star reason=%@ gen=%ld",
-            gFavRouteFail ?: @"route-unavailable", (long)generation];
-        return;
-    }
-    if (attempt == 1) {
-        [self diagLog:@"FG fav probe resolved=1 toggle=0x%llx stateGetter=%d getterName=%s playerOff=%ld playlistOff=%ld npSize=%ld fields=%ld gen=%ld",
-            (unsigned long long)gFavToggleAddr,
-            (int)(gFavStateGetterAddr != 0), gFavStateGetterName,
-            (long)gFavPlayerOffset, (long)gFavPlaylistOffset,
-            (long)gFavNowPlayingSize, (long)gFavFields, (long)generation];
-    }
     UIViewController *top = [self favTopPresentedController];
     UIWindow *window = [self hostWindow] ?: [self keyWindow];
     BOOL playerOpen = top != nil && top != window.rootViewController;
@@ -7708,81 +7545,126 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (int)playerOpen, CFAbsoluteTimeGetCurrent() - tapTime,
         (long)generation];
     if (!playerOpen) {
-        if (attempt < 4) {
-            [self favProbeAttempt:attempt + 1 generation:generation tapTime:tapTime];
-        } else {
+        if (attempt < 4)
+            [self favButtonAttempt:attempt + 1 generation:generation tapTime:tapTime];
+        else
             [self diagLog:@"FG fav fallback manual-star reason=player-not-open gen=%ld",
                 (long)generation];
-        }
         return;
     }
-    if (attempt == 1) [self favProbeHierarchy:top.view generation:generation];
-    NSMutableArray *candidates = [NSMutableArray array];
-    NSMutableArray *objects = [NSMutableArray array];
-    [objects addObject:top];
-    [objects addObjectsFromArray:top.childViewControllers ?: @[]];
-    if (top.view) [objects addObject:top.view];
-    for (UIView *sub in top.view.subviews ?: @[]) [objects addObject:sub];
-    NSInteger idx = 0;
-    for (id obj in objects) {
-        [self favProbeObject:obj
-                       label:[NSString stringWithFormat:@"obj%ld-%@",
-                              (long)idx, CodaShortClassName([obj class])]
-                  generation:generation candidates:candidates];
-        idx++;
-    }
-    // KVC rootView on hosting controllers.
-    for (id obj in objects) {
-        if ([obj respondsToSelector:@selector(rootView)]) {
-            id rv = nil;
-            @try { rv = [obj valueForKey:@"rootView"]; } @catch (__unused NSException *e) {}
-            [self diagLog:@"FG fav probe-kvc obj=%@ rootViewClass=%@ gen=%ld",
-                CodaShortClassName([obj class]),
-                rv ? CodaShortClassName([rv class]) : @"nil", (long)generation];
-        }
-    }
-    // Distinct State locations.
-    NSMutableSet *locs = [NSMutableSet set];
-    for (NSDictionary *c in candidates) [locs addObject:c[@"loc"]];
-    double ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
-    [self diagLog:@"FG fav attempt=%ld candidates=%lu distinct=%lu probeMs=%.1f gen=%ld",
-        (long)attempt, (unsigned long)candidates.count,
-        (unsigned long)locs.count, ms, (long)generation];
-    if (locs.count == 1) {
-        NSDictionary *c = candidates.firstObject;
-        NSInteger tag = [c[@"tag"] integerValue];
-        if (tag == 0) {
-            [self diagLog:@"FG fav result=already-open source=%@ gen=%ld",
-                c[@"source"], (long)generation];
-            return;
-        }
-        void *ptr = [c[@"ptr"] pointerValue];
-        void *selfCopy = malloc(gFavNowPlayingSize);
-        memcpy(selfCopy, ptr, gFavNowPlayingSize);
-        void *loc = [c[@"loc"] pointerValue];
-        gSwiftRetainFn(loc);
-        CodaSwiftToggleCall(gFavToggleAddr, selfCopy);
-        NSInteger wrapperSize = gFavNowPlayingSize - gFavPlaylistOffset;
-        void *wrapperCopy = malloc(wrapperSize);
-        memcpy(wrapperCopy, (char *)ptr + gFavPlaylistOffset, wrapperSize);
-        NSString *fail = nil;
-        NSInteger after = CodaReadPlaylistTag(wrapperCopy, &fail);
-        free(wrapperCopy);
-        gSwiftReleaseFn(loc);
-        free(selfCopy);
-        [self diagLog:@"FG fav result=called source=%@ tagBefore=%ld tagAfter=%ld fail=%@ gen=%ld",
-            c[@"source"], (long)tag, (long)after, fail ?: @"-",
-            (long)generation];
-        [self diagLog:@"FG fav verify panel=%d tag=%ld gen=%ld",
-            (int)(after == 0), (long)after, (long)generation];
+    BOOL panelOpen = NO; NSInteger count = 0;
+    UIControl *star = [self favFindStarButton:top.view
+                                   generation:generation
+                                    panelOpen:&panelOpen count:&count];
+    if (!star) {
+        if (attempt < 4)
+            [self favButtonAttempt:attempt + 1 generation:generation tapTime:tapTime];
+        else
+            [self diagLog:@"FG fav fallback manual-star reason=%@ matches=%ld gen=%ld",
+                count == 0 ? @"no-star-button" : @"ambiguous-star",
+                (long)count, (long)generation];
         return;
     }
-    if (attempt < 4) {
-        [self favProbeAttempt:attempt + 1 generation:generation tapTime:tapTime];
+    if (panelOpen) {
+        [self diagLog:@"FG fav result=already-open gen=%ld", (long)generation];
         return;
     }
-    [self diagLog:@"FG fav fallback manual-star reason=%@ gen=%ld",
-        locs.count == 0 ? @"no-candidate" : @"ambiguous", (long)generation];
+    [self favActivateStar:star route:1 generation:generation tapTime:tapTime];
+}
+
+/// Activation routes in order, verify 0.35s after each:
+/// 1 sendActions TouchUpInside; 2 tap gesture _targets
+/// target/action invoke; 3 gesture setState Ended.
+- (void)favActivateStar:(UIControl *)star
+                  route:(NSInteger)route
+             generation:(NSInteger)generation
+                tapTime:(CFAbsoluteTime)tapTime {
+    if (generation != self.favTapGeneration) return;
+    CGRect wf = [star convertRect:star.bounds toView:nil];
+    NSString *routeName = route == 1 ? @"sendActions" :
+                          route == 2 ? @"gesture-targets" : @"gesture-state";
+    NSInteger invoked = 0;
+    if (route == 1) {
+        [star sendActionsForControlEvents:UIControlEventTouchUpInside];
+        invoked = 1;
+    } else {
+        for (UIGestureRecognizer *g in star.gestureRecognizers ?: @[]) {
+            if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
+            if (route == 2) {
+                for (Class cls = [g class]; cls && cls != [NSObject class];
+                     cls = class_getSuperclass(cls)) {
+                    Ivar iv = class_getInstanceVariable(cls, "_targets");
+                    if (!iv) continue;
+                    id targets = object_getIvar(g, iv);
+                    if (![targets isKindOfClass:[NSArray class]]) break;
+                    for (id t in (NSArray *)targets) {
+                        id target = nil; SEL action = NULL;
+                        for (Class tc = [t class]; tc && tc != [NSObject class];
+                             tc = class_getSuperclass(tc)) {
+                            Ivar tiv = class_getInstanceVariable(tc, "_target");
+                            if (tiv && !target) target = object_getIvar(t, tiv);
+                            Ivar aiv = class_getInstanceVariable(tc, "_action");
+                            if (aiv && !action)
+                                action = *(SEL *)((char *)(__bridge void *)t +
+                                                  ivar_getOffset(aiv));
+                        }
+                        [self diagLog:@"FG fav gesture-target target=%@ action=%s gen=%ld",
+                            target ? CodaShortClassName([target class]) : @"nil",
+                            action ? sel_getName(action) : "-", (long)generation];
+                        if (target && action &&
+                            [target respondsToSelector:action]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                            [target performSelector:action withObject:g];
+#pragma clang diagnostic pop
+                            invoked++;
+                        }
+                    }
+                    break;
+                }
+            } else if ([g respondsToSelector:@selector(setState:)]) {
+                [(id)g setState:UIGestureRecognizerStateEnded];
+                invoked++;
+            }
+        }
+    }
+    [self diagLog:@"FG fav activate route=%@ invoked=%ld starFrame=%.0f,%.0f elapsed=%.2f gen=%ld",
+        routeName, (long)invoked, wf.origin.x, wf.origin.y,
+        CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf favVerifyRoute:route generation:generation tapTime:tapTime];
+    });
+}
+
+- (void)favVerifyRoute:(NSInteger)route
+            generation:(NSInteger)generation
+               tapTime:(CFAbsoluteTime)tapTime {
+    if (generation != self.favTapGeneration) return;
+    UIViewController *top = [self favTopPresentedController];
+    BOOL panelOpen = NO; NSInteger count = 0;
+    UIControl *star = top ? [self favFindStarButton:top.view
+                                         generation:generation
+                                          panelOpen:&panelOpen count:&count]
+                          : nil;
+    NSString *routeName = route == 1 ? @"sendActions" :
+                          route == 2 ? @"gesture-targets" : @"gesture-state";
+    [self diagLog:@"FG fav verify route=%@ panel=%d matches=%ld elapsed=%.2f gen=%ld",
+        routeName, (int)panelOpen, (long)count,
+        CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
+    if (panelOpen) {
+        [self diagLog:@"FG fav result=panel-open route=%@ gen=%ld",
+            routeName, (long)generation];
+        return;
+    }
+    if (route < 3 && star) {
+        [self favActivateStar:star route:route + 1
+                   generation:generation tapTime:tapTime];
+        return;
+    }
+    [self diagLog:@"FG fav fallback manual-star reason=activation-failed gen=%ld",
+        (long)generation];
 }
 
 - (void)setMinimalSizeMode:(NSInteger)mode {
@@ -9828,8 +9710,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 pvc2 ? CodaShortClassName([pvc2 class]) : @"nil",
                 (int)savedOpaque, (int)CodaCustomBgPresentedOpaque,
                 sysBefore, sysAfter];
-            if (self.diagLogEnabled)
+            if (self.diagLogEnabled) {
                 [self customBgDisplayCheckWithReason:@"fg-presented"];
+                __weak typeof(self) weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.5 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    if (weakSelf.diagLogEnabled)
+                        [weakSelf customBgDisplayCheckWithReason:@"fg-presented-delayed"];
+                });
+            }
         }
     }
     NSInteger tab = self.tabBarController
