@@ -5583,7 +5583,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版33";
+    self.title = @"CodaTweak v3.0 测试版34";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7671,57 +7671,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation];
-    // test33: empty AX tree (friend device) — detect BEFORE
-    // entering player, sheet direct, no 15 retries / 2.33s,
-    // no sheet hidden behind player. Two quick censuses
-    // ~0.1s apart guard a transient empty reading.
-    NSInteger elements = 0, labels = 0;
-    [self favAXCensusElements:&elements labels:&labels];
-    [self diagLog:@"FG fav census phase=pre-player check=1 elements=%ld labels=%ld elapsed=%.2f gen=%ld",
-        (long)elements, (long)labels,
-        CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
-    if (elements > 0 && labels > 0) {
-        [self favOpenPlayerPanelGeneration:generation tapTime:tapTime];
-        return;
-    }
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || generation != strongSelf.favTapGeneration) return;
-        NSInteger e2 = 0, l2 = 0;
-        [strongSelf favAXCensusElements:&e2 labels:&l2];
-        NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
-        [strongSelf diagLog:@"FG fav census phase=pre-player check=2 elements=%ld labels=%ld elapsed=%.2f gen=%ld",
-            (long)e2, (long)l2, elapsed, (long)generation];
-        if (e2 == 0 || l2 == 0) {
-            [strongSelf diagLog:@"FG fav fallback route=presenter-sheet reason=empty-ax-tree emptyTree=1 prePlayer=1 elapsed=%.2f gen=%ld",
-                elapsed, (long)generation];
-            strongSelf.favSheetDirectPrePlayer = YES;
-            [strongSelf favSheetAttempt:1 generation:generation tapTime:tapTime];
-        } else {
-            [strongSelf favOpenPlayerPanelGeneration:generation tapTime:tapTime];
-        }
-    });
-}
-- (void)favAXCensusElements:(NSInteger *)outElements
-                     labels:(NSInteger *)outLabels {
-    UIWindow *window = [self hostWindow] ?: [self keyWindow];
-    NSInteger elements = 0, labels = 0;
-    if (window) {
-        NSMutableArray<id> *found = [NSMutableArray array];
-        NSMutableSet<NSValue *> *visited = [NSMutableSet set];
-        NSUInteger remaining = 6000;
-        collectAccessibleElementsInView(window, found, visited, &remaining);
-        elements = (NSInteger)found.count;
-        for (id el in found) {
-            NSString *label = [el respondsToSelector:@selector(accessibilityLabel)]
-                ? [el accessibilityLabel] : nil;
-            if (label.length > 0) labels++;
-        }
-    }
-    if (outElements) *outElements = elements;
-    if (outLabels) *outLabels = labels;
+    // test34: pre-player census cannot distinguish owner
+    // current page (deep scan elements=2 labels=0, test33 log
+    // misdetected empty 9 gens) from friend truly empty tree.
+    // Enter player first; early empty detection in player
+    // (labels none on two settled scans) -> dismiss + sheet.
+    [self favOpenPlayerPanelGeneration:generation tapTime:tapTime];
 }
 - (void)favOpenPlayerPanelGeneration:(NSInteger)generation
                              tapTime:(CFAbsoluteTime)tapTime {
@@ -7731,7 +7686,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                          CGRectGetHeight(window.bounds) - 60.0)
                            : CGPointZero;
     [self openNowPlayingAtPoint:point];
-    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO activates:0 starLogged:NO generation:generation tapTime:tapTime lastActivateTime:0];
+    [self favOpenPanelRetry:0 starFound:NO panelAlreadyOpen:NO activated:NO activates:0 starLogged:NO generation:generation tapTime:tapTime lastActivateTime:0 emptyScans:0];
 }
 /// Bounded retry (~0.15s, ~2.25s cap): find the player-page star
 /// in the window accessibility tree and activate it to open
@@ -7748,7 +7703,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                starLogged:(BOOL)starLogged
                generation:(NSInteger)generation
                   tapTime:(CFAbsoluteTime)tapTime
-         lastActivateTime:(CFAbsoluteTime)lastActivateTime {
+         lastActivateTime:(CFAbsoluteTime)lastActivateTime
+               emptyScans:(NSInteger)emptyScans {
     // v3.0 test19: a newer fav tap supersedes this chain;
     // overlapping retry loops from rapid taps must not race.
     if (generation != self.favTapGeneration) return;
@@ -7820,6 +7776,42 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // this tick's fresh scan decides: still open = skip,
     // gone = activate below. Early star line above keeps
     // the stale selected=1/retry=0 visible in the log.
+    BOOL emptyScan = (!star && labels.count == 0);
+    if (retry <= 3) {
+        [self diagLog:@"FG fav census phase=player retry=%ld labels=%ld starFound=%d emptyScan=%d emptyScans=%ld elapsed=%.2f gen=%ld",
+            (long)retry, (long)labels.count, (int)(star != nil),
+            (int)emptyScan, (long)emptyScans, elapsed, (long)generation];
+    }
+    BOOL presentedUpEarly = window.rootViewController.presentedViewController != nil ||
+        self.tabBarController.presentedViewController != nil;
+    if (emptyScan && retry >= 1 && elapsed >= 0.15 &&
+        (presentedUpEarly || retry >= 3)) {
+        emptyScans++;
+        if (emptyScans >= 2) {
+            [self diagLog:@"FG fav result route=ax-panel starFound=0 panelAlreadyOpen=0 activated=0 panelShown=0 retries=%ld activates=0 panelSource=- elapsed=%.2f gen=%ld",
+                (long)retry, elapsed, (long)generation];
+            [self diagLog:@"FG fav labels (none)"];
+            [self diagLog:@"FG fav fallback route=presenter-sheet reason=empty-ax-tree emptyTree=1 prePlayer=0 elapsed=%.2f gen=%ld",
+                elapsed, (long)generation];
+            UIViewController *top = [self favTopPresentedController];
+            UIWindow *win = [self hostWindow] ?: [self keyWindow];
+            if (top && top != win.rootViewController) {
+                [self diagLog:@"FG fav sheet dismiss-player top=%@ elapsed=%.2f gen=%ld",
+                    CodaShortClassName([top class]), elapsed, (long)generation];
+                __weak typeof(self) weakSelf = self;
+                [top dismissViewControllerAnimated:NO completion:^{
+                    [weakSelf diagLog:@"FG fav sheet player-dismissed elapsed=%.2f gen=%ld",
+                        CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
+                    [weakSelf favSheetAttempt:1 generation:generation tapTime:tapTime];
+                }];
+            } else {
+                [self favSheetAttempt:1 generation:generation tapTime:tapTime];
+            }
+            return;
+        }
+    } else if (!emptyScan) {
+        emptyScans = 0;
+    }
     BOOL presentedUp = window.rootViewController.presentedViewController != nil ||
         self.tabBarController.presentedViewController != nil;
     BOOL verdictReady = elapsed >= 0.15 && retry >= 1 &&
@@ -7877,7 +7869,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                              starLogged:starLogged
                              generation:generation
                                 tapTime:tapTime
-                       lastActivateTime:now];
+                       lastActivateTime:now emptyScans:0];
         });
         return;
     }
@@ -7893,7 +7885,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                              starLogged:starLogged
                              generation:generation
                                 tapTime:tapTime
-                        lastActivateTime:lastActivateTime];
+                        lastActivateTime:lastActivateTime
+                             emptyScans:emptyScans];
         });
         return;
     }
