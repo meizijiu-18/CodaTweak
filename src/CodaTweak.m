@@ -7343,7 +7343,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // then open the player page so the star can be tapped manually.
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=presenter-direct",
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+presenter-direct",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation];
