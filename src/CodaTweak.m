@@ -1922,7 +1922,7 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
 }
 
 
-#pragma mark - AddToPlaylistPresenter bridge (v3.0 test22, non-AX star route)
+#pragma mark - AddToPlaylistPresenter bridge (v3.0 test24, non-AX star route)
 
 /// Owner direction 2026-12-31: "不能走无障碍树路线". On the
 /// friend's iOS 27.3/TrollStore device the accessibility tree is
@@ -1931,17 +1931,34 @@ static uintptr_t CodaResolveShowNowPlayingAddress(void) {
 /// AddToPlaylistPresenter.shared.track = track presents the
 /// window-level AddToPlaylistSheet (收藏到歌单) via
 /// AddToPlaylistPresentation on IOSMainWindow; PlayerBar and song
-/// rows use exactly this. So: read PlayerService.currentTrack
-/// (Track?) through its Swift getter and assign it to
-/// AddToPlaylistPresenter.shared.track through its Swift setter.
-/// No accessibility tree, no synth touch. Setting the same track
-/// again cannot toggle-close an open sheet (sheet(item:) identity
-/// is the track id); dismissal nils the binding, so a repeat tap
-/// reopens. Symbols resolved in the CodaIOS image by name and
-/// segment-validated like the PlayerService routes; instances
-/// metadata-validated before any call. Optional<Track> is a large
-/// struct: getter returns via sret (x8), setter takes it indirect
-/// (pointer in x0), self in x20 both ways.
+/// rows use exactly this.
+///
+/// test22 searched for a track setter symbol; test23 probe proved
+/// none exists in 0.1.8-beta2 (shared/track getter/keypath/
+/// metadata hit, setter miss, owner log 2026-12-31). Local
+/// disassembly of the beta2 CodaIOS binary shows why and what
+/// the official assignment actually calls: @Published assignment
+/// is Combine's Published._enclosingInstance subscript setter
+/// (luisZ), not a presenter setter. Official call site
+/// (shared.track = track, 0x100da1c5c in beta2): build the
+/// Track? value, swift_getKeyPath(patternA) -> wrapped keypath,
+/// swift_getKeyPath(patternB) -> storage keypath,
+/// swift_retain(presenter), then
+/// luisZ(&value, presenter, wrappedKP, storageKP); the setter
+/// consumes the +1 value and the presenter retain, and sends
+/// objectWillChange itself. The presenter track getter
+/// (0x100da7328) is the mirror: same two keypath patterns, then
+/// luigZ with sret. So the keypath patterns are recovered at
+/// runtime by parsing the adrp/add pairs in the track getter's
+/// first instructions — no hard-coded address, and a host build
+/// whose getter shape differs fails logged, not crashed (the
+/// 0.1.7 question: same presenter structure in source, but
+/// untested until a 0.1.7 device log shows result=1/presented=1).
+///
+/// test23 probe also showed track/currentTrack = unavailable:
+/// swift_getOptionalTypeMetadata takes (request, wrappedType);
+/// test23 passed only the wrapped type. Fixed here. And
+/// PlayerService.currentTrack mangles AA0F0V, not AA5TrackV.
 __asm__(
     ".text\n"
     ".globl _CodaSwiftCallSRet\n"
@@ -1955,55 +1972,100 @@ __asm__(
     "  blr x16\n"
     "  ldp x20, x30, [sp], #16\n"
     "  ret\n"
-    ".globl _CodaSwiftCallIndirectArg\n"
-    ".private_extern _CodaSwiftCallIndirectArg\n"
-    "_CodaSwiftCallIndirectArg:\n"   // x0=fn x1=self x2=buffer
-    "  stp x20, x30, [sp, #-16]!\n"
-    "  mov x16, x0\n"
-    "  mov x20, x1\n"
-    "  mov x0, x2\n"
-    "  blr x16\n"
-    "  ldp x20, x30, [sp], #16\n"
-    "  ret\n"
 );
 extern void CodaSwiftCallSRet(uintptr_t fn, id self, void *buffer);
-extern void CodaSwiftCallIndirectArg(uintptr_t fn, id self, void *buffer);
+
+typedef void *(*CodaMetadataAccessorFn)(long);
+typedef void *(*CodaOptionalMetaFn)(long, void *);
+typedef void *(*CodaGetKeyPathFn)(void *);
+typedef void *(*CodaSwiftRetainFn)(void *);
+typedef void (*CodaPublishedSetterFn)(void *, id, void *, void *);
 
 static uintptr_t gPresenterStorageAddr = 0;
-static uintptr_t gPresenterTrackSetterAddr = 0;
+static uintptr_t gPresenterTrackGetterAddr = 0;
 static uintptr_t gPresenterMetadataAddr = 0;
 static uintptr_t gCurrentTrackGetterAddr = 0;
 static uintptr_t gTrackMetadataAddr = 0;
+static uintptr_t gKeyPathPatternA = 0;
+static uintptr_t gKeyPathPatternB = 0;
+static CodaPublishedSetterFn gPublishedSetterFn = NULL;
+static CodaGetKeyPathFn gGetKeyPathFn = NULL;
+static CodaSwiftRetainFn gSwiftRetainFn = NULL;
+static CodaSwiftRetainFn gSwiftReleaseFn = NULL;
 static BOOL gPresenterRouteResolved = NO;
 static NSString *gPresenterRouteFail = nil;
+
+/// Recover the two swift_getKeyPath pattern addresses from the
+/// presenter track getter: its first instructions are
+/// adrp x0,page / add x0,x0,#imm / bl swift_getKeyPath, twice.
+/// Returns NO if that shape is not found in the first 24
+/// instructions (different host build: fail logged).
+static BOOL CodaExtractKeyPathPatterns(uintptr_t getter) {
+    const uint32_t *insn = (const uint32_t *)getter;
+    uintptr_t found[2] = {0, 0};
+    int n = 0;
+    for (int i = 0; i < 24 && n < 2; i++) {
+        uint32_t w = insn[i];
+        if ((w & 0x9F00001F) != 0x90000000) continue; // adrp x0
+        uint32_t w2 = insn[i + 1];
+        if ((w2 & 0xFFC003FF) != 0x91000000) continue; // add x0,x0,#imm
+        int64_t immhi = (w >> 5) & 0x7FFFF;
+        int64_t immlo = (w >> 29) & 3;
+        int64_t imm = (immhi << 2) | immlo;
+        if (imm & (1LL << 20)) imm -= (1LL << 21);
+        uintptr_t page = ((getter + i * 4) & ~0xFFFULL) + (imm << 12);
+        found[n++] = page + ((w2 >> 10) & 0xFFF);
+        i++;
+    }
+    if (n != 2) return NO;
+    gKeyPathPatternA = found[0];
+    gKeyPathPatternB = found[1];
+    return YES;
+}
 
 static BOOL CodaResolvePresenterRoute(void) {
     if (gPresenterRouteResolved) return gPresenterRouteFail == nil;
     gPresenterRouteResolved = YES;
     uintptr_t storage = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore22AddToPlaylistPresenterC6sharedACvpZ");
-    uintptr_t setter = CodaLookupSymbolInMainBinary(
-        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvs");
+    uintptr_t trackGetter = CodaLookupSymbolInMainBinary(
+        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvg");
     uintptr_t meta = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore22AddToPlaylistPresenterCMa");
     uintptr_t getter = CodaLookupSymbolInMainBinary(
-        "_$s8CodaCore13PlayerServiceC12currentTrackAA5TrackVSgvg");
+        "_$s8CodaCore13PlayerServiceC12currentTrackAA0F0VSgvg");
     uintptr_t trackMeta = CodaLookupSymbolInMainBinary(
         "_$s8CodaCore5TrackVMa");
+    gPublishedSetterFn = (CodaPublishedSetterFn)dlsym(RTLD_DEFAULT,
+        "_$s7Combine9PublishedV18_enclosingInstance7wrapped7storage"
+        "xqd___s24ReferenceWritableKeyPathCyqd__xGAHyqd__ACyxGGtcRld__CluisZ");
+    gGetKeyPathFn = (CodaGetKeyPathFn)dlsym(RTLD_DEFAULT,
+        "swift_getKeyPath");
+    gSwiftRetainFn = (CodaSwiftRetainFn)dlsym(RTLD_DEFAULT,
+        "swift_retain");
+    gSwiftReleaseFn = (CodaSwiftRetainFn)dlsym(RTLD_DEFAULT,
+        "swift_release");
     if (!storage) gPresenterRouteFail = @"no-presenter-storage";
-    else if (!setter) gPresenterRouteFail = @"no-track-setter";
+    else if (!trackGetter) gPresenterRouteFail = @"no-track-getter";
     else if (!meta) gPresenterRouteFail = @"no-presenter-meta";
     else if (!getter) gPresenterRouteFail = @"no-currentTrack-getter";
     else if (!trackMeta) gPresenterRouteFail = @"no-track-meta";
+    else if (!gPublishedSetterFn) gPresenterRouteFail = @"no-published-setter";
+    else if (!gGetKeyPathFn || !gSwiftRetainFn || !gSwiftReleaseFn)
+        gPresenterRouteFail = @"no-swift-runtime-fn";
     else if (!CodaAddressIsInDataSegment(storage) ||
-             !CodaAddressIsInTextSegment(setter) ||
+             !CodaAddressIsInTextSegment(trackGetter) ||
              !CodaAddressIsInTextSegment(meta) ||
              !CodaAddressIsInTextSegment(getter) ||
              !CodaAddressIsInTextSegment(trackMeta))
         gPresenterRouteFail = @"segment";
+    else if (!CodaExtractKeyPathPatterns(trackGetter) ||
+             !CodaAddressIsInTextSegment(gKeyPathPatternA) ||
+             !CodaAddressIsInTextSegment(gKeyPathPatternB))
+        gPresenterRouteFail = @"no-keypath-patterns";
     if (gPresenterRouteFail) return NO;
     gPresenterStorageAddr = storage;
-    gPresenterTrackSetterAddr = setter;
+    gPresenterTrackGetterAddr = trackGetter;
     gPresenterMetadataAddr = meta;
     gCurrentTrackGetterAddr = getter;
     gTrackMetadataAddr = trackMeta;
@@ -2015,15 +2077,68 @@ static BOOL CodaIsValidPresenter(id obj) {
     uintptr_t p = (uintptr_t)obj;
     if ((p & 0xF) != 0 || p < 0x100000000ULL) return NO;
     if (gPresenterMetadataAddr == 0) return NO;
-    typedef void *(*CodaMetadataAccessorFn)(long);
     void *expected = ((CodaMetadataAccessorFn)gPresenterMetadataAddr)(0);
     if (!expected) return NO;
     return (*(void **)p == expected || *(void **)(p + 8) == expected);
 }
 
-/// Returns: 1 = setter called, 0 = route unavailable (fail reason
-/// in *outFail), -1 = currentTrack nil. Main thread only.
-static NSInteger CodaPresenterOpenCurrentTrack(NSString **outFail) {
+/// Optional<Track> value witness table + size, or NULL.
+static void **CodaOptionalTrackVWT(size_t *outSize, void **outMeta) {
+    void *trackMeta = ((CodaMetadataAccessorFn)gTrackMetadataAddr)(0);
+    CodaOptionalMetaFn optMetaFn = (CodaOptionalMetaFn)
+        dlsym(RTLD_DEFAULT, "swift_getOptionalTypeMetadata");
+    if (!trackMeta || !optMetaFn) return NULL;
+    void *optMeta = optMetaFn(0, trackMeta);
+    if (!optMeta) return NULL;
+    void **vwt = ((void **)optMeta)[-1];
+    size_t size = ((size_t *)vwt)[7];
+    if (size == 0 || size > 8192) return NULL;
+    if (outSize) *outSize = size;
+    if (outMeta) *outMeta = optMeta;
+    return vwt;
+}
+
+/// Read a Track? getter (sret) into a fresh +1 buffer.
+/// Returns buffer (caller owns the value), or NULL with
+/// *outFail set; *outTag = 0 some / 1 none.
+static void *CodaReadOptionalTrack(uintptr_t getter, id selfObj,
+                                   unsigned *outTag,
+                                   NSString **outFail) {
+    size_t size = 0;
+    void *optMeta = NULL;
+    void **vwt = CodaOptionalTrackVWT(&size, &optMeta);
+    if (!vwt) {
+        if (outFail) *outFail = @"no-optional-metadata";
+        return NULL;
+    }
+    void *buffer = calloc(1, size + 16);
+    CodaSwiftCallSRet(getter, selfObj, buffer);
+    typedef unsigned (*CodaEnumTagFn)(void *, unsigned, void *);
+    unsigned tag = ((CodaEnumTagFn)vwt[5])(buffer, 1, optMeta);
+    if (outTag) *outTag = tag;
+    return buffer;
+}
+
+static void CodaDestroyOptionalTrack(void *buffer) {
+    size_t size = 0;
+    void *optMeta = NULL;
+    void **vwt = CodaOptionalTrackVWT(&size, &optMeta);
+    if (vwt) {
+        typedef void (*CodaDestroyFn)(void *, void *);
+        ((CodaDestroyFn)vwt[0])(buffer, optMeta);
+    }
+    free(buffer);
+}
+
+/// Returns: 1 = Published setter called, 0 = route unavailable
+/// (fail reason in *outFail), -1 = currentTrack nil. Main
+/// thread only. *outPresenterHadTrack: presenter.track was
+/// already non-nil before the write (sheet already open or
+/// stale binding; reassigning the same track cannot
+/// toggle-close sheet(item:), identity is the track id).
+static NSInteger CodaPresenterOpenCurrentTrack(NSString **outFail,
+                                               BOOL *outPresenterHadTrack) {
+    if (outPresenterHadTrack) *outPresenterHadTrack = NO;
     if (!CodaResolvePresenterRoute()) {
         if (outFail) *outFail = gPresenterRouteFail;
         return 0;
@@ -2043,180 +2158,46 @@ static NSInteger CodaPresenterOpenCurrentTrack(NSString **outFail) {
         if (outFail) *outFail = @"presenter-instance-invalid";
         return 0;
     }
-    typedef void *(*CodaMetadataAccessorFn)(long);
-    void *trackMeta = ((CodaMetadataAccessorFn)gTrackMetadataAddr)(0);
-    typedef void *(*CodaOptionalMetaFn)(void *);
-    CodaOptionalMetaFn optMetaFn = (CodaOptionalMetaFn)
-        dlsym(RTLD_DEFAULT, "swift_getOptionalTypeMetadata");
-    if (!trackMeta || !optMetaFn) {
-        if (outFail) *outFail = @"no-optional-metadata";
+    // Already-open readback via the track getter (sret).
+    unsigned presenterTag = 1;
+    NSString *readFail = nil;
+    void *presenterBuffer = CodaReadOptionalTrack(
+        gPresenterTrackGetterAddr, presenter, &presenterTag, &readFail);
+    if (presenterBuffer) {
+        if (outPresenterHadTrack)
+            *outPresenterHadTrack = (presenterTag == 0);
+        CodaDestroyOptionalTrack(presenterBuffer);
+    }
+    unsigned tag = 1;
+    void *buffer = CodaReadOptionalTrack(
+        gCurrentTrackGetterAddr, svc, &tag, &readFail);
+    if (!buffer) {
+        if (outFail) *outFail = readFail ?: @"no-optional-metadata";
         return 0;
     }
-    void *optMeta = optMetaFn(trackMeta);
-    if (!optMeta) {
-        if (outFail) *outFail = @"no-optional-metadata";
-        return 0;
-    }
-    void **vwt = ((void **)optMeta)[-1];
-    size_t size = ((size_t *)vwt)[7];
-    if (size == 0 || size > 8192) {
-        if (outFail) *outFail = @"bad-optional-size";
-        return 0;
-    }
-    void *buffer = calloc(1, size + 16);
-    CodaSwiftCallSRet(gCurrentTrackGetterAddr, svc, buffer);
-    typedef unsigned (*CodaEnumTagFn)(void *, unsigned, void *);
-    unsigned tag = ((CodaEnumTagFn)vwt[5])(buffer, 1, optMeta);
     if (tag != 0) { // .none
-        typedef void (*CodaDestroyFn)(void *, void *);
-        ((CodaDestroyFn)vwt[0])(buffer, optMeta);
-        free(buffer);
+        CodaDestroyOptionalTrack(buffer);
         return -1;
     }
-    // Setter consumes the +1 value from the getter copy.
-    CodaSwiftCallIndirectArg(gPresenterTrackSetterAddr, presenter, buffer);
-    free(buffer);
+    // Official assignment sequence (beta2 call site): keypaths
+    // from the getter's patterns, retain presenter, Published
+    // subscript setter consumes value + presenter retain and
+    // sends objectWillChange; keypaths released after.
+    void *wrappedKP = gGetKeyPathFn((void *)gKeyPathPatternA);
+    void *storageKP = gGetKeyPathFn((void *)gKeyPathPatternB);
+    if (!wrappedKP || !storageKP) {
+        if (wrappedKP) gSwiftReleaseFn(wrappedKP);
+        if (storageKP) gSwiftReleaseFn(storageKP);
+        CodaDestroyOptionalTrack(buffer);
+        if (outFail) *outFail = @"keypath-null";
+        return 0;
+    }
+    gSwiftRetainFn((__bridge void *)presenter);
+    gPublishedSetterFn(buffer, presenter, wrappedKP, storageKP);
+    gSwiftReleaseFn(wrappedKP);
+    gSwiftReleaseFn(storageKP);
+    free(buffer); // value consumed by the setter
     return 1;
-}
-
-
-/// v3.0 test23 probe (owner log 2026-12-31: no-track-setter).
-/// Official 0.1.7 source TrackList.swift:1069: @MainActor final
-/// class AddToPlaylistPresenter: ObservableObject { static let
-/// shared; @Published var track: Track? }. Local inspection of the
-/// 0.1.8-beta2 CodaIOS symtab: shared storage, track getter (vg),
-/// metadata and _track backing descriptor exist, but NO track
-/// setter (vs) symbol — the @Published setter was inlined /
-/// internalised under WMO, and PlayerService.currentTrack getter
-/// mangles AA0F0V, not the AA5TrackV test22 searched. No callable
-/// setter is known, and a direct _track field write would guess
-/// the Published storage offset, so test23 is probe-only: dump
-/// bounded matching symbols + candidate hit/miss + presenter
-/// instance words once per launch, then fall back to player page.
-/// AX route stays off. Getter calls below use symbols verified
-/// present in the beta2 symtab, same sret ABI as test22 design;
-/// only the Optional tag (nil / non-nil) is logged.
-static BOOL gPresenterProbeDone = NO;
-static NSString *CodaPresenterProbeTag(uintptr_t getter, id selfObj) {
-    uintptr_t trackMetaAddr = CodaLookupSymbolInMainBinary(
-        "_$s8CodaCore5TrackVMa");
-    if (!getter || !selfObj || !trackMetaAddr) return @"unavailable";
-    typedef void *(*CodaMetadataAccessorFn)(long);
-    void *trackMeta = ((CodaMetadataAccessorFn)trackMetaAddr)(0);
-    typedef void *(*CodaOptionalMetaFn)(void *);
-    CodaOptionalMetaFn optMetaFn = (CodaOptionalMetaFn)
-        dlsym(RTLD_DEFAULT, "swift_getOptionalTypeMetadata");
-    if (!trackMeta || !optMetaFn) return @"unavailable";
-    void *optMeta = optMetaFn(trackMeta);
-    if (!optMeta) return @"unavailable";
-    void **vwt = ((void **)optMeta)[-1];
-    size_t size = ((size_t *)vwt)[7];
-    if (size == 0 || size > 8192) return @"bad-size";
-    void *buffer = calloc(1, size + 16);
-    CodaSwiftCallSRet(getter, selfObj, buffer);
-    typedef unsigned (*CodaEnumTagFn)(void *, unsigned, void *);
-    unsigned tag = ((CodaEnumTagFn)vwt[5])(buffer, 1, optMeta);
-    typedef void (*CodaDestroyFn)(void *, void *);
-    ((CodaDestroyFn)vwt[0])(buffer, optMeta);
-    free(buffer);
-    return tag == 0 ? @"non-nil" : @"nil";
-}
-static NSArray<NSString *> *CodaPresenterProbeLines(void) {
-    if (gPresenterProbeDone) return @[];
-    gPresenterProbeDone = YES;
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    static const char *candidates[] = {
-        "_$s8CodaCore22AddToPlaylistPresenterC6sharedACvpZ",
-        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvg",
-        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvs",
-        "_$s8CodaCore22AddToPlaylistPresenterC5trackAA5TrackVSgvpACTK",
-        "_$s8CodaCore22AddToPlaylistPresenterCMa",
-        "_$s8CodaCore13PlayerServiceC12currentTrackAA0F0VSgvg",
-        "_$s8CodaCore13PlayerServiceC12currentTrackAA5TrackVSgvg",
-        "_$s8CodaCore5TrackVMa",
-    };
-    for (NSUInteger i = 0; i < sizeof(candidates)/sizeof(candidates[0]); i++) {
-        uintptr_t addr = CodaLookupSymbolInMainBinary(candidates[i]);
-        [lines addObject:[NSString stringWithFormat:
-            @"FG fav probe candidate hit=%d seg=%@ sym=%s",
-            (int)(addr != 0),
-            addr ? (CodaAddressIsInTextSegment(addr) ? @"text" :
-                    CodaAddressIsInDataSegment(addr) ? @"data" : @"other")
-                 : @"-",
-            candidates[i]]];
-    }
-    const struct nlist_64 *symbols = NULL;
-    const char *strings = NULL;
-    uint32_t count = 0, strsize = 0;
-    uintptr_t slide = 0;
-    if (CodaMainBinarySymtab(&symbols, &strings, &count, &strsize, &slide)) {
-        static const char *needles[] = {
-            "AddToPlaylistPresenter", "playlistTrack", "AddToPlaylistSheet",
-        };
-        NSMutableSet<NSString *> *seen = [NSMutableSet set];
-        NSUInteger emitted = 0;
-        for (uint32_t i = 0; i < count && emitted < 60; i++) {
-            const struct nlist_64 *nl = &symbols[i];
-            if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
-            if (nl->n_value == 0 || nl->n_sect == 0) continue;
-            const char *name = strings + nl->n_un.n_strx;
-            if (strlen(name) > 160) continue;
-            BOOL match = NO;
-            for (NSUInteger k = 0; k < 3; k++)
-                if (strstr(name, needles[k])) { match = YES; break; }
-            if (!match) continue;
-            NSString *ns = [NSString stringWithUTF8String:name];
-            if ([seen containsObject:ns]) continue;
-            [seen addObject:ns];
-            [lines addObject:[NSString stringWithFormat:
-                @"FG fav probe sym %@", ns]];
-            emitted++;
-        }
-        [lines addObject:[NSString stringWithFormat:
-            @"FG fav probe sym-dump emitted=%lu cap=60",
-            (unsigned long)emitted]];
-    } else {
-        [lines addObject:@"FG fav probe symtab unavailable"];
-    }
-    uintptr_t storage = CodaLookupSymbolInMainBinary(candidates[0]);
-    uintptr_t meta = CodaLookupSymbolInMainBinary(candidates[4]);
-    id presenter = nil;
-    if (storage && CodaAddressIsInDataSegment(storage)) {
-        void *raw = *(void **)storage;
-        presenter = raw ? (__bridge id)raw : nil;
-    }
-    BOOL valid = NO;
-    if (presenter && meta && CodaAddressIsInTextSegment(meta)) {
-        typedef void *(*CodaMetadataAccessorFn)(long);
-        void *expected = ((CodaMetadataAccessorFn)meta)(0);
-        uintptr_t p = (uintptr_t)presenter;
-        valid = expected && (*(void **)p == expected ||
-                             *(void **)(p + 8) == expected);
-    }
-    [lines addObject:[NSString stringWithFormat:
-        @"FG fav probe presenter present=%d valid=%d track=%@",
-        (int)(presenter != nil), (int)valid,
-        valid ? CodaPresenterProbeTag(
-            CodaLookupSymbolInMainBinary(candidates[1]), presenter)
-              : @"unavailable"]];
-    if (valid) {
-        uintptr_t *words = (uintptr_t *)(__bridge void *)presenter;
-        NSMutableString *dump = [NSMutableString string];
-        for (int i = 0; i < 16; i++)
-            [dump appendFormat:@"%s%lx", i ? "," : "",
-                (unsigned long)words[i]];
-        [lines addObject:[NSString stringWithFormat:
-            @"FG fav probe presenter-words %@", dump]];
-    }
-    id svc = nil;
-    if (CodaResolvePlayerAddresses()) svc = CodaPlayerServiceInstance();
-    [lines addObject:[NSString stringWithFormat:
-        @"FG fav probe currentTrack=%@",
-        (svc && CodaIsValidPlayerService(svc))
-            ? CodaPresenterProbeTag(
-                CodaLookupSymbolInMainBinary(candidates[5]), svc)
-            : @"unavailable"]];
-    return lines;
 }
 
 /// PUBLISHER-SEND TEST BUILD: resolve the mini-player tap closure's
@@ -5414,7 +5395,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版23";
+    self.title = @"CodaTweak v3.0 测试版24";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7483,12 +7464,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // then open the player page so the star can be tapped manually.
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
-    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+presenter-probe",
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=ax-off+presenter-direct",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation];
-    for (NSString *line in CodaPresenterProbeLines())
-        [self diagLog:@"%@", line];
     [self favDirectAttempt:1 generation:generation tapTime:tapTime];
 }
 
@@ -7504,10 +7483,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                  tapTime:(CFAbsoluteTime)tapTime {
     if (generation != self.favTapGeneration) return;
     NSString *fail = nil;
-    NSInteger result = CodaPresenterOpenCurrentTrack(&fail);
+    BOOL presenterHadTrack = NO;
+    NSInteger result = CodaPresenterOpenCurrentTrack(&fail,
+                                                    &presenterHadTrack);
     NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - tapTime;
-    [self diagLog:@"FG fav direct attempt=%ld result=%ld fail=%@ elapsed=%.2f gen=%ld",
-        (long)attempt, (long)result, fail ?: @"-", elapsed, (long)generation];
+    [self diagLog:@"FG fav direct attempt=%ld result=%ld fail=%@ presenterHadTrack=%d elapsed=%.2f gen=%ld",
+        (long)attempt, (long)result, fail ?: @"-",
+        (int)presenterHadTrack, elapsed, (long)generation];
     if (result == 1) {
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
