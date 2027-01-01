@@ -5658,7 +5658,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0";
+    self.title = @"CodaTweak v3.0 测试版47";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -20623,8 +20623,40 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
     }
     NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
     [self diagLog:@"FG long-player nav go=%ld %@", (long)target, names[(NSUInteger)target]];
-    if (target == 1 && self.tabBarController.selectedIndex == 1) {
-        [self swipeUpToExplore];
+    if (target == self.tabBarController.selectedIndex) {
+        // v3.0 test47 (owner): selecting the CURRENT tab in
+        // minimal nav: not at top -> scroll to top; already
+        // at top -> act as back (pop one level). Root at top
+        // does nothing (explore search setting preserved).
+        [self cancelDismissalShrinkForInteraction:@"long-nav-reselect"];
+        UIViewController *vc = self.tabBarController.selectedViewController;
+        UINavigationController *nav =
+            [vc isKindOfClass:[UINavigationController class]]
+                ? (UINavigationController *)vc
+                : vc.navigationController;
+        UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+        CGFloat topOffset = scroll ? -scroll.adjustedContentInset.top : 0;
+        if (scroll && scroll.contentOffset.y > topOffset + 1) {
+            [self diagLog:@"FG long-player nav reselect scroll-top sel=%ld fromOffY=%.0f topOffY=%.0f depth=%ld",
+                (long)target, scroll.contentOffset.y, topOffset,
+                (long)(nav ? nav.viewControllers.count : 0)];
+            [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,
+                                                  topOffset)
+                            animated:YES];
+        } else if (nav && nav.viewControllers.count > 1) {
+            [self diagLog:@"FG long-player nav reselect back sel=%ld depth=%ld offY=%.0f",
+                (long)target, (long)nav.viewControllers.count,
+                scroll ? scroll.contentOffset.y : 0];
+            [nav popViewControllerAnimated:YES];
+        } else if (target == 1 && self.exploreTopSearchEnabled && scroll) {
+            [self diagLog:@"FG long-player nav reselect at-top search=1 offY=%.0f",
+                scroll.contentOffset.y];
+            [self focusExploreSearchField:@"long-nav"];
+        } else {
+            [self diagLog:@"FG long-player nav reselect at-top no-back sel=%ld depth=%ld scroll=%d",
+                (long)target, (long)(nav ? nav.viewControllers.count : 0),
+                (int)(scroll != nil)];
+        }
     } else {
         [self selectTab:target];
     }
