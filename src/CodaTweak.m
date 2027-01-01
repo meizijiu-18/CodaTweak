@@ -5653,7 +5653,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版44";
+    self.title = @"CodaTweak v3.0";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -6444,7 +6444,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             route.translatesAutoresizingMaskIntoConstraints = NO;
             [cell.contentView addSubview:route];
             [NSLayoutConstraint activateConstraints:@[
-                [route.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-12],
+                [route.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-28],
                 [route.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
                 [route.heightAnchor constraintEqualToConstant:44],
             ]];
@@ -6462,7 +6462,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [route setImage:[[UIImage systemImageNamed:@"chevron.up.chevron.down"]
                                  imageByApplyingSymbolConfiguration:chevCfg]
                    forState:UIControlStateNormal];
-            route.imageEdgeInsets = UIEdgeInsetsMake(0, 4, 0, -4);
+            route.imageEdgeInsets = UIEdgeInsetsZero;
+            route.titleEdgeInsets = UIEdgeInsetsMake(0, 0, 0, 4);
             __weak typeof(self) weakSelf = self;
             UIAction *pageAction = [UIAction actionWithTitle:@"page" image:nil identifier:nil
                 handler:^(__kindof UIAction *action) {
