@@ -5658,7 +5658,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版50";
+    self.title = @"CodaTweak v3.0 测试版51";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -17103,6 +17103,53 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     UIUserInterfaceStyle verdict = current;
     NSString *src = blackIgnored ? @"black-ignore" : @"keep";
+    // v3.0 test51: system glass verdict probe/use.
+    // Native tab bar / accessory traits only count as a
+    // system content verdict when they deviate from the
+    // window (Coda setting) style: equal to window is
+    // indistinguishable from app setting, so sampling
+    // fallback decides exactly as before. Custom-bg
+    // ordinary-page gate above already returned, so
+    // that exception is preserved. Scroll/modal/trait
+    // freezes above are untouched; hold rule below
+    // still blocks same-page flips.
+    UIUserInterfaceStyle systemVerdict =
+        UIUserInterfaceStyleUnspecified;
+    NSString *systemSrc = @"none";
+    if ([self isSafariFamilyStyle] &&
+        winStyle != UIUserInterfaceStyleUnspecified) {
+        if (tabStyle != UIUserInterfaceStyleUnspecified &&
+            tabStyle != winStyle) {
+            systemVerdict = tabStyle; systemSrc = @"tab";
+        } else if (accStyle != UIUserInterfaceStyleUnspecified &&
+                   accStyle != winStyle) {
+            systemVerdict = accStyle; systemSrc = @"acc";
+        }
+    }
+    if (self.diagLogEnabled) {
+        static NSString *lastSysSig = nil;
+        NSString *sig = [NSString stringWithFormat:
+            @"%ld|%ld|%ld|%ld|%ld|%d|%.2f",
+            (long)winStyle,(long)tabStyle,(long)accStyle,
+            (long)scrollStyle,(long)systemVerdict,
+            (int)sampled, sampled ? lum : -1.0];
+        if (![sig isEqualToString:lastSysSig]) {
+            lastSysSig = [sig copy];
+            [self diagLog:@"FG appearance system-verdict "
+                "win=%ld tab=%ld acc=%ld scroll=%ld "
+                "system=%ld src=%@ sampled=%d lum=%.2f "
+                "darkF=%.2f lightF=%.2f keep=%ld "
+                "fallback=%@",
+                (long)winStyle,(long)tabStyle,(long)accStyle,
+                (long)scrollStyle,(long)systemVerdict,
+                systemSrc,(int)sampled,
+                sampled ? lum : -1.0,
+                self.appearanceDarkFrac,
+                self.appearanceLightFrac,(long)current,
+                systemVerdict == UIUserInterfaceStyleUnspecified
+                    ? @"sampling" : @"none"];
+        }
+    }
     // v1.32 test1: wider hysteresis band (was
     // 0.60/0.40) so colourful pages sit in the keep
     // band instead of crossing a threshold.
@@ -17116,7 +17163,15 @@ static void collectAccessibleElementsInView(UIView *view,
         CFAbsoluteTimeGetCurrent() <
             self.appearanceTraitRefreshUntil &&
         winStyle != UIUserInterfaceStyleUnspecified;
-    if (sampled && traitRefreshing) {
+    if (systemVerdict != UIUserInterfaceStyleUnspecified &&
+        (pageRefreshing || resuming ||
+         current == UIUserInterfaceStyleUnspecified)) {
+        verdict = systemVerdict; src = @"system-glass";
+        [self diagLog:@"FG appearance system-verdict use "
+            "verdict=%ld src=%@ lum=%.2f sampled=%d keep=%ld",
+            (long)verdict, systemSrc,
+            sampled ? lum : -1.0, (int)sampled, (long)current];
+    } else if (sampled && traitRefreshing) {
         // New window style wins unless the page background
         // is strongly opposite (see property note).
         BOOL strongLight = lum >= 0.75 &&
@@ -17391,7 +17446,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // still scrolling at the cap drops the probe and
     // never re-opens the window mid-scroll. Other
     // styles keep the retry<4 cap and landing exactly.
-    BOOL minimalRecheck = [self isLongPlayerStyle];
+    BOOL minimalRecheck = [self isSafariFamilyStyle];
     if (scrollingNow && retry < (minimalRecheck ? 20 : 4)) {
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -17458,7 +17513,7 @@ static void collectAccessibleElementsInView(UIView *view,
     // freeze/grace/window state changes. Tab-switch
     // and every other style are unchanged.
     if ([reason isEqualToString:@"will-appear"] &&
-        [self isLongPlayerStyle]) {
+        [self isSafariFamilyStyle]) {
         UIScrollView *ms = [self mainScrollViewForSelectedTab];
         BOOL scrollingNow = ms != nil &&
             (ms.isDragging || ms.isDecelerating ||
