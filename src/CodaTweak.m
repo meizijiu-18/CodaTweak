@@ -5658,7 +5658,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版47";
+    self.title = @"CodaTweak v3.0 测试版48";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -20629,11 +20629,41 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         // at top -> act as back (pop one level). Root at top
         // does nothing (explore search setting preserved).
         [self cancelDismissalShrinkForInteraction:@"long-nav-reselect"];
-        UIViewController *vc = self.tabBarController.selectedViewController;
-        UINavigationController *nav =
-            [vc isKindOfClass:[UINavigationController class]]
-                ? (UINavigationController *)vc
-                : vc.navigationController;
+        // test48: SwiftUI NavigationStack's UINavigationController
+        // is a CHILD of the tab hosting controller, so checking
+        // selectedViewController / its navigationController
+        // (test47) always found nil (depth=0, no back). BFS the
+        // selected tab subtree like customBgNavDepthDeep and
+        // take the deepest nav stack.
+        UINavigationController *nav = nil;
+        {
+            UIViewController *sel =
+                self.tabBarController.selectedViewController;
+            NSMutableArray<UIViewController *> *queue =
+                [NSMutableArray array];
+            if (sel) [queue addObject:sel];
+            if (sel.navigationController)
+                [queue addObject:sel.navigationController];
+            NSMutableSet<UIViewController *> *seenSet =
+                [NSMutableSet set];
+            NSUInteger seen = 0;
+            while (queue.count > 0 && seen < 1024) {
+                UIViewController *vc = queue.firstObject;
+                [queue removeObjectAtIndex:0];
+                if ([seenSet containsObject:vc]) continue;
+                [seenSet addObject:vc];
+                seen++;
+                if ([vc isKindOfClass:
+                        [UINavigationController class]]) {
+                    UINavigationController *cand =
+                        (UINavigationController *)vc;
+                    if (!nav || cand.viewControllers.count >
+                            nav.viewControllers.count)
+                        nav = cand;
+                }
+                [queue addObjectsFromArray:vc.childViewControllers];
+            }
+        }
         UIScrollView *scroll = [self mainScrollViewForSelectedTab];
         CGFloat topOffset = scroll ? -scroll.adjustedContentInset.top : 0;
         if (scroll && scroll.contentOffset.y > topOffset + 1) {
@@ -20644,10 +20674,15 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
                                                   topOffset)
                             animated:YES];
         } else if (nav && nav.viewControllers.count > 1) {
-            [self diagLog:@"FG long-player nav reselect back sel=%ld depth=%ld offY=%.0f",
-                (long)target, (long)nav.viewControllers.count,
+            NSInteger depthBefore =
+                (long)nav.viewControllers.count;
+            UIViewController *popped =
+                [nav popViewControllerAnimated:YES];
+            [self diagLog:@"FG long-player nav reselect back sel=%ld depth=%ld->%ld popped=%@ offY=%.0f",
+                (long)target, (long)depthBefore,
+                (long)nav.viewControllers.count,
+                popped ? CodaShortClassName([popped class]) : @"nil",
                 scroll ? scroll.contentOffset.y : 0];
-            [nav popViewControllerAnimated:YES];
         } else if (target == 1 && self.exploreTopSearchEnabled && scroll) {
             [self diagLog:@"FG long-player nav reselect at-top search=1 offY=%.0f",
                 scroll.contentOffset.y];
