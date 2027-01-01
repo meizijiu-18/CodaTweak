@@ -5653,7 +5653,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0";
+    self.title = @"CodaTweak v3.0 测试版45";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -9469,24 +9469,67 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [NSStringFromClass([vc.presentationController class]) containsString:@"Popover"] ||
         [NSStringFromClass([vc class]) containsString:@"Popover"] ||
         [NSStringFromClass([vc class]) containsString:@"ContextMenu"];
+    // test45: fav sheet flashed dark with custom bg on
+    // (owner video 2027-01-01). The sheet is translucent
+    // material; test37 only checked root subviews, SwiftUI
+    // hosting nests the material deeper, so the root was
+    // forced opaque black under it and the sheet darkened.
+    // Bounded BFS for material anywhere near the root.
     BOOL rootMaterial = NO;
+    NSInteger materialDepth = -1;
+    NSString *materialClass = @"-";
     if (vc.isViewLoaded) {
-        for (UIView *sub in vc.view.subviews) {
+        NSMutableArray<UIView *> *queue =
+            [NSMutableArray arrayWithArray:vc.view.subviews];
+        NSMutableArray<NSNumber *> *depths = [NSMutableArray array];
+        for (NSUInteger i = 0; i < queue.count; i++)
+            [depths addObject:@1];
+        NSUInteger visited = 0;
+        while (queue.count > 0 && visited < 300) {
+            UIView *sub = queue.firstObject;
+            NSInteger depth = depths.firstObject.integerValue;
+            [queue removeObjectAtIndex:0];
+            [depths removeObjectAtIndex:0];
+            visited++;
             NSString *sc = NSStringFromClass([sub class]);
             if ([sub isKindOfClass:[UIVisualEffectView class]] ||
                 [sc containsString:@"Material"] || [sc containsString:@"Glass"]) {
-                rootMaterial = YES; break;
+                rootMaterial = YES;
+                materialDepth = depth;
+                materialClass = CodaShortClassName([sub class]);
+                break;
+            }
+            if (depth < 6) {
+                for (UIView *child in sub.subviews) {
+                    [queue addObject:child];
+                    [depths addObject:@(depth + 1)];
+                }
             }
         }
     }
     if (popoverStyle || rootMaterial) {
         CGFloat a = -1;
-        if (vc.isViewLoaded && vc.view.backgroundColor)
-            [vc.view.backgroundColor getRed:NULL green:NULL blue:NULL alpha:&a];
-        [self diagLog:@"FG custom-bg popover-skip phase=%@ class=%@ style=%ld popover=%d material=%d rootAlpha=%.2f action=none",
+        BOOL undidForced = NO;
+        if (vc.isViewLoaded && vc.view.backgroundColor) {
+            CGFloat r = 0, g = 0, b = 0;
+            [vc.view.backgroundColor getRed:&r green:&g blue:&b alpha:&a];
+            // An earlier phase (will-appear, material not yet
+            // in tree) may already have forced pure black/
+            // white; undo it so the material sits on the
+            // image like the native sheet, no dark flash.
+            BOOL pureBase = a > 0.98 &&
+                ((r < 0.02 && g < 0.02 && b < 0.02) ||
+                 (r > 0.98 && g > 0.98 && b > 0.98));
+            if (rootMaterial && pureBase) {
+                vc.view.backgroundColor = [UIColor clearColor];
+                undidForced = YES;
+            }
+        }
+        [self diagLog:@"FG custom-bg popover-skip phase=%@ class=%@ style=%ld popover=%d material=%d materialDepth=%ld materialClass=%@ rootAlpha=%.2f undidForced=%d action=none",
             phase ?: @"-", CodaShortClassName([vc class]),
             (long)vc.modalPresentationStyle, (int)popoverStyle,
-            (int)rootMaterial, a];
+            (int)rootMaterial, (long)materialDepth, materialClass, a,
+            (int)undidForced];
         return;
     }
     UIViewController *top = vc;
