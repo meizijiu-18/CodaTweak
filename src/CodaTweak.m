@@ -4658,7 +4658,7 @@ static NSArray<NSArray<NSNumber *> *> *CodaEQPresetGains(void) {
         @[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0],
         @[@6,@5,@4,@2,@0,@0,@0,@0,@1,@2],
         @[@-2,@-1,@0,@1,@3,@4,@3,@2,@1,@0], // 人声
-        @[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0], // 汽水 (flat, preamp +5)
+        @[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0], // 汽水 (flat, preamp +4)
         @[@0,@2,@3,@1,@1,@2,@3,@2,@3,@2], // 流行
         @[@5,@4,@2,@-1,@-2,@-1,@1,@3,@4,@4], // 摇滚
         @[@1,@1,@0,@0,@0,@0,@0,@0,@1,@1], // 古典
@@ -4671,13 +4671,13 @@ static float CodaEQPreamp(void) {
     return MAX(-12.0f, MIN(12.0f, v));
 }
 // Presets carry their own preamp (moumusic behaviour: tapping a
-// preset applies bands + preamp together, e.g. 汽水 +5).
+// preset applies bands + preamp together, e.g. 汽水 +4).
 static NSArray<NSNumber *> *CodaEQPresetPreamps(void) {
-    return @[@0, @0.5, @1.5, @5, @2, @1, @0, @1, @2.5];
+    return @[@0, @0.5, @1.5, @4, @2, @1, @0, @1, @2.5];
 }
 // test6 reverb amount, percent 0-100, 0 = off. Every preset
-// stays dry; 汽水 is flat bands + preamp +5 only (owner
-// direction test10/12/13: all-zero bands/reverb, preamp +5;
+// stays dry; 汽水 is flat bands + preamp +4 only (owner
+// direction test10/12/13: all-zero bands/reverb, preamp +4;
 // bass merged into 汽水人声 instead, test13).
 static NSArray<NSNumber *> *CodaEQPresetReverb(void) {
     return @[@0, @0, @0, @0, @0, @0, @0, @0, @0];
@@ -4722,7 +4722,7 @@ static NSMutableArray<NSNumber *> *CodaEQGains(void) {
 // First-time default (owner direction test10): EQ switch
 // defaults OFF (boolForKey, saved choice preserved); the
 // first preset is 汽水 with its values loaded (flat bands,
-// preamp +5, reverb 0) so first enable applies it without
+// preamp +4, reverb 0) so first enable applies it without
 // tapping a capsule, and the capsule shows 汽水 selected.
 // Seed ONLY when nothing was ever saved (no preset, gains,
 // preamp or reverb key): any saved choice -- including a
@@ -4751,7 +4751,7 @@ static void CodaEQSeedFirstTimeDefaults(void) {
 // preamp unit only when preamp != 0, 10-band EQ only when
 // any gain != 0, reverb only when reverb != 0. All-zero
 // therefore bypasses every unit and sounds exactly like
-// EQ off, and e.g. 汽水 (flat + preamp +5) runs ONLY the
+// EQ off, and e.g. 汽水 (flat + preamp +4) runs ONLY the
 // preamp unit with the EQ filters fully bypassed.
 static BOOL CodaEQGainsAllZero(void) {
     for (NSNumber *g in CodaEQGains())
@@ -5747,7 +5747,7 @@ static void CodaInstallEqualizerHooks(void) {
     [manager setExploreTopSearchEnabled:author];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setObject:@[@0,@0,@0,@0,@0,@0,@0,@0,@0,@0] forKey:kEQGainsDefaultsKey];
-    [d setFloat:5.0f forKey:kEQPreampDefaultsKey];
+    [d setFloat:4.0f forKey:kEQPreampDefaultsKey];
     [d setFloat:0 forKey:kEQReverbDefaultsKey];
     [d setObject:@"汽水" forKey:kEQPresetDefaultsKey];
     [d setBool:NO forKey:kEQEnabledDefaultsKey]; // 作者配置/恢复默认均关闭均衡器
