@@ -5658,7 +5658,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0";
+    self.title = @"CodaTweak v3.0 测试版50";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -17382,7 +17382,17 @@ static void collectAccessibleElementsInView(UIView *view,
              UIGestureRecognizerStateBegan ||
          ms.panGestureRecognizer.state ==
              UIGestureRecognizerStateChanged);
-    if (scrollingNow && retry < 4) {
+    // v3.0 test50 (minimal only): the retry<4 cap let a
+    // probe deferred by scrolling land mid-scroll once
+    // the cap expired, re-opening the immediate window
+    // on colourful cards/margin and flipping the bar
+    // dark on a light page (iOS 26 推荐). Minimal keeps
+    // deferring while scrolling, bounded at retry<20;
+    // still scrolling at the cap drops the probe and
+    // never re-opens the window mid-scroll. Other
+    // styles keep the retry<4 cap and landing exactly.
+    BOOL minimalRecheck = [self isLongPlayerStyle];
+    if (scrollingNow && retry < (minimalRecheck ? 20 : 4)) {
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
             (int64_t)(0.8 * NSEC_PER_SEC)),
@@ -17392,6 +17402,17 @@ static void collectAccessibleElementsInView(UIView *view,
                                              reason:reason
                                               retry:retry + 1];
         });
+        return;
+    }
+    if (scrollingNow && minimalRecheck) {
+        [self diagLog:@"FG appearance minimal-recheck-drop "
+            "reason=%@ delay=%.1f retry=%ld verdict=%ld "
+            "lum=%.2f darkF=%.2f lightF=%.2f",
+            reason ?: @"-", delay, (long)retry,
+            (long)self.sharedAppearanceStyle,
+            self.appearanceLuminance,
+            self.appearanceDarkFrac,
+            self.appearanceLightFrac];
         return;
     }
     CFAbsoluteTime nowR = CFAbsoluteTimeGetCurrent();
@@ -17426,6 +17447,41 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)appearancePageChangeRefresh:(NSString *)reason {
     if (![self isPortraitInterface]) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // v3.0 test50 (minimal only): will-appear bursts
+    // (lazy hosting controllers) while the main page
+    // is scrolling re-opened the immediate verdict
+    // window with no scroll guard, sampling colourful
+    // cards/margin mid-scroll and flipping the bar
+    // dark on a light page (iOS 26 推荐). Suppress the
+    // whole refresh while the main scroll is dragging
+    // / decelerating / pan began/changed, before any
+    // freeze/grace/window state changes. Tab-switch
+    // and every other style are unchanged.
+    if ([reason isEqualToString:@"will-appear"] &&
+        [self isLongPlayerStyle]) {
+        UIScrollView *ms = [self mainScrollViewForSelectedTab];
+        BOOL scrollingNow = ms != nil &&
+            (ms.isDragging || ms.isDecelerating ||
+             ms.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateBegan ||
+             ms.panGestureRecognizer.state ==
+                 UIGestureRecognizerStateChanged);
+        if (scrollingNow) {
+            static CFAbsoluteTime lastMinimalSuppressLog = 0;
+            if (now - lastMinimalSuppressLog > 2.0) {
+                lastMinimalSuppressLog = now;
+                [self diagLog:@"FG appearance "
+                    "minimal-scroll-suppress "
+                    "reason=will-appear verdict=%ld "
+                    "lum=%.2f darkF=%.2f lightF=%.2f",
+                    (long)self.sharedAppearanceStyle,
+                    self.appearanceLuminance,
+                    self.appearanceDarkFrac,
+                    self.appearanceLightFrac];
+            }
+            return;
+        }
+    }
     // v2.6 test9 diagnostic (custom bg on only): one line
     // per page-change trigger with both depth readings and
     // every freeze that could suppress the recolour, so
