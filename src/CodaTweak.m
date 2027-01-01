@@ -6442,17 +6442,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             route.tintColor = [UIColor secondaryLabelColor];
             route.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
             route.translatesAutoresizingMaskIntoConstraints = NO;
-            // formal repackage: -28 squeezed title to p...e on
-            // device; -18 keeps chevron full with a gap to the
-            // switch, min width 64 fits sheet/page + chevron.
+            // formal repackage: keep test44 position (-12);
+            // clipping was negative image inset, now zero.
+            // Min width 56 fits sheet/page + chevron full.
             [route setContentCompressionResistancePriority:UILayoutPriorityRequired
                                                    forAxis:UILayoutConstraintAxisHorizontal];
             [cell.contentView addSubview:route];
             [NSLayoutConstraint activateConstraints:@[
-                [route.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-18],
+                [route.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-12],
                 [route.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
                 [route.heightAnchor constraintEqualToConstant:44],
-                [route.widthAnchor constraintGreaterThanOrEqualToConstant:64],
+                [route.widthAnchor constraintGreaterThanOrEqualToConstant:56],
             ]];
         }
         CodaTweakManager *favManager = [CodaTweakManager sharedManager];
@@ -10587,7 +10587,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [panel.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-96],
         [title.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
         [title.topAnchor constraintEqualToAnchor:panel.contentView.topAnchor constant:14],
-        [done.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
+        [done.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-12],
         [done.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
     ]];
     UIView *anchor = title;
@@ -10639,10 +10639,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [constraints addObjectsFromArray:@[
             [name.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
             [name.topAnchor constraintEqualToAnchor:anchor.bottomAnchor constant:14],
-            [value.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
+            [value.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-12],
             [value.centerYAnchor constraintEqualToAnchor:name.centerYAnchor],
             [slider.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
-            [slider.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
+            [slider.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-12],
             [slider.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:4],
         ]];
         anchor = slider;
