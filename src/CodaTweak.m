@@ -5750,7 +5750,7 @@ static void CodaInstallEqualizerHooks(void) {
     [d setFloat:5.0f forKey:kEQPreampDefaultsKey];
     [d setFloat:0 forKey:kEQReverbDefaultsKey];
     [d setObject:@"汽水" forKey:kEQPresetDefaultsKey];
-    [d setBool:author forKey:kEQEnabledDefaultsKey];
+    [d setBool:NO forKey:kEQEnabledDefaultsKey]; // 作者配置/恢复默认均关闭均衡器
     [d synchronize];
     CodaEQApplyAll(author ? @"author-config" : @"clear-config");
     [manager setBarProgressStyle:3]; // 作者配置/恢复默认均为自动
