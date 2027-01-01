@@ -964,6 +964,10 @@ static NSString * const kMinimalCircularCoverDefaultsKey = @"CodaTweakMinimalCir
 // MPRemoteCommandCenter likeCommand.isActive.
 static NSString * const kMinimalFavButtonDefaultsKey = @"CodaTweakMinimalFavButton";
 static NSString * const kFavEmptyTreeVerdictDefaultsKey = @"CodaTweakFavEmptyTreeVerdict";
+// test44: user route choice, separate from detected verdict.
+// 0 unset (default page), 1 sheet, 2 page. Only honoured
+// when detected verdict is non-empty (page-capable).
+static NSString * const kFavRouteChoiceDefaultsKey = @"CodaTweakFavRouteChoice";
 static NSString * const kMinimalSmallDefaultsKey = @"CodaTweakMinimalSmall";
 static NSString * const kMinimalShrinkDefaultsKey = @"CodaTweakMinimalShrinkOnScroll";
 // v3.0 test5: 极简 size three-way 0=常规 1=小号 2=下滑缩小
@@ -3038,6 +3042,8 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL minimalCircularCoverEnabled;
 @property (nonatomic, assign) BOOL minimalFavButtonEnabled;
 - (NSInteger)favEmptyTreeVerdict; // test42 settings route caption
+- (NSInteger)favRouteChoice; // test44: 0 unknown, 1 sheet, 2 page
+- (void)setFavRouteChoice:(NSInteger)choice;
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
 @property (nonatomic, assign) BOOL favPlayerCensusScheduled;
@@ -5647,7 +5653,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0";
+    self.title = @"CodaTweak v3.0 测试版44";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -6423,23 +6429,62 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.text = @"收藏星标按钮";
         cell.accessoryType = UITableViewCellAccessoryNone;
-        // test42: cached route verdict at row right, caption
-        // font/colour like the footer description below.
-        UILabel *route = (UILabel *)[cell.contentView viewWithTag:9103];
+        // test44: current route at row right, caption font/
+        // colour like footer. Page-capable (detected non-empty)
+        // gets chevron.up.chevron.down right of text and a
+        // page/sheet menu; sheet-only shows sheet, no chevron,
+        // not tappable; undetected blank, no chevron.
+        UIButton *route = (UIButton *)[cell.contentView viewWithTag:9103];
         if (!route) {
-            route = [[UILabel alloc] init];
+            route = [UIButton buttonWithType:UIButtonTypeSystem];
             route.tag = 9103;
-            route.font = [UIFont systemFontOfSize:13];
-            route.textColor = [UIColor secondaryLabelColor];
+            route.titleLabel.font = [UIFont systemFontOfSize:13];
+            route.tintColor = [UIColor secondaryLabelColor];
+            route.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
             route.translatesAutoresizingMaskIntoConstraints = NO;
             [cell.contentView addSubview:route];
             [NSLayoutConstraint activateConstraints:@[
                 [route.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-12],
                 [route.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+                [route.heightAnchor constraintEqualToConstant:44],
             ]];
         }
-        NSInteger favVerdict = [[CodaTweakManager sharedManager] favEmptyTreeVerdict];
-        route.text = favVerdict == 2 ? @"page" : favVerdict == 1 ? @"sheet" : nil;
+        CodaTweakManager *favManager = [CodaTweakManager sharedManager];
+        NSInteger favVerdict = [favManager favEmptyTreeVerdict];
+        NSInteger favChoice = [favManager favRouteChoice];
+        [route setTitle:(favChoice == 2 ? @"page" : favChoice == 1 ? @"sheet" : nil)
+               forState:UIControlStateNormal];
+        [route setTitleColor:[UIColor secondaryLabelColor] forState:UIControlStateNormal];
+        if (favVerdict == 2) {
+            UIImageSymbolConfiguration *chevCfg =
+                [UIImageSymbolConfiguration configurationWithPointSize:10
+                                                                weight:UIImageSymbolWeightRegular];
+            [route setImage:[[UIImage systemImageNamed:@"chevron.up.chevron.down"]
+                                 imageByApplyingSymbolConfiguration:chevCfg]
+                   forState:UIControlStateNormal];
+            route.imageEdgeInsets = UIEdgeInsetsMake(0, 4, 0, -4);
+            __weak typeof(self) weakSelf = self;
+            UIAction *pageAction = [UIAction actionWithTitle:@"page" image:nil identifier:nil
+                handler:^(__kindof UIAction *action) {
+                    [[CodaTweakManager sharedManager] setFavRouteChoice:2];
+                    [weakSelf.tableView reloadData];
+                }];
+            pageAction.state = favChoice == 2 ? UIMenuElementStateOn : UIMenuElementStateOff;
+            UIAction *sheetAction = [UIAction actionWithTitle:@"sheet" image:nil identifier:nil
+                handler:^(__kindof UIAction *action) {
+                    [[CodaTweakManager sharedManager] setFavRouteChoice:1];
+                    [weakSelf.tableView reloadData];
+                }];
+            sheetAction.state = favChoice == 1 ? UIMenuElementStateOn : UIMenuElementStateOff;
+            route.menu = [UIMenu menuWithTitle:@"" children:@[pageAction, sheetAction]];
+            route.showsMenuAsPrimaryAction = YES;
+            route.userInteractionEnabled = YES;
+        } else {
+            [route setImage:nil forState:UIControlStateNormal];
+            route.menu = nil;
+            route.showsMenuAsPrimaryAction = NO;
+            route.userInteractionEnabled = NO;
+        }
         UISwitch *sw = (UISwitch *)cell.accessoryView;
         if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
             sw = [[UISwitch alloc] init];
@@ -7752,6 +7797,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return [[NSUserDefaults standardUserDefaults]
         integerForKey:kFavEmptyTreeVerdictDefaultsKey];
 }
+/// test44: effective route. Sheet-only verdict always sheet,
+/// undetected unknown; page-capable uses saved choice,
+/// default page when unset.
+- (NSInteger)favRouteChoice {
+    NSInteger verdict = [self favEmptyTreeVerdict];
+    if (verdict != 2) return verdict;
+    NSInteger choice = [[NSUserDefaults standardUserDefaults]
+        integerForKey:kFavRouteChoiceDefaultsKey];
+    return choice == 1 ? 1 : 2;
+}
+- (void)setFavRouteChoice:(NSInteger)choice {
+    if ([self favEmptyTreeVerdict] != 2) return;
+    if (choice != 1 && choice != 2) return;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setInteger:choice forKey:kFavRouteChoiceDefaultsKey];
+    [d synchronize];
+    [self diagLog:@"FG fav route-choice choice=%@ verdict=non-empty",
+        choice == 1 ? @"sheet" : @"page"];
+}
 - (void)favStoreEmptyTreeVerdict:(NSInteger)verdict
                           source:(NSString *)source
                       generation:(NSInteger)generation {
@@ -7847,15 +7911,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSInteger generation = ++self.favTapGeneration;
     CFAbsoluteTime tapTime = CFAbsoluteTimeGetCurrent();
     NSInteger verdict = [self favEmptyTreeVerdict];
-    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=%@ verdict=%@ verdictSource=%@",
+    NSInteger routeChoice = [self favRouteChoice];
+    [self diagLog:@"FG fav tap likeActive=%d title=%@ gen=%ld route=%@ verdict=%@ verdictSource=%@ choice=%@",
         (int)[MPRemoteCommandCenter sharedCommandCenter]
             .likeCommand.isActive,
         self.lastTrackTitle ?: @"", (long)generation,
-        verdict == 1 ? @"presenter-sheet-direct" : @"ax-panel-first",
+        routeChoice == 1 ? @"presenter-sheet-direct" : @"ax-panel-first",
         verdict == 1 ? @"empty" : verdict == 2 ? @"non-empty" : @"unknown",
-        verdict == 0 ? @"none" : @"cache"];
-    if (verdict == 1) {
-        [self diagLog:@"FG fav fallback route=presenter-sheet reason=cached-empty-tree emptyTree=1 prePlayer=1 elapsed=%.2f gen=%ld",
+        verdict == 0 ? @"none" : @"cache",
+        routeChoice == 1 ? @"sheet" : routeChoice == 2 ? @"page" : @"unknown"];
+    if (routeChoice == 1) {
+        [self diagLog:@"FG fav fallback route=presenter-sheet reason=%@ emptyTree=%d prePlayer=1 elapsed=%.2f gen=%ld",
+            verdict == 1 ? @"cached-empty-tree" : @"user-choice-sheet",
+            (int)(verdict == 1),
             CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
         [self favSheetAttempt:1 generation:generation tapTime:tapTime];
         return;
@@ -8128,7 +8196,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self diagLog:@"FG fav fallback manual-star reason=sheet-%@ gen=%ld",
         result == -1 ? @"no-current-track" : (fail ?: @"route-unavailable"),
         (long)generation];
-    [self favStoreEmptyTreeVerdict:0 source:@"sheet-failed" generation:generation];
+    // test44: only sheet-only verdict clears on sheet failure;
+    // page-capable user who chose sheet keeps detection+chevron.
+    if ([self favEmptyTreeVerdict] == 1)
+        [self favStoreEmptyTreeVerdict:0 source:@"sheet-failed" generation:generation];
 }
 - (void)favSheetVerify:(NSInteger)attempt
             generation:(NSInteger)generation
@@ -8152,7 +8223,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     [self diagLog:@"FG fav fallback manual-star reason=no-sheet-presented gen=%ld",
         (long)generation];
-    [self favStoreEmptyTreeVerdict:0 source:@"sheet-not-presented" generation:generation];
+    if ([self favEmptyTreeVerdict] == 1)
+        [self favStoreEmptyTreeVerdict:0 source:@"sheet-not-presented" generation:generation];
 }
 - (void)setMinimalSizeMode:(NSInteger)mode {
     mode = MIN(MAX(mode, 0), 2);
