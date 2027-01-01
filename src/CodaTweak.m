@@ -6442,11 +6442,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             route.tintColor = [UIColor secondaryLabelColor];
             route.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
             route.translatesAutoresizingMaskIntoConstraints = NO;
+            // formal repackage: -28 squeezed title to p...e on
+            // device; -18 keeps chevron full with a gap to the
+            // switch, min width 64 fits sheet/page + chevron.
+            [route setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                   forAxis:UILayoutConstraintAxisHorizontal];
             [cell.contentView addSubview:route];
             [NSLayoutConstraint activateConstraints:@[
-                [route.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-28],
+                [route.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-18],
                 [route.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
                 [route.heightAnchor constraintEqualToConstant:44],
+                [route.widthAnchor constraintGreaterThanOrEqualToConstant:64],
             ]];
         }
         CodaTweakManager *favManager = [CodaTweakManager sharedManager];
