@@ -4976,14 +4976,17 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
         CodaEQFormatDesc(sourceFormat),
         CodaEQFormatDesc([engine.mainMixerNode outputFormatForBus:0]),
         CodaEQEnabled()];
-    // test40: convert instead of skipping. Non-stereo -> stereo,
-    // high-rate -> 48k, via a mixer node (sample-rate/channel
-    // conversion), so EQ stays effective. Exception: official.
-    BOOL needsConvert = (!linkFormat || linkFormat.sampleRate > 48000 || linkFormat.channelCount != 2);
+    // test46: master/high-rate (>48k, e.g. 96/192k) connects the
+    // whole chain at the song actual sample rate, no downsample
+    // (owner direction; reference host builds its engine at song
+    // format). Only non-stereo / unknown format goes through the
+    // mixer converter, keeping the song rate. Exception below:
+    // official connection + red unsupported status, no retry.
+    BOOL needsConvert = (!linkFormat || linkFormat.channelCount != 2);
     AVAudioFormat *chainFormat = linkFormat;
     AVAudioMixerNode *converter = nil;
     if (needsConvert) {
-        double rate = linkFormat.sampleRate > 0 ? MIN(linkFormat.sampleRate, 48000.0) : 48000.0;
+        double rate = linkFormat.sampleRate > 0 ? linkFormat.sampleRate : 48000.0;
         chainFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:2];
         static const void *kCodaEQConverterAssocKey = &kCodaEQConverterAssocKey;
         converter = objc_getAssociatedObject(engine, kCodaEQConverterAssocKey);
@@ -5006,7 +5009,8 @@ static void CodaEQConnectChain(AVAudioEngine *engine, AVAudioNode *source,
             prev = node;
         }
         CodaEQOrigConnect(engine, @selector(connect:to:format:), prev, dest, chainFormat);
-        CodaEQSetFormatUnsupported(NO, needsConvert ? @"converted" : @"connected", chainFormat);
+        CodaEQSetFormatUnsupported(NO, needsConvert ? @"converted" :
+            (chainFormat.sampleRate > 48000 ? @"master-native-rate" : @"connected"), chainFormat);
     } @catch (NSException *e) {
         [[CodaTweakManager sharedManager] diagLog:@"FG EQ connect-exception %@ %@ format=%@",
             e.name, e.reason, CodaEQFormatDesc(chainFormat)];
@@ -5653,7 +5657,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版45";
+    self.title = @"CodaTweak v3.0 测试版46";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
