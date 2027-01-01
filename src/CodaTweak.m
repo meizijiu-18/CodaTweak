@@ -965,8 +965,9 @@ static NSString * const kMinimalCircularCoverDefaultsKey = @"CodaTweakMinimalCir
 static NSString * const kMinimalFavButtonDefaultsKey = @"CodaTweakMinimalFavButton";
 static NSString * const kFavEmptyTreeVerdictDefaultsKey = @"CodaTweakFavEmptyTreeVerdict";
 // test44: user route choice, separate from detected verdict.
-// 0 unset (default page), 1 sheet, 2 page. Only honoured
-// when detected verdict is non-empty (page-capable).
+// 0 unset (default sheet), 1 sheet, 2 page. Only honoured
+// when detected verdict is non-empty (page-capable); first
+// install / undetected also defaults to sheet.
 static NSString * const kFavRouteChoiceDefaultsKey = @"CodaTweakFavRouteChoice";
 static NSString * const kMinimalSmallDefaultsKey = @"CodaTweakMinimalSmall";
 static NSString * const kMinimalShrinkDefaultsKey = @"CodaTweakMinimalShrinkOnScroll";
@@ -3042,7 +3043,7 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL minimalCircularCoverEnabled;
 @property (nonatomic, assign) BOOL minimalFavButtonEnabled;
 - (NSInteger)favEmptyTreeVerdict; // test42 settings route caption
-- (NSInteger)favRouteChoice; // test44: 0 unknown, 1 sheet, 2 page
+- (NSInteger)favRouteChoice; // effective route: 1 sheet (default), 2 page
 - (void)setFavRouteChoice:(NSInteger)choice;
 @property (nonatomic, assign) NSInteger favLikeActive; // -1 unknown, 0/1
 @property (nonatomic, assign) NSInteger favTapGeneration; // v3.0 test19: latest fav tap wins
@@ -6436,8 +6437,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // test44: current route at row right, caption font/
         // colour like footer. Page-capable (detected non-empty)
         // gets chevron.up.chevron.down right of text and a
-        // page/sheet menu; sheet-only shows sheet, no chevron,
-        // not tappable; undetected blank, no chevron.
+        // page/sheet menu; sheet-only and undetected show
+        // sheet (default), no chevron, not tappable.
         UIButton *route = (UIButton *)[cell.contentView viewWithTag:9103];
         if (!route) {
             route = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -7808,15 +7809,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return [[NSUserDefaults standardUserDefaults]
         integerForKey:kFavEmptyTreeVerdictDefaultsKey];
 }
-/// test44: effective route. Sheet-only verdict always sheet,
-/// undetected unknown; page-capable uses saved choice,
-/// default page when unset.
+/// Effective route (owner: default sheet). Undetected and
+/// sheet-only always sheet; page-capable uses saved choice,
+/// default sheet when unset, saved page preserved. First
+/// player-open census still records verdict (no recheck
+/// once recorded), then chevron lets user choose page.
 - (NSInteger)favRouteChoice {
-    NSInteger verdict = [self favEmptyTreeVerdict];
-    if (verdict != 2) return verdict;
+    if ([self favEmptyTreeVerdict] != 2) return 1;
     NSInteger choice = [[NSUserDefaults standardUserDefaults]
         integerForKey:kFavRouteChoiceDefaultsKey];
-    return choice == 1 ? 1 : 2;
+    return choice == 2 ? 2 : 1;
 }
 - (void)setFavRouteChoice:(NSInteger)choice {
     if ([self favEmptyTreeVerdict] != 2) return;
@@ -7933,7 +7935,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         routeChoice == 1 ? @"sheet" : routeChoice == 2 ? @"page" : @"unknown"];
     if (routeChoice == 1) {
         [self diagLog:@"FG fav fallback route=presenter-sheet reason=%@ emptyTree=%d prePlayer=1 elapsed=%.2f gen=%ld",
-            verdict == 1 ? @"cached-empty-tree" : @"user-choice-sheet",
+            verdict == 1 ? @"cached-empty-tree" : verdict == 2 ? @"user-choice-sheet" : @"default-sheet",
             (int)(verdict == 1),
             CFAbsoluteTimeGetCurrent() - tapTime, (long)generation];
         [self favSheetAttempt:1 generation:generation tapTime:tapTime];
