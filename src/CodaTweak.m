@@ -10587,7 +10587,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [panel.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-96],
         [title.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
         [title.topAnchor constraintEqualToAnchor:panel.contentView.topAnchor constant:14],
-        [done.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-12],
+        [done.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
         [done.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
     ]];
     UIView *anchor = title;
@@ -10639,10 +10639,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [constraints addObjectsFromArray:@[
             [name.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
             [name.topAnchor constraintEqualToAnchor:anchor.bottomAnchor constant:14],
-            [value.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-12],
+            [value.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
             [value.centerYAnchor constraintEqualToAnchor:name.centerYAnchor],
             [slider.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:18],
-            [slider.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-12],
+            [slider.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
             [slider.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:4],
         ]];
         anchor = slider;
