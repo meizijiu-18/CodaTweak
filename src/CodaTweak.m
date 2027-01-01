@@ -5658,7 +5658,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版48";
+    self.title = @"CodaTweak v3.0 测试版49";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -14662,6 +14662,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         reason ?: @"-"];
 }
 
+/// test49: deepest UINavigationController in selected tab subtree.
+/// SwiftUI NavigationStack nav is a CHILD of tab hosting VC, so
+/// selectedViewController.navigationController is nil (test47).
+- (UINavigationController *)deepestNavForSelectedTab {
+    UIViewController *sel = self.tabBarController.selectedViewController;
+    NSMutableArray<UIViewController *> *queue = [NSMutableArray array];
+    if (sel) [queue addObject:sel];
+    if (sel.navigationController) [queue addObject:sel.navigationController];
+    NSMutableSet<UIViewController *> *seenSet = [NSMutableSet set];
+    UINavigationController *nav = nil; NSUInteger seen = 0;
+    while (queue.count > 0 && seen < 1024) {
+        UIViewController *vc = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if ([seenSet containsObject:vc]) continue;
+        [seenSet addObject:vc]; seen++;
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            UINavigationController *cand = (UINavigationController *)vc;
+            if (!nav || cand.viewControllers.count > nav.viewControllers.count) nav = cand;
+        }
+        [queue addObjectsFromArray:vc.childViewControllers];
+    }
+    return nav;
+}
+
 - (void)swipeUpToExplore {
     [self cancelDismissalShrinkForInteraction:@"swipe-up-explore"];
     UITabBarController *tabs = self.tabBarController;
@@ -14672,11 +14696,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         // nothing. Pushed stack pops to root first (native
         // re-tap behaviour); otherwise animate the main scroll
         // view to -adjustedContentInset.top.
-        UIViewController *vc = tabs.selectedViewController;
-        UINavigationController *nav =
-            [vc isKindOfClass:[UINavigationController class]]
-                ? (UINavigationController *)vc
-                : vc.navigationController;
+        UINavigationController *nav = [self deepestNavForSelectedTab];
         if (nav && nav.viewControllers.count > 1) {
             [self diagLog:@"FG safari swipe-up-top pop-to-root depth=%ld",
                 (long)nav.viewControllers.count];
@@ -14756,11 +14776,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         // as the v1.35 explore swipe-up-top: pushed stack pops
         // to root first, otherwise animate the main scroll view
         // to -adjustedContentInset.top.
-        UIViewController *vc = tabs.selectedViewController;
-        UINavigationController *nav =
-            [vc isKindOfClass:[UINavigationController class]]
-                ? (UINavigationController *)vc
-                : vc.navigationController;
+        UINavigationController *nav = [self deepestNavForSelectedTab];
         if (nav && nav.viewControllers.count > 1) {
             [self diagLog:@"FG safari reselect-top pop-to-root sel=%ld depth=%ld",
                 (long)index, (long)nav.viewControllers.count];
@@ -20629,66 +20645,29 @@ static CGRect CodaDrawnLerpRect(CGRect a, CGRect b, CGFloat t) {
         // at top -> act as back (pop one level). Root at top
         // does nothing (explore search setting preserved).
         [self cancelDismissalShrinkForInteraction:@"long-nav-reselect"];
-        // test48: SwiftUI NavigationStack's UINavigationController
-        // is a CHILD of the tab hosting controller, so checking
-        // selectedViewController / its navigationController
-        // (test47) always found nil (depth=0, no back). BFS the
-        // selected tab subtree like customBgNavDepthDeep and
-        // take the deepest nav stack.
-        UINavigationController *nav = nil;
-        {
-            UIViewController *sel =
-                self.tabBarController.selectedViewController;
-            NSMutableArray<UIViewController *> *queue =
-                [NSMutableArray array];
-            if (sel) [queue addObject:sel];
-            if (sel.navigationController)
-                [queue addObject:sel.navigationController];
-            NSMutableSet<UIViewController *> *seenSet =
-                [NSMutableSet set];
-            NSUInteger seen = 0;
-            while (queue.count > 0 && seen < 1024) {
-                UIViewController *vc = queue.firstObject;
-                [queue removeObjectAtIndex:0];
-                if ([seenSet containsObject:vc]) continue;
-                [seenSet addObject:vc];
-                seen++;
-                if ([vc isKindOfClass:
-                        [UINavigationController class]]) {
-                    UINavigationController *cand =
-                        (UINavigationController *)vc;
-                    if (!nav || cand.viewControllers.count >
-                            nav.viewControllers.count)
-                        nav = cand;
-                }
-                [queue addObjectsFromArray:vc.childViewControllers];
-            }
-        }
+        UINavigationController *nav = [self deepestNavForSelectedTab];
         UIScrollView *scroll = [self mainScrollViewForSelectedTab];
         CGFloat topOffset = scroll ? -scroll.adjustedContentInset.top : 0;
-        if (scroll && scroll.contentOffset.y > topOffset + 1) {
+        if (nav && nav.viewControllers.count > 1) {
+            NSInteger depthBefore = (long)nav.viewControllers.count;
+            [nav popToRootViewControllerAnimated:YES];
+            [self diagLog:@"FG long-player nav reselect root sel=%ld depth=%ld->%ld offY=%.0f",
+                (long)target, (long)depthBefore,
+                (long)nav.viewControllers.count,
+                scroll ? scroll.contentOffset.y : 0];
+        } else if (scroll && scroll.contentOffset.y > topOffset + 1) {
             [self diagLog:@"FG long-player nav reselect scroll-top sel=%ld fromOffY=%.0f topOffY=%.0f depth=%ld",
                 (long)target, scroll.contentOffset.y, topOffset,
                 (long)(nav ? nav.viewControllers.count : 0)];
             [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,
                                                   topOffset)
                             animated:YES];
-        } else if (nav && nav.viewControllers.count > 1) {
-            NSInteger depthBefore =
-                (long)nav.viewControllers.count;
-            UIViewController *popped =
-                [nav popViewControllerAnimated:YES];
-            [self diagLog:@"FG long-player nav reselect back sel=%ld depth=%ld->%ld popped=%@ offY=%.0f",
-                (long)target, (long)depthBefore,
-                (long)nav.viewControllers.count,
-                popped ? CodaShortClassName([popped class]) : @"nil",
-                scroll ? scroll.contentOffset.y : 0];
         } else if (target == 1 && self.exploreTopSearchEnabled && scroll) {
             [self diagLog:@"FG long-player nav reselect at-top search=1 offY=%.0f",
                 scroll.contentOffset.y];
             [self focusExploreSearchField:@"long-nav"];
         } else {
-            [self diagLog:@"FG long-player nav reselect at-top no-back sel=%ld depth=%ld scroll=%d",
+            [self diagLog:@"FG long-player nav reselect at-top sel=%ld depth=%ld scroll=%d",
                 (long)target, (long)(nav ? nav.viewControllers.count : 0),
                 (int)(scroll != nil)];
         }
@@ -22244,11 +22223,7 @@ static BOOL CodaLensIsIntType(char t) {
     [self diagLog:@"FG DRAWN tab-switch %ld->%ld %@",
         (long)tabs.selectedIndex, (long)index, names[(NSUInteger)index]];
     if (tabs.selectedIndex == index) {
-        UIViewController *vc = tabs.selectedViewController;
-        UINavigationController *nav =
-            [vc isKindOfClass:[UINavigationController class]]
-                ? (UINavigationController *)vc
-                : vc.navigationController;
+        UINavigationController *nav = [self deepestNavForSelectedTab];
         if (nav && nav.viewControllers.count > 1) {
             // Pushed stack: native re-tap pops to root first.
             // The tick's navigation-identity change re-anchors
