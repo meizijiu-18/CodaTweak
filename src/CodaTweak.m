@@ -11591,6 +11591,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2);
         [self nativeScrollProbeWithReason:@"behavior-reset"];
     }
+    // Thorough diagnostic: probe on tab-bar height change
+    // (minimize/expand) and every 5s heartbeat.
+    static CFAbsoluteTime lastProbe = 0;
+    static CGFloat lastTabH = -1;
+    CGFloat tabH = self.tabBarController.tabBar.frame.size.height;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (fabs(tabH - lastTabH) > 1.0) {
+        lastTabH = tabH; lastProbe = now;
+        [self nativeScrollProbeWithReason:@"tab-frame-change"];
+    } else if (now - lastProbe > 5.0) {
+        lastProbe = now;
+        [self nativeScrollProbeWithReason:@"heartbeat"];
+    }
 }
 
 #pragma mark - Orientation (v10: portrait only)
