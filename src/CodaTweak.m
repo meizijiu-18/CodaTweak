@@ -3516,6 +3516,9 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, strong) NSMutableSet<UITapGestureRecognizer *> *nativeExploreWindowTaps;
 @property (nonatomic, weak) UIView *nativePlatterView;
 @property (nonatomic, strong) CADisplayLink *nativeInsetLink;
+@property (nonatomic, strong) UIColor *nativeTabOriginalTint;
+@property (nonatomic, assign) BOOL nativeTabTintSaved;
+@property (nonatomic, assign) NSInteger nativeTabGreyState;
 @property (nonatomic, strong) UIView *longNavOverlay;
 @property (nonatomic, strong) NSMutableArray<UIView *> *longNavButtons;
 @property (nonatomic, assign) NSInteger longNavHighlighted;
@@ -3675,6 +3678,9 @@ static void collectAccessibleElementsInView(UIView *view,
 - (NSInteger)nativeScrollPlatterHidden;
 - (NSInteger)barProgressEffectiveStyle;
 - (UINavigationController *)deepestNavForSelectedTab;
+- (BOOL)drawnCustomBgSuppressesAccent;
+- (UIColor *)drawnCustomBgSelectedGrey;
+- (void)updateNativeTabSelectedTint;
 - (void)refreshNativeOverlayNowPlaying;
 - (UIView *)drawnBuildPlayerContentInGlass:(UIVisualEffectView *)glass withPrevNext:(BOOL)withPrevNext playTrailingInset:(CGFloat)playTrailingInset cover:(UIImageView **)outCover title:(CodaMarqueeLabel **)outTitle subtitle:(CodaMarqueeLabel **)outSubtitle prev:(UIButton **)outPrev play:(UIButton **)outPlay next:(UIButton **)outNext;
 - (void)teardownDrawnStyleWithReason:(NSString *)reason;
@@ -5683,7 +5689,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版55";
+    self.title = @"CodaTweak v3.0 测试版56";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7434,6 +7440,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self installNativePlayerOverlay];
         [self updateNativeOverlayPlayInset];
         [self ensureNativeExploreTap];
+        [self updateNativeTabSelectedTint];
         // test53: content may load after first apply; check
         // prime early instead of waiting for 1s heartbeat.
         for (NSNumber *d in @[@0.5, @1.5, @3.0]) {
@@ -11702,6 +11709,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self installNativePlayerOverlay];
     [self updateNativeOverlayPlayInset];
     [self ensureNativeExploreTap];
+    [self updateNativeTabSelectedTint];
     // Thorough diagnostic: probe on tab-bar height change
     // (minimize/expand) and every 5s heartbeat.
     static CFAbsoluteTime lastProbe = 0;
@@ -11908,6 +11916,33 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                    dispatch_get_main_queue(), ^{
         [weakSelf focusExploreSearchField:@"native-scroll-tab"];
     });
+}
+/// test56 owner: custom bg selected tab red in native
+/// scroll; old drawn was stable soft grey. Native tab bar
+/// tintColor is the selected colour: grey while custom bg
+/// suppresses accent (same predicate/colour as drawn),
+/// original tint restored otherwise.
+- (void)updateNativeTabSelectedTint {
+    UITabBar *bar = self.tabBarController.tabBar;
+    if (!bar) return;
+    if (!self.nativeTabTintSaved) {
+        self.nativeTabOriginalTint = bar.tintColor;
+        self.nativeTabTintSaved = YES;
+        self.nativeTabGreyState = -1;
+    }
+    BOOL grey = [self isDrawnFamilyStyle] &&
+        [self drawnCustomBgSuppressesAccent];
+    if ((NSInteger)grey == self.nativeTabGreyState && grey) {
+        // Appearance may flip light/dark; keep grey current.
+        bar.tintColor = [self drawnCustomBgSelectedGrey];
+        return;
+    }
+    if ((NSInteger)grey == self.nativeTabGreyState) return;
+    self.nativeTabGreyState = grey;
+    bar.tintColor = grey ? [self drawnCustomBgSelectedGrey]
+                         : self.nativeTabOriginalTint;
+    [self diagLog:@"FG native-tab selected-tint grey=%d tint=%@",
+        (int)grey, bar.tintColor];
 }
 - (void)teardownNativePlayerOverlay {
     for (UIView *sub in self.nativeOverlayHidden) sub.alpha = 1;
@@ -18330,7 +18365,12 @@ static void collectAccessibleElementsInView(UIView *view,
     [self barProgressRefresh];
     if (self.drawnActive) [self refreshDrawnNowPlaying];
     if (self.nativeOverlay) [self refreshNativeOverlayNowPlaying];
-    if (!self.barHost) return;
+    // test56 owner: play spinner forever in native scroll.
+    // barHost is Safari-only; early return here skipped
+    // notePlaybackSync, so loading never ended. Native
+    // overlay must run the same sync; Safari UI below is
+    // nil-safe and appearance block is barHost-gated.
+    if (!self.barHost && !self.nativeOverlay) return;
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
     // v1.33 test (lyrics toggle): resolved song text (toggle
     // OFF) or raw Now Playing text (toggle ON) — see
@@ -18497,7 +18537,7 @@ static void collectAccessibleElementsInView(UIView *view,
                               elapsed:info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
                          titleChanged:trackChanged
                              identity:identity];
-    if (![self modalCoveringBar]) { // perf: covered bar needs no per-second appearance work
+    if (self.barHost && ![self modalCoveringBar]) { // perf: covered bar needs no per-second appearance work
         [self applyBarRowStyleLayout];
         [self safariUpdateAppearance];
         [self refreshTabButtons];
@@ -19809,9 +19849,12 @@ static void collectAccessibleElementsInView(UIView *view,
 /// ~45% alpha. Appearance follows the same verdict as
 /// the unselected foreground.
 - (UIColor *)drawnCustomBgSelectedGrey {
-    BOOL dark = (self.sharedAppearanceStyle !=
+    UIUserInterfaceStyle style = self.sharedAppearanceStyle !=
         UIUserInterfaceStyleUnspecified ? self.sharedAppearanceStyle
-        : self.drawnAppearanceStyle) == UIUserInterfaceStyleDark;
+        : self.drawnAppearanceStyle;
+    if (style == UIUserInterfaceStyleUnspecified)
+        style = self.tabBarController.tabBar.traitCollection.userInterfaceStyle;
+    BOOL dark = style == UIUserInterfaceStyleDark;
     return dark ? [UIColor colorWithWhite:1.0 alpha:0.45]
                 : [UIColor colorWithWhite:0.0 alpha:0.57];
 }
