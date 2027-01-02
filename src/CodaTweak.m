@@ -5658,7 +5658,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0";
+    self.title = @"CodaTweak v3.0 测试版52";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7397,8 +7397,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         // style; minimize behaviour is Never so the system does
         // not also try to minimise the hidden bar. Collapse /
         // expand is driven by scroll offset in the drawn module.
-        CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
-        [self applyDrawnStyle];
+        // test52: native trial — drawn bar off, stock tab bar +
+        // accessory restored, system minimizes on scroll down.
+        [self teardownDrawnStyleWithReason:@"style-scroll-native"];
+        [self restoreStockBar];
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
+        [self nativeScrollProbeWithReason:@"apply"];
     } else {
         // original: stock bar, tab bar always visible.
         [self teardownDrawnStyleWithReason:@"style-original"];
@@ -11513,6 +11517,64 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// already-correct value is never re-set. Other styles are left
 /// alone here — applyCurrentStyle sets .never when switching to
 /// them, and nothing re-applies .onScrollDown behind its back.
+
+/// test52 diagnostic: native scroll-collapse conditions —
+/// host linked SDK, minimize behavior, tab bar hidden state,
+/// bottom accessory presence, largest scroll view in the
+/// selected tab (the one the system would observe).
+- (void)nativeScrollProbeWithReason:(NSString *)reason {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) return;
+    uint32_t sdk = 0, minos = 0;
+    const struct mach_header_64 *header =
+        (const struct mach_header_64 *)_dyld_get_image_header(CodaCodaImageIndex());
+    if (header) {
+        const uint8_t *ptr = (const uint8_t *)(header + 1);
+        for (uint32_t i = 0; i < header->ncmds; i++) {
+            const struct load_command *lc = (const struct load_command *)ptr;
+            if (lc->cmd == LC_BUILD_VERSION) {
+                const struct build_version_command *bv =
+                    (const struct build_version_command *)ptr;
+                sdk = bv->sdk; minos = bv->minos;
+            }
+            ptr += lc->cmdsize;
+        }
+    }
+    id accessory = nil;
+    SEL accSel = NSSelectorFromString(@"bottomAccessory");
+    if ([tabs respondsToSelector:accSel])
+        accessory = ((id (*)(id, SEL))objc_msgSend)(tabs, accSel);
+    UIScrollView *best = nil; CGFloat bestArea = 0;
+    NSMutableArray *stack = [NSMutableArray array];
+    if (tabs.selectedViewController.view)
+        [stack addObject:tabs.selectedViewController.view];
+    NSUInteger seen = 0;
+    while (stack.count && seen < 3000) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; seen++;
+        if ([v isKindOfClass:[UIScrollView class]]) {
+            CGFloat area = v.bounds.size.width * v.bounds.size.height;
+            if (area > bestArea) { bestArea = area; best = (UIScrollView *)v; }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    [self diagLog:@"FG native-scroll %@ sdk=%u.%u.%u minos=%u.%u.%u behavior=%ld tabHidden=%d tabFrame=%@ accessory=%@ accFrame=%@ scroll=%@ offY=%.0f contentH=%.0f frameH=%.0f dragging=%d sel=%ld",
+        reason,
+        sdk >> 16, (sdk >> 8) & 0xff, sdk & 0xff,
+        minos >> 16, (minos >> 8) & 0xff, minos & 0xff,
+        (long)CodaGetTabBarMinimizeBehavior(tabs),
+        (int)CodaIsTabBarHidden(tabs),
+        NSStringFromCGRect(tabs.tabBar.frame),
+        accessory ? CodaShortClassName([accessory class]) : @"none",
+        [accessory isKindOfClass:[UIView class]] ?
+            NSStringFromCGRect(((UIView *)accessory).frame) : @"-",
+        best ? CodaShortClassName([best class]) : @"none",
+        best ? best.contentOffset.y : 0,
+        best ? best.contentSize.height : 0,
+        best ? best.bounds.size.height : 0,
+        best ? (int)best.isDragging : 0,
+        (long)tabs.selectedIndex];
+}
+
 - (void)maintainScrollCollapse {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainScrollCollapse]; });
@@ -11523,9 +11585,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([self modalCoveringBar]) return; // perf: sheet covers bar
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
-    // v1.30 fully drawn: heartbeat maintenance for the drawn
-    // bar (native chrome stays hidden, behaviour stays Never).
-    [self maintainDrawnBar];
+    // test52 native trial: re-assert OnScrollDown if SwiftUI
+    // re-render reset it; probe logs the reset.
+    if (CodaGetTabBarMinimizeBehavior(self.tabBarController) != 2) {
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 2);
+        [self nativeScrollProbeWithReason:@"behavior-reset"];
+    }
 }
 
 #pragma mark - Orientation (v10: portrait only)
