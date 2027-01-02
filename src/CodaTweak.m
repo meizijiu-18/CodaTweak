@@ -3501,6 +3501,15 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, assign) BOOL drawnSuppressCatchActive;
 @property (nonatomic, strong) CADisplayLink *drawnDisplayLink;
 @property (nonatomic, strong) CodaPassthroughView *drawnHost;
+// test54 native-scroll player overlay (owner: no prev/next,
+// only play, swipe track, cover/button size+position exactly
+// as previous drawn scroll-collapse, bottom lyrics too).
+@property (nonatomic, strong) UIView *nativeOverlay;
+@property (nonatomic, weak) UIView *nativeOverlayContent;
+@property (nonatomic, weak) UIImageView *nativeOverlayCover;
+@property (nonatomic, weak) CodaMarqueeLabel *nativeOverlayTitle;
+@property (nonatomic, weak) CodaMarqueeLabel *nativeOverlaySubtitle;
+@property (nonatomic, strong) NSMutableArray<UIView *> *nativeOverlayHidden;
 @property (nonatomic, strong) UIView *longNavOverlay;
 @property (nonatomic, strong) NSMutableArray<UIView *> *longNavButtons;
 @property (nonatomic, assign) NSInteger longNavHighlighted;
@@ -3653,6 +3662,10 @@ static void collectAccessibleElementsInView(UIView *view,
 - (BOOL)isDrawnFamilyStyle;
 - (void)longNavHide;
 - (void)maintainDrawnBar;
+- (void)installNativePlayerOverlay;
+- (void)teardownNativePlayerOverlay;
+- (void)refreshNativeOverlayNowPlaying;
+- (UIView *)drawnBuildPlayerContentInGlass:(UIVisualEffectView *)glass withPrevNext:(BOOL)withPrevNext playTrailingInset:(CGFloat)playTrailingInset cover:(UIImageView **)outCover title:(CodaMarqueeLabel **)outTitle subtitle:(CodaMarqueeLabel **)outSubtitle prev:(UIButton **)outPrev play:(UIButton **)outPlay next:(UIButton **)outNext;
 - (void)teardownDrawnStyleWithReason:(NSString *)reason;
 - (void)removeAllPluginHostsForLandscape:(NSString *)reason;
 - (void)removeAllPluginHostsForLandscape:(NSString *)reason force:(BOOL)force;
@@ -5659,7 +5672,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版53";
+    self.title = @"CodaTweak v3.0 测试版54";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7369,6 +7382,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         self.appearancePendingStyle =
             UIUserInterfaceStyleUnspecified;
         [self diagLog:@"FG appearance landscape-untouched style=%@", style];
+        [self teardownNativePlayerOverlay];
         [self removeAllPluginHostsForLandscape:@"apply"];
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
@@ -7377,6 +7391,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
     if ([style isEqualToString:kStyleSafari] ||
         [style isEqualToString:kStyleLongPlayer]) {
+        [self teardownNativePlayerOverlay];
         [self teardownDrawnStyleWithReason:@"style-safari"];
         // Safari: the fork sets .never for every non-scrollCollapse
         // style; the tab bar is hidden here anyway, so minimizing
@@ -7404,6 +7419,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
         [self nativeScrollProbeWithReason:@"apply"];
+        [self startNowPlayingTimer];
+        [self installNativePlayerOverlay];
         // test53: content may load after first apply; check
         // prime early instead of waiting for 1s heartbeat.
         for (NSNumber *d in @[@0.5, @1.5, @3.0]) {
@@ -7416,6 +7433,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         }
     } else {
         // original: stock bar, tab bar always visible.
+        [self teardownNativePlayerOverlay];
         [self teardownDrawnStyleWithReason:@"style-original"];
         [self restoreStockBar];
         [self maintainOriginalTabAccent];
@@ -11664,6 +11682,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2);
         [self nativeScrollProbeWithReason:@"behavior-reset"];
     }
+    [self installNativePlayerOverlay];
     // Thorough diagnostic: probe on tab-bar height change
     // (minimize/expand) and every 5s heartbeat.
     static CFAbsoluteTime lastProbe = 0;
@@ -11677,6 +11696,164 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         lastProbe = now;
         [self nativeScrollProbeWithReason:@"heartbeat"];
     }
+}
+
+
+#pragma mark - test54 native-scroll player overlay
+
+/// Owner requirements: no prev/next buttons, only play;
+/// swipe left/right changes track; cover size/position and
+/// play button position exactly as previous drawn
+/// scroll-collapse (cover 36x36 r11 at content leading+4,
+/// content inset 8/3, play 36x36 trailing inset 10 expanded
+/// layout from drawnBuildPlayerContentInGlass); bottom
+/// lyrics via the same resolveBarMetadataFromInfo: path.
+/// System accessory glass/minimize stays native; only the
+/// SwiftUI content inside bottomAccessory.contentView is
+/// hidden (alpha 0, restored on teardown) and our previous
+/// drawn content is laid over it.
+- (UIView *)nativeAccessoryContentView {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) return nil;
+    SEL accSel = NSSelectorFromString(@"bottomAccessory");
+    if (![tabs respondsToSelector:accSel]) return nil;
+    id accessory = ((id (*)(id, SEL))objc_msgSend)(tabs, accSel);
+    if (!accessory) return nil;
+    SEL cvSel = NSSelectorFromString(@"contentView");
+    if ([accessory respondsToSelector:cvSel]) {
+        id cv = ((id (*)(id, SEL))objc_msgSend)(accessory, cvSel);
+        if ([cv isKindOfClass:[UIView class]]) return cv;
+    }
+    if ([accessory isKindOfClass:[UIView class]]) return accessory;
+    [self diagLog:@"FG native-overlay no-content-view accessory=%@",
+        CodaShortClassName([accessory class])];
+    return nil;
+}
+- (void)installNativePlayerOverlay {
+    if (![self isDrawnFamilyStyle] || ![self isPortraitInterface]) return;
+    UIView *content = [self nativeAccessoryContentView];
+    if (!content) return;
+    if (self.nativeOverlay && self.nativeOverlay.superview == content) {
+        // SwiftUI may re-add its content; keep it hidden.
+        for (UIView *sub in content.subviews) {
+            if (sub != self.nativeOverlay && sub.alpha > 0) {
+                sub.alpha = 0;
+                if (![self.nativeOverlayHidden containsObject:sub])
+                    [self.nativeOverlayHidden addObject:sub];
+            }
+        }
+        [content bringSubviewToFront:self.nativeOverlay];
+        return;
+    }
+    [self teardownNativePlayerOverlay];
+    if (!self.nativeOverlayHidden)
+        self.nativeOverlayHidden = [NSMutableArray array];
+    NSUInteger hidden = 0;
+    for (UIView *sub in content.subviews) {
+        if (sub.alpha > 0) { sub.alpha = 0; hidden++; }
+        [self.nativeOverlayHidden addObject:sub];
+    }
+    UIVisualEffectView *glass =
+        [[UIVisualEffectView alloc] initWithEffect:nil];
+    glass.layer.cornerRadius = 24.0;
+    glass.layer.masksToBounds = YES;
+    glass.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:glass];
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [glass.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [glass.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [glass.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+    ]];
+    UIImageView *cover = nil; CodaMarqueeLabel *title = nil;
+    CodaMarqueeLabel *subtitle = nil;
+    UIButton *prev = nil, *play = nil, *next = nil;
+    UIView *inner = [self drawnBuildPlayerContentInGlass:glass
+                                            withPrevNext:NO
+                                       playTrailingInset:10.0
+                                                   cover:&cover
+                                                   title:&title
+                                                subtitle:&subtitle
+                                                    prev:&prev
+                                                    play:&play
+                                                    next:&next];
+    // Play button: previous drawn handler gates on
+    // drawnActive; retarget to native handler.
+    [play removeTarget:self action:@selector(drawnPlayPauseTapped:)
+      forControlEvents:UIControlEventTouchUpInside];
+    [play addTarget:self action:@selector(nativeOverlayPlayTapped:)
+   forControlEvents:UIControlEventTouchUpInside];
+    self.nativeOverlay = glass;
+    self.nativeOverlayContent = inner;
+    self.nativeOverlayCover = cover;
+    self.nativeOverlayTitle = title;
+    self.nativeOverlaySubtitle = subtitle;
+    self.drawnExpandedPlayButton = play;
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(nativeOverlayPan:)];
+    [glass addGestureRecognizer:pan];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(nativeOverlayTap:)];
+    [tap requireGestureRecognizerToFail:pan];
+    [glass addGestureRecognizer:tap];
+    [content layoutIfNeeded];
+    [self diagLog:@"FG native-overlay install content=%@ frame=%@ subs=%lu hidden=%lu cover=%@ play=%@ lyrics=%d",
+        CodaShortClassName([content class]),
+        NSStringFromCGRect(content.frame),
+        (unsigned long)content.subviews.count, (unsigned long)hidden,
+        NSStringFromCGRect(cover.frame), NSStringFromCGRect(play.frame),
+        (int)self.barLyricsEnabled];
+    [self refreshNativeOverlayNowPlaying];
+    [self applyPlayButtonState];
+}
+- (void)teardownNativePlayerOverlay {
+    for (UIView *sub in self.nativeOverlayHidden) sub.alpha = 1;
+    [self.nativeOverlayHidden removeAllObjects];
+    [self.nativeOverlay removeFromSuperview];
+    self.nativeOverlay = nil;
+    self.nativeOverlayContent = nil;
+}
+- (void)refreshNativeOverlayNowPlaying {
+    if (!self.nativeOverlay) return;
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    NSString *title = nil, *artist = nil, *album = nil;
+    [self resolveBarMetadataFromInfo:info title:&title artist:&artist album:&album];
+    if (title.length == 0) title = @"未在播放";
+    self.nativeOverlayTitle.text = title;
+    self.nativeOverlaySubtitle.text =
+        [self barSubtitleForDisplayTitle:title artist:artist album:album];
+    MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
+    if (artwork) {
+        UIImage *image = [artwork imageWithSize:CGSizeMake(60, 60)];
+        if (image) self.nativeOverlayCover.image = image;
+    }
+}
+- (void)nativeOverlayPlayTapped:(id)sender {
+    [self diagLog:@"FG native-overlay playpause"];
+    [self handlePlayPauseTapWithSource:@"native-overlay"];
+}
+- (void)nativeOverlayPan:(UIPanGestureRecognizer *)pan {
+    if (pan.state != UIGestureRecognizerStateEnded) return;
+    CGPoint translation = [pan translationInView:self.nativeOverlay];
+    CGPoint velocity = [pan velocityInView:self.nativeOverlay];
+    if (fabs(translation.x) <= fabs(translation.y)) return;
+    CGFloat predictedX = translation.x + velocity.x * 0.2;
+    BOOL left;
+    if (translation.x < -kSwipeCommitDistance ||
+        predictedX < -kSwipePredictedDistance) left = YES;
+    else if (translation.x > kSwipeCommitDistance ||
+             predictedX > kSwipePredictedDistance) left = NO;
+    else return;
+    [self diagLog:@"FG native-overlay swipe %@",
+        left ? @"track-left" : @"track-right"];
+    [self swipeTrackLeft:left];
+}
+- (void)nativeOverlayTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    if ([self isShowNowPlayingFlagSet]) return;
+    BOOL ok = [self openNowPlayingViaPublisherSend];
+    [self diagLog:@"FG native-overlay tap publisher=%d", (int)ok];
+    if (ok) [self scheduleNowPlayingVerify];
 }
 
 #pragma mark - Orientation (v10: portrait only)
@@ -18023,6 +18200,7 @@ static void collectAccessibleElementsInView(UIView *view,
     [self refreshFavButtonState];
     [self barProgressRefresh];
     if (self.drawnActive) [self refreshDrawnNowPlaying];
+    if (self.nativeOverlay) [self refreshNativeOverlayNowPlaying];
     if (!self.barHost) return;
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
     // v1.33 test (lyrics toggle): resolved song text (toggle
