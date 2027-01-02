@@ -2452,6 +2452,7 @@ static void CodaSetTabBarHidden(UITabBarController *tabs, BOOL hidden) {
 /// via objc_msgSend after a respondsToSelector: check (the dylib is
 /// built against an older SDK with no symbol); on iOS < 26 the
 /// selector does not exist and the call is skipped.
+static NSInteger CodaNativeScrollPrimedMask = 0;
 static void CodaSetTabBarMinimizeBehavior(UITabBarController *tabs, NSInteger behavior) {
     SEL sel = NSSelectorFromString(@"setTabBarMinimizeBehavior:");
     if (sel && [tabs respondsToSelector:sel]) {
@@ -5658,7 +5659,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版52";
+    self.title = @"CodaTweak v3.0 测试版53";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7403,6 +7404,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
         [self nativeScrollProbeWithReason:@"apply"];
+        // test53: content may load after first apply; check
+        // prime early instead of waiting for 1s heartbeat.
+        for (NSNumber *d in @[@0.5, @1.5, @3.0]) {
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(d.doubleValue * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                [weakSelf maintainScrollCollapse];
+            });
+        }
     } else {
         // original: stock bar, tab bar always visible.
         [self teardownDrawnStyleWithReason:@"style-original"];
@@ -11522,6 +11533,39 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 /// host linked SDK, minimize behavior, tab bar hidden state,
 /// bottom accessory presence, largest scroll view in the
 /// selected tab (the one the system would observe).
+- (UIScrollView *)nativeScrollBestScrollView {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) return nil;
+    UIScrollView *best = nil; CGFloat bestArea = 0;
+    NSMutableArray *stack = [NSMutableArray array];
+    if (tabs.selectedViewController.view)
+        [stack addObject:tabs.selectedViewController.view];
+    NSUInteger seen = 0;
+    while (stack.count && seen < 3000) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; seen++;
+        if ([v isKindOfClass:[UIScrollView class]]) {
+            CGFloat area = v.bounds.size.width * v.bounds.size.height;
+            if (area > bestArea) { bestArea = area; best = (UIScrollView *)v; }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return best;
+}
+- (NSInteger)nativeScrollPlatterHidden {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) return -1;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:tabs.tabBar];
+    NSUInteger seen = 0;
+    while (stack.count && seen < 500) {
+        UIView *v = stack.lastObject; [stack removeLastObject]; seen++;
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn containsString:@"_UITabBarPlatterView"] &&
+            ![cn containsString:@"ItemPlatter"] &&
+            v.bounds.size.width < 80) return v.hidden ? 1 : 0;
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return -1;
+}
 - (void)nativeScrollProbeWithReason:(NSString *)reason {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
@@ -11557,7 +11601,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         }
         [stack addObjectsFromArray:v.subviews];
     }
-    [self diagLog:@"FG native-scroll %@ sdk=%u.%u.%u minos=%u.%u.%u behavior=%ld tabHidden=%d tabFrame=%@ accessory=%@ accFrame=%@ scroll=%@ offY=%.0f contentH=%.0f frameH=%.0f dragging=%d sel=%ld",
+    [self diagLog:@"FG native-scroll %@ sdk=%u.%u.%u minos=%u.%u.%u behavior=%ld tabHidden=%d tabFrame=%@ accessory=%@ accFrame=%@ scroll=%@ offY=%.0f contentH=%.0f frameH=%.0f dragging=%d sel=%ld platterHidden=%ld scrollPtr=%p primedMask=%ld",
         reason,
         sdk >> 16, (sdk >> 8) & 0xff, sdk & 0xff,
         minos >> 16, (minos >> 8) & 0xff, minos & 0xff,
@@ -11572,7 +11616,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         best ? best.contentSize.height : 0,
         best ? best.bounds.size.height : 0,
         best ? (int)best.isDragging : 0,
-        (long)tabs.selectedIndex];
+        (long)tabs.selectedIndex,
+        (long)[self nativeScrollPlatterHidden],
+        (void *)best,
+        (long)CodaNativeScrollPrimedMask];
 }
 
 - (void)maintainScrollCollapse {
@@ -11585,6 +11632,32 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([self modalCoveringBar]) return; // perf: sheet covers bar
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
+    // test53 first-entry prime (owner: first app entry shrink
+    // broken until tap tab once). test52 log: first apply at
+    // +0.2s contentH=423 < frameH=912 (content not loaded /
+    // not scrollable yet), behavior=2 set then; deep scroll
+    // after content loaded still platterHidden=1, minimize
+    // only after tab taps re-applied behavior on a loaded
+    // page. Hypothesis: system scroll observation binds at
+    // behavior-set time; set before content scrollable =
+    // nothing bound. Fix: once per tab per launch, when the
+    // selected scroll view first becomes scrollable and the
+    // finger is up, toggle Never->OnScrollDown to rebind
+    // observation on the loaded page (what a tab tap did).
+    {
+        NSInteger sel = self.tabBarController.selectedIndex;
+        if (sel >= 0 && sel < 30 &&
+            !(CodaNativeScrollPrimedMask & (1 << sel))) {
+            UIScrollView *best = [self nativeScrollBestScrollView];
+            if (best && !best.isDragging &&
+                best.contentSize.height > best.bounds.size.height + 50) {
+                CodaNativeScrollPrimedMask |= (1 << sel);
+                CodaSetTabBarMinimizeBehavior(self.tabBarController, 1);
+                CodaSetTabBarMinimizeBehavior(self.tabBarController, 2);
+                [self nativeScrollProbeWithReason:@"prime-first-scrollable"];
+            }
+        }
+    }
     // test52 native trial: re-assert OnScrollDown if SwiftUI
     // re-render reset it; probe logs the reset.
     if (CodaGetTabBarMinimizeBehavior(self.tabBarController) != 2) {
