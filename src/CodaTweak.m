@@ -3510,6 +3510,12 @@ static void collectAccessibleElementsInView(UIView *view,
 @property (nonatomic, weak) CodaMarqueeLabel *nativeOverlayTitle;
 @property (nonatomic, weak) CodaMarqueeLabel *nativeOverlaySubtitle;
 @property (nonatomic, strong) NSMutableArray<UIView *> *nativeOverlayHidden;
+@property (nonatomic, weak) UIButton *nativeOverlayPlay;
+@property (nonatomic, strong) NSLayoutConstraint *nativeOverlayPlayTrailing;
+@property (nonatomic, assign) NSInteger nativeOverlayCollapsed; // -1 unknown 0 expanded 1 collapsed
+@property (nonatomic, strong) NSMutableSet<UITapGestureRecognizer *> *nativeExploreWindowTaps;
+@property (nonatomic, weak) UIView *nativePlatterView;
+@property (nonatomic, strong) CADisplayLink *nativeInsetLink;
 @property (nonatomic, strong) UIView *longNavOverlay;
 @property (nonatomic, strong) NSMutableArray<UIView *> *longNavButtons;
 @property (nonatomic, assign) NSInteger longNavHighlighted;
@@ -3664,6 +3670,11 @@ static void collectAccessibleElementsInView(UIView *view,
 - (void)maintainDrawnBar;
 - (void)installNativePlayerOverlay;
 - (void)teardownNativePlayerOverlay;
+- (void)updateNativeOverlayPlayInset;
+- (void)ensureNativeExploreTap;
+- (NSInteger)nativeScrollPlatterHidden;
+- (NSInteger)barProgressEffectiveStyle;
+- (UINavigationController *)deepestNavForSelectedTab;
 - (void)refreshNativeOverlayNowPlaying;
 - (UIView *)drawnBuildPlayerContentInGlass:(UIVisualEffectView *)glass withPrevNext:(BOOL)withPrevNext playTrailingInset:(CGFloat)playTrailingInset cover:(UIImageView **)outCover title:(CodaMarqueeLabel **)outTitle subtitle:(CodaMarqueeLabel **)outSubtitle prev:(UIButton **)outPrev play:(UIButton **)outPlay next:(UIButton **)outNext;
 - (void)teardownDrawnStyleWithReason:(NSString *)reason;
@@ -5672,7 +5683,7 @@ static void CodaInstallEqualizerHooks(void) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v3.0 测试版54";
+    self.title = @"CodaTweak v3.0 测试版55";
     // v2.9 test11: pushed from Coda settings, the host nav bar's
     // large title truncated this to "CodaTweak v2.9 测…". Use the
     // small centred title like the two-finger panel.
@@ -7421,6 +7432,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self nativeScrollProbeWithReason:@"apply"];
         [self startNowPlayingTimer];
         [self installNativePlayerOverlay];
+        [self updateNativeOverlayPlayInset];
+        [self ensureNativeExploreTap];
         // test53: content may load after first apply; check
         // prime early instead of waiting for 1s heartbeat.
         for (NSNumber *d in @[@0.5, @1.5, @3.0]) {
@@ -8536,6 +8549,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([self isSafariFamilyStyle] && self.middleCapsule)
         [out addObject:self.middleCapsule];
     if ([style isEqualToString:kStyleScrollCollapse]) {
+        // test55: native-scroll overlay is the player surface
+        // now; same progress fill/long-press scrub as old drawn.
+        if (self.nativeOverlay) [out addObject:self.nativeOverlay];
         if (self.drawnExpandedPlayer) [out addObject:self.drawnExpandedPlayer];
         if (self.drawnPill) [out addObject:self.drawnPill];
     }
@@ -8576,6 +8592,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self.barProgressTimeLabel removeFromSuperview];
     }
     for (UIView *capsule in @[self.middleCapsule ?: [NSNull null],
+                              self.nativeOverlay ?: [NSNull null],
                               self.drawnExpandedPlayer ?: [NSNull null],
                               self.drawnPill ?: [NSNull null]]) {
         if (![capsule isKindOfClass:[UIView class]]) continue;
@@ -11579,7 +11596,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         NSString *cn = NSStringFromClass([v class]);
         if ([cn containsString:@"_UITabBarPlatterView"] &&
             ![cn containsString:@"ItemPlatter"] &&
-            v.bounds.size.width < 80) return v.hidden ? 1 : 0;
+            v.bounds.size.width < 80) { self.nativePlatterView = v; return v.hidden ? 1 : 0; }
         [stack addObjectsFromArray:v.subviews];
     }
     return -1;
@@ -11683,6 +11700,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [self nativeScrollProbeWithReason:@"behavior-reset"];
     }
     [self installNativePlayerOverlay];
+    [self updateNativeOverlayPlayInset];
+    [self ensureNativeExploreTap];
     // Thorough diagnostic: probe on tab-bar height change
     // (minimize/expand) and every 5s heartbeat.
     static CFAbsoluteTime lastProbe = 0;
@@ -11783,6 +11802,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
       forControlEvents:UIControlEventTouchUpInside];
     [play addTarget:self action:@selector(nativeOverlayPlayTapped:)
    forControlEvents:UIControlEventTouchUpInside];
+    self.nativeOverlayPlay = play;
+    self.nativeOverlayPlayTrailing = self.drawnExpandedPlayTrailingConstraint;
+    self.nativeOverlayCollapsed = -1;
     self.nativeOverlay = glass;
     self.nativeOverlayContent = inner;
     self.nativeOverlayCover = cover;
@@ -11805,12 +11827,98 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         (int)self.barLyricsEnabled];
     [self refreshNativeOverlayNowPlaying];
     [self applyPlayButtonState];
+    [self updateNativeOverlayPlayInset];
+    // test55: progress overlay on native capsule (same fill,
+    // styles, long-press scrub as old drawn scroll-collapse).
+    [self barProgressRefresh];
+    [self diagLog:@"FG native-progress install enabled=%d style=%ld overlay=%@",
+        (int)self.barProgressEnabled, (long)[self barProgressEffectiveStyle],
+        NSStringFromCGRect(glass.frame)];
+    if (!self.nativeInsetLink) {
+        self.nativeInsetLink = [CADisplayLink displayLinkWithTarget:self
+            selector:@selector(nativeInsetTick:)];
+        [self.nativeInsetLink addToRunLoop:[NSRunLoop mainRunLoop]
+                                   forMode:NSRunLoopCommonModes];
+    }
+}
+- (void)nativeInsetTick:(CADisplayLink *)link {
+    if (!self.nativeOverlay) return;
+    [self updateNativeOverlayPlayInset];
+}
+/// test55 owner screenshot: collapsed play too far left.
+/// Old drawn: expanded play trailing inset 10, collapsed
+/// pill flush (inset 0) — morph eased 10->0. Native overlay
+/// used expanded 10 in both states, so collapsed centre sat
+/// 10pt left of old pill. Follow platter state: collapsed
+/// (platterHidden=0) inset 0, expanded inset 10.
+- (void)updateNativeOverlayPlayInset {
+    if (!self.nativeOverlay || !self.nativeOverlayPlayTrailing) return;
+    NSInteger platter = self.nativePlatterView ?
+        (self.nativePlatterView.hidden ? 1 : 0) :
+        [self nativeScrollPlatterHidden];
+    if (platter < 0) return;
+    NSInteger collapsed = (platter == 0) ? 1 : 0;
+    if (collapsed == self.nativeOverlayCollapsed) return;
+    self.nativeOverlayCollapsed = collapsed;
+    self.nativeOverlayPlayTrailing.constant = collapsed ? 0.0 : -10.0;
+    [UIView animateWithDuration:0.25 animations:^{
+        [self.nativeOverlay layoutIfNeeded];
+    }];
+    [self diagLog:@"FG native-overlay play-inset collapsed=%d inset=%.0f play=%@ overlay=%@",
+        (int)collapsed, collapsed ? 0.0 : 10.0,
+        NSStringFromCGRect(self.nativeOverlayPlay.frame),
+        NSStringFromCGRect(self.nativeOverlay.frame)];
+}
+/// test55 owner: explore page, tap explore, no search popup.
+/// Native tab tap bypasses drawnTabButtonTapped: (which held
+/// the explore-search branch), so observe reselect taps on
+/// the window, location-gated to native tab bar explore item
+/// (middle third expanded; collapsed pill when sel=1), and
+/// focus search only when already at root top — native
+/// handles pop-to-root / scroll-top otherwise, same as old.
+- (void)ensureNativeExploreTap {
+    if (!self.nativeExploreWindowTaps) self.nativeExploreWindowTaps = [NSMutableSet set];
+    UIWindow *window = [self hostWindow];
+    if (!window) return;
+    for (UITapGestureRecognizer *gr in self.nativeExploreWindowTaps)
+        if (gr.view == window) return;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(nativeExploreTap:)];
+    tap.cancelsTouchesInView = NO;
+    tap.delegate = self;
+    [window addGestureRecognizer:tap];
+    [self.nativeExploreWindowTaps addObject:tap];
+    [self diagLog:@"FG native-explore tap-install"];
+}
+- (void)nativeExploreTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    UITabBarController *tabs = self.tabBarController;
+    UINavigationController *nav = [self deepestNavForSelectedTab];
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    CGFloat topOffset = scroll ? -scroll.adjustedContentInset.top : 0;
+    [self diagLog:@"FG native-explore reselect sel=%ld depth=%ld offY=%.0f topOffY=%.0f searchEnabled=%d",
+        (long)tabs.selectedIndex, (long)nav.viewControllers.count,
+        scroll ? scroll.contentOffset.y : 0, topOffset,
+        (int)self.exploreTopSearchEnabled];
+    if (tabs.selectedIndex != 1 || !self.exploreTopSearchEnabled) return;
+    if (nav && nav.viewControllers.count > 1) return; // native pops
+    if (!scroll || scroll.contentOffset.y > topOffset + 1) return; // native scrolls top
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf focusExploreSearchField:@"native-scroll-tab"];
+    });
 }
 - (void)teardownNativePlayerOverlay {
     for (UIView *sub in self.nativeOverlayHidden) sub.alpha = 1;
     [self.nativeOverlayHidden removeAllObjects];
     [self.nativeOverlay removeFromSuperview];
     self.nativeOverlay = nil;
+    self.nativeOverlayPlay = nil;
+    self.nativeOverlayPlayTrailing = nil;
+    self.nativeOverlayCollapsed = -1;
+    [self.nativeInsetLink invalidate];
+    self.nativeInsetLink = nil;
     self.nativeOverlayContent = nil;
 }
 - (void)refreshNativeOverlayNowPlaying {
@@ -14254,6 +14362,25 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     // accessory, not the capsule). Safari portrait only, and never
     // while a modal is up (the capsule is covered then; a drag on
     // the Now Playing sheet must never become a track change).
+    if ([self.nativeExploreWindowTaps containsObject:(UITapGestureRecognizer *)gestureRecognizer]) {
+        if (![self isDrawnFamilyStyle]) return NO;
+        if (![self isPortraitInterface]) return NO;
+        if (!self.exploreTopSearchEnabled) return NO;
+        if (self.tabBarController.selectedIndex != 1) return NO;
+        UIViewController *presentedE = self.tabBarController.presentedViewController;
+        if (presentedE && !presentedE.isBeingDismissed) return NO;
+        UIWindow *windowE = touch.window ?: [self hostWindow];
+        if (!windowE || !self.tabBarController) return NO;
+        CGPoint pE = [touch locationInView:windowE];
+        CGRect tabF = [self.tabBarController.tabBar convertRect:self.tabBarController.tabBar.bounds toView:windowE];
+        if (!CGRectContainsPoint(tabF, pE)) return NO;
+        // Expanded: explore is middle third. Collapsed: the
+        // single pill (left) is the selected explore item.
+        if ([self nativeScrollPlatterHidden] == 0) return pE.x < CGRectGetMinX(tabF) + 90;
+        CGFloat third = CGRectGetWidth(tabF) / 3.0;
+        return pE.x >= CGRectGetMinX(tabF) + third &&
+               pE.x < CGRectGetMinX(tabF) + third * 2;
+    }
     if ([self.barProgressWindowLPs containsObject:(UILongPressGestureRecognizer *)gestureRecognizer]) {
         // New touch: previous nav touch's scrub suppression ends.
         if (!self.longNavShown) self.longNavScrubSuppressed = NO;
@@ -14356,6 +14483,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
     if ([self.barProgressWindowLPs containsObject:(UILongPressGestureRecognizer *)gestureRecognizer] ||
         [self.barProgressWindowLPs containsObject:(UILongPressGestureRecognizer *)otherGestureRecognizer]) return YES;
+    if ([self.nativeExploreWindowTaps containsObject:(UITapGestureRecognizer *)gestureRecognizer] ||
+        [self.nativeExploreWindowTaps containsObject:(UITapGestureRecognizer *)otherGestureRecognizer]) return YES;
     return NO;
 }
 
